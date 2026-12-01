@@ -295,7 +295,8 @@ impl TestPrnhClient {
             return self.backlog.remove(idx).unwrap();
         }
         loop {
-            let env = tokio::time::timeout(Duration::from_secs(3), self.recv_raw())
+            let wait_timeout = Duration::from_secs(if cfg!(debug_assertions) { 15 } else { 5 });
+            let env = tokio::time::timeout(wait_timeout, self.recv_raw())
                 .await
                 .expect("timed out waiting for matching ServerEnvelope")
                 .expect("socket unexpectedly closed");

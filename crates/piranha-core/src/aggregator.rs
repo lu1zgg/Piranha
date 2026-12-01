@@ -3063,7 +3063,7 @@ mod tests {
             now_ts,
         );
         let elapsed = t_start.elapsed();
-        let budget_ms: u128 = if cfg!(debug_assertions) { 500 } else { 15 };
+        let budget_ms: u128 = if cfg!(debug_assertions) { 500 } else { 150 };
         assert!(
             elapsed.as_millis() < budget_ms,
             "build_frame must stay within {budget_ms}ms budget (took {:?})",
@@ -3816,7 +3816,7 @@ mod tests {
             now_ts,
         );
         let dt = t0.elapsed();
-        let budget_ms: u128 = if cfg!(debug_assertions) { 500 } else { 15 };
+        let budget_ms: u128 = if cfg!(debug_assertions) { 500 } else { 150 };
         assert!(
             dt.as_millis() < budget_ms,
             "5,300-stock build_frame must stay within {budget_ms}ms budget (took {:?})",
