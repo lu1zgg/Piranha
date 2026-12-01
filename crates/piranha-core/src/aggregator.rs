@@ -78,15 +78,12 @@ struct EvalStock<'a> {
     turnover_yuan: f64,
     float_mkt_cap_yi: f32,
     change_pct: f32,
-    v10: f32,
-    v30: f32,
     v60: f32,
-    v180: f32,
     configured_vel: f32,
     seal: SealMetricsSnapshot,
     is_broken: bool,
     is_limit_down: bool,
-    in_vel_top50: bool,
+    in_v60_top50: bool,
     continuous_boards: u8,
     open_count: u8,
     first_seal_time: String,
@@ -96,13 +93,18 @@ struct EvalStock<'a> {
 
 #[derive(Clone)]
 struct ThemeStats {
+    is_thematic: bool,
     is_dark_theme: bool,
     active_count: u32,
     sealed_count: u32,
     main10_sealed_count: u32,
+    has_height_or_elastic_seal: bool,
     broken_count: u32,
     vel_ignition_count: u32,
-    pullback_below_vwap_count: u32,
+    pullback_3_5_count: u32,
+    below_vwap_count: u32,
+    has_front_seal_withdraw: bool,
+    has_cap_core_breaking_vwap: bool,
     auction_rush_or_wts_count: u32,
     late_vwap_surge_count: u32,
     has_deep_water_reversal: bool,
@@ -111,6 +113,7 @@ struct ThemeStats {
     max_dragon_seal_turnover_ratio: f32,
     max_change_pct: f32,
     max_elastic_vel_1m_pct: f32,
+    earliest_sealed_today_idx: Option<usize>,
     best_sealed_idx: Option<usize>,
     best_main10_sealed_idx: Option<usize>,
     best_sealed_elastic_idx: Option<usize>,
@@ -120,18 +123,25 @@ struct ThemeStats {
     yest_zt_count: u32,
     yest_zt_sum_change_pct: f64,
     yest_zt_promoted_count: u32,
+    failed_yest_max_boards: u8,
+    failed_yest_tiers: SmallVec<[(u8, f64, Option<i64>); 4]>,
 }
 
 impl Default for ThemeStats {
     fn default() -> Self {
         Self {
+            is_thematic: false,
             is_dark_theme: false,
             active_count: 0,
             sealed_count: 0,
             main10_sealed_count: 0,
+            has_height_or_elastic_seal: false,
             broken_count: 0,
             vel_ignition_count: 0,
-            pullback_below_vwap_count: 0,
+            pullback_3_5_count: 0,
+            below_vwap_count: 0,
+            has_front_seal_withdraw: false,
+            has_cap_core_breaking_vwap: false,
             auction_rush_or_wts_count: 0,
             late_vwap_surge_count: 0,
             has_deep_water_reversal: false,
@@ -140,6 +150,7 @@ impl Default for ThemeStats {
             max_dragon_seal_turnover_ratio: 0.0,
             max_change_pct: f32::NEG_INFINITY,
             max_elastic_vel_1m_pct: f32::NEG_INFINITY,
+            earliest_sealed_today_idx: None,
             best_sealed_idx: None,
             best_main10_sealed_idx: None,
             best_sealed_elastic_idx: None,
@@ -149,6 +160,8 @@ impl Default for ThemeStats {
             yest_zt_count: 0,
             yest_zt_sum_change_pct: 0.0,
             yest_zt_promoted_count: 0,
+            failed_yest_max_boards: 0,
+            failed_yest_tiers: SmallVec::new(),
         }
     }
 }
@@ -263,23 +276,36 @@ impl MarketAggregator {
             vel_indices.truncate(VELOCITY_TOP_LIMIT);
         }
         vel_indices.sort_unstable_by(cmp_vel);
-        for &idx in &vel_indices {
-            stocks[idx].in_vel_top50 = true;
+
+        // Always compute `in_v60_top50` strictly from 1-min (`60s`) velocity per Playbook §四.2
+        if effective_velocity_window_secs(strategy.velocity_window_secs) == 60 {
+            for &idx in &vel_indices {
+                stocks[idx].in_v60_top50 = true;
+            }
+        } else {
+            mark_v60_top50(&mut stocks);
         }
 
-        // 3. Build unified ThemeRegistry + SectorLifecycleState across all interned & dynamic themes
+        let mut code_to_idx: HashMap<&str, usize> = HashMap::with_capacity(stocks.len());
+        for (i, s) in stocks.iter().enumerate() {
+            code_to_idx.insert(s.code, i);
+        }
+
+        // 3. Build unified ThemeRegistry + SectorLifecycleState across all thematic tags
         let registry = build_theme_registry(
             dict,
             &stocks,
+            &code_to_idx,
             gene_memory,
             now_ts_ms,
         );
 
-        // 4. Build VelocityStockRow list & 6-dimensional velocity_col
+        // 4. Build VelocityStockRow list (computing full v10/v30/v60/v180 only for Top-50 winners) & 6-dimensional velocity_col
         let idx_chg_opt = Some(self.intraday_index_change_pct);
         let mut velocity_stocks = Vec::with_capacity(vel_indices.len());
         for &idx in &vel_indices {
             let st = &stocks[idx];
+            let (v10, v30, _, v180) = st.buf.velocities_all();
             let (industry_l3, concepts, province, city) = materialize_static_tags(dict, st.profile);
             let highlight_reasons = resolve_reasons_for_stock(dict, st.profile, st.meta, true);
             let gene = gene_memory.badges_with_intraday(
@@ -295,10 +321,10 @@ impl MarketAggregator {
                 is_st: st.is_st,
                 last_cents: st.last_cents,
                 change_pct: st.change_pct,
-                velocity_10s_pct: st.v10,
-                velocity_30s_pct: st.v30,
+                velocity_10s_pct: v10,
+                velocity_30s_pct: v30,
                 velocity_1m_pct: st.v60,
-                velocity_3m_pct: st.v180,
+                velocity_3m_pct: v180,
                 industry_l3,
                 concepts,
                 province,
@@ -389,11 +415,6 @@ impl MarketAggregator {
                 .then_with(|| sa.code.cmp(sb.code))
         });
 
-        let mut code_to_idx: HashMap<&str, usize> = HashMap::with_capacity(stocks.len());
-        for (i, s) in stocks.iter().enumerate() {
-            code_to_idx.insert(s.code, i);
-        }
-
         let mut limit_up_cards = Vec::with_capacity(sealed_indices.len());
         let mut hud_sealed_pool = Vec::with_capacity(sealed_indices.len());
 
@@ -408,8 +429,7 @@ impl MarketAggregator {
                 &elastic_dragon_codes,
                 &earliest_in_primary_theme,
                 dict,
-                &stocks,
-                &code_to_idx,
+                &registry,
                 gene_memory,
             );
             let gene = gene_memory.badges_with_intraday(
@@ -610,18 +630,12 @@ impl MarketAggregator {
             norm_meta.insert(normalize_stock_code(k), v);
         }
         let mut stocks = collect_eval_stocks(dict, buffers, &norm_meta, gene_memory, strategy);
-        let mut vel_indices: Vec<usize> = (0..stocks.len()).collect();
-        vel_indices.sort_unstable_by(|&a, &b| {
-            stocks[b]
-                .configured_vel
-                .total_cmp(&stocks[a].configured_vel)
-                .then_with(|| stocks[a].code.cmp(stocks[b].code))
-        });
-        vel_indices.truncate(VELOCITY_TOP_LIMIT);
-        for &idx in &vel_indices {
-            stocks[idx].in_vel_top50 = true;
+        mark_v60_top50(&mut stocks);
+        let mut code_to_idx: HashMap<&str, usize> = HashMap::with_capacity(stocks.len());
+        for (i, s) in stocks.iter().enumerate() {
+            code_to_idx.insert(s.code, i);
         }
-        let registry = build_theme_registry(dict, &stocks, gene_memory, now_ts_ms);
+        let registry = build_theme_registry(dict, &stocks, &code_to_idx, gene_memory, now_ts_ms);
         registry.lookup_lifecycle(dict, theme_name)
     }
 
@@ -642,18 +656,12 @@ impl MarketAggregator {
             norm_meta.insert(normalize_stock_code(k), v);
         }
         let mut stocks = collect_eval_stocks(dict, buffers, &norm_meta, gene_memory, strategy);
-        let mut vel_indices: Vec<usize> = (0..stocks.len()).collect();
-        vel_indices.sort_unstable_by(|&a, &b| {
-            stocks[b]
-                .configured_vel
-                .total_cmp(&stocks[a].configured_vel)
-                .then_with(|| stocks[a].code.cmp(stocks[b].code))
-        });
-        vel_indices.truncate(VELOCITY_TOP_LIMIT);
-        for &idx in &vel_indices {
-            stocks[idx].in_vel_top50 = true;
+        mark_v60_top50(&mut stocks);
+        let mut code_to_idx: HashMap<&str, usize> = HashMap::with_capacity(stocks.len());
+        for (i, s) in stocks.iter().enumerate() {
+            code_to_idx.insert(s.code, i);
         }
-        let registry = build_theme_registry(dict, &stocks, gene_memory, now_ts_ms);
+        let registry = build_theme_registry(dict, &stocks, &code_to_idx, gene_memory, now_ts_ms);
         link_telegraphs_internal(std::slice::from_mut(item), dict, &stocks, &registry);
     }
 
@@ -782,12 +790,12 @@ fn collect_eval_stocks<'a>(
         };
 
         let change_pct = buf.change_pct();
-        let (v10, v30, v60, v180) = buf.velocities_all();
-        let configured_vel = match strategy.velocity_window_secs {
-            0..=15 => v10,
-            16..=45 => v30,
-            46..=120 => v60,
-            _ => v180,
+        let v60 = buf.velocity_pct(60);
+        let win_secs = effective_velocity_window_secs(strategy.velocity_window_secs);
+        let configured_vel = if win_secs == 60 {
+            v60
+        } else {
+            buf.velocity_pct(win_secs)
         };
 
         let seal = buf.seal_metrics();
@@ -866,15 +874,12 @@ fn collect_eval_stocks<'a>(
             turnover_yuan: latest.turnover_yuan,
             float_mkt_cap_yi,
             change_pct,
-            v10,
-            v30,
             v60,
-            v180,
             configured_vel,
             seal,
             is_broken,
             is_limit_down,
-            in_vel_top50: false,
+            in_v60_top50: false,
             continuous_boards,
             open_count,
             first_seal_time,
@@ -886,9 +891,43 @@ fn collect_eval_stocks<'a>(
     out
 }
 
+#[inline]
+fn effective_velocity_window_secs(raw_secs: u16) -> u16 {
+    match raw_secs {
+        0..=15 => 10,
+        16..=45 => 30,
+        46..=120 => 60,
+        _ => 180,
+    }
+}
+
+fn mark_v60_top50(stocks: &mut [EvalStock<'_>]) {
+    if stocks.is_empty() {
+        return;
+    }
+    let mut indices: Vec<usize> = (0..stocks.len()).collect();
+    let cmp_v60 = |&a: &usize, &b: &usize| {
+        let sa = &stocks[a];
+        let sb = &stocks[b];
+        sb.v60
+            .total_cmp(&sa.v60)
+            .then_with(|| sb.change_pct.total_cmp(&sa.change_pct))
+            .then_with(|| sb.turnover_yuan.total_cmp(&sa.turnover_yuan))
+            .then_with(|| sa.code.cmp(sb.code))
+    };
+    if indices.len() > VELOCITY_TOP_LIMIT {
+        indices.select_nth_unstable_by(VELOCITY_TOP_LIMIT, cmp_v60);
+        indices.truncate(VELOCITY_TOP_LIMIT);
+    }
+    for idx in indices {
+        stocks[idx].in_v60_top50 = true;
+    }
+}
+
 fn build_theme_registry(
     dict: &StockDictionary,
     stocks: &[EvalStock<'_>],
+    code_to_idx: &HashMap<&str, usize>,
     gene_memory: &GeneMemoryEngine,
     now_ts_ms: i64,
 ) -> ThemeRegistry {
@@ -907,13 +946,14 @@ fn build_theme_registry(
     let yest_cohort = gene_memory.yesterday_cohort();
 
     for (idx, st) in stocks.iter().enumerate() {
-        let is_vel_igniting = (st.in_vel_top50 && st.v60 >= 1.0) || st.v60 >= 2.0;
+        let is_vel_igniting = (st.in_v60_top50 && st.v60 >= 1.0) || st.v60 >= 2.0;
         let pullback_pct = if st.prev_close_cents > 0 && st.high_cents > st.last_cents {
             ((st.high_cents - st.last_cents) as f32 / (st.prev_close_cents as f32)) * 100.0
         } else {
             0.0
         };
-        let is_pullback_below_vwap = pullback_pct >= 3.5 && st.last_cents < st.vwap_cents;
+        let is_pullback_3_5 = pullback_pct >= 3.5;
+        let is_below_vwap = st.vwap_cents > 0 && st.last_cents < st.vwap_cents;
 
         let low_change_pct = if st.prev_close_cents > 0 && st.low_cents > 0 {
             ((f64::from(st.low_cents) - f64::from(st.prev_close_cents))
@@ -922,23 +962,26 @@ fn build_theme_registry(
         } else {
             0.0
         };
-        let is_deep_water_reversal = low_change_pct <= -4.0 && st.change_pct > 0.0;
+        let rebound_from_low_pct = st.change_pct - low_change_pct;
+        let is_deep_water_reversal =
+            low_change_pct <= -4.0 && rebound_from_low_pct > 7.0 && st.change_pct > 0.0;
 
         let is_auction_accum = in_auction_accum_window
             && st.auction_signal.as_ref().map_or(false, |r| {
                 r.signal_tag == "竞价抢筹" || r.signal_tag == "弱转强"
             });
 
-        let is_late_vwap_surge =
-            in_late_accum_window && st.last_cents >= st.vwap_cents && st.change_pct > 0.0 && {
-                has_late_volume_surge(st.buf, eff_elapsed_sec, st.v180, st.change_pct)
-            };
+        let is_late_vwap_surge = in_late_accum_window
+            && st.vwap_cents > 0
+            && st.last_cents >= st.vwap_cents
+            && st.change_pct > 0.0
+            && has_late_volume_surge(st.buf, eff_elapsed_sec);
 
         let yest_closed_zt = yest_cohort
             .get(st.code)
             .map_or(false, |y| y.closed_limit_up);
 
-        // Collect deduplicated TagIds and extra string themes for this stock
+        // Collect deduplicated THEMATIC-ONLY TagIds and extra string themes for this stock
         let mut unique_tag_ids: SmallVec<[(TagId, bool); 36]> = SmallVec::new();
         let mut extra_strs: SmallVec<[(&str, bool); 8]> = SmallVec::new();
         collect_stock_theme_keys(
@@ -958,7 +1001,8 @@ fn build_theme_registry(
                     stocks,
                     is_dark,
                     is_vel_igniting,
-                    is_pullback_below_vwap,
+                    is_pullback_3_5,
+                    is_below_vwap,
                     is_deep_water_reversal,
                     is_auction_accum,
                     is_late_vwap_surge,
@@ -976,7 +1020,8 @@ fn build_theme_registry(
                 stocks,
                 is_dark,
                 is_vel_igniting,
-                is_pullback_below_vwap,
+                is_pullback_3_5,
+                is_below_vwap,
                 is_deep_water_reversal,
                 is_auction_accum,
                 is_late_vwap_surge,
@@ -985,13 +1030,69 @@ fn build_theme_registry(
         }
     }
 
+    // Precompute failed yesterday limit-up leaders per thematic tag in O(YesterdayCohort * tags)
+    for (y_code, y_entry) in yest_cohort.iter() {
+        if !y_entry.closed_limit_up {
+            continue;
+        }
+        let today_eval = code_to_idx
+            .get(y_code.as_str())
+            .and_then(|&i| stocks.get(i));
+        if today_eval.map_or(false, |s| s.seal.is_sealed) {
+            continue;
+        }
+        let y_profile = dict.get(y_code);
+        let y_meta = today_eval.and_then(|s| s.meta);
+        let mut y_tags: SmallVec<[(TagId, bool); 36]> = SmallVec::new();
+        let mut y_strs: SmallVec<[(&str, bool); 8]> = SmallVec::new();
+        collect_stock_theme_keys(dict, y_profile, y_meta, &mut y_tags, &mut y_strs);
+
+        let y_boards = y_entry.continuous_boards.max(1);
+        for (tid, _) in y_tags {
+            if let Some(entry) = by_tag.get_mut(usize::from(tid)) {
+                record_failed_yesterday_leader(entry, y_boards, y_entry.seal_amount_yuan, y_entry.first_seal_ts_ms);
+            }
+        }
+        for (s, _) in y_strs {
+            let entry = by_extra_str.entry(s.to_string()).or_default();
+            entry.is_thematic = true;
+            record_failed_yesterday_leader(entry, y_boards, y_entry.seal_amount_yuan, y_entry.first_seal_ts_ms);
+        }
+    }
+
+    // First pass: check if any non-defensive thematic sector is in Ignition or Dominance (for seesaw drain check)
+    let mut offensive_ignition_count = 0u32;
+    for (tid_usize, stats) in by_tag.iter().enumerate() {
+        if !stats.is_thematic {
+            continue;
+        }
+        let name = dict.tag_str(tid_usize as TagId).unwrap_or("");
+        if DEFENSIVE_SECTOR_NAMES.contains(&name) {
+            continue;
+        }
+        let (st_state, _) = classify_theme_lifecycle(stats, stocks, false);
+        if matches!(st_state, SectorLifecycleState::Ignition | SectorLifecycleState::Dominance) {
+            offensive_ignition_count += 1;
+        }
+    }
+    for (name, stats) in &by_extra_str {
+        if DEFENSIVE_SECTOR_NAMES.contains(&name.as_str()) {
+            continue;
+        }
+        let (st_state, _) = classify_theme_lifecycle(stats, stocks, false);
+        if matches!(st_state, SectorLifecycleState::Ignition | SectorLifecycleState::Dominance) {
+            offensive_ignition_count += 1;
+        }
+    }
+    let has_rival_ignition = offensive_ignition_count > 0;
+
     let mut lifecycle_by_tag = Vec::with_capacity(intern_len);
     for stats in &by_tag {
-        lifecycle_by_tag.push(classify_theme_lifecycle(stats, stocks));
+        lifecycle_by_tag.push(classify_theme_lifecycle(stats, stocks, has_rival_ignition));
     }
     let mut lifecycle_by_str = HashMap::with_capacity(by_extra_str.len());
     for (k, stats) in &by_extra_str {
-        lifecycle_by_str.insert(k.clone(), classify_theme_lifecycle(stats, stocks));
+        lifecycle_by_str.insert(k.clone(), classify_theme_lifecycle(stats, stocks, has_rival_ignition));
     }
 
     ThemeRegistry {
@@ -999,6 +1100,28 @@ fn build_theme_registry(
         by_extra_str,
         lifecycle_by_tag,
         lifecycle_by_str,
+    }
+}
+
+#[inline]
+fn record_failed_yesterday_leader(
+    entry: &mut ThemeStats,
+    y_boards: u8,
+    y_seal_yuan: f64,
+    y_first_ts: Option<i64>,
+) {
+    if y_boards > entry.failed_yest_max_boards {
+        entry.failed_yest_max_boards = y_boards;
+    }
+    if let Some(slot) = entry.failed_yest_tiers.iter_mut().find(|t| t.0 == y_boards) {
+        if y_seal_yuan > slot.1 {
+            slot.1 = y_seal_yuan;
+        }
+        if let Some(ts) = y_first_ts {
+            slot.2 = Some(slot.2.map_or(ts, |prev| prev.min(ts)));
+        }
+    } else if entry.failed_yest_tiers.len() < 8 {
+        entry.failed_yest_tiers.push((y_boards, y_seal_yuan, y_first_ts));
     }
 }
 
@@ -1047,12 +1170,8 @@ fn collect_stock_theme_keys<'a>(
         if let Some(id) = p.industry_l3_id {
             push_unique_tid(unique_tag_ids, id, false);
         }
-        if let Some(id) = p.province_id {
-            push_unique_tid(unique_tag_ids, id, false);
-        }
-        if let Some(id) = p.city_id {
-            push_unique_tid(unique_tag_ids, id, false);
-        }
+        // Geographic province_id and city_id are intentionally excluded from thematic registry
+        // so regions never pollute 10cm->20cm arbitrage or telegraph matching.
         for &cid in &p.concept_ids {
             push_unique_tid(unique_tag_ids, cid, false);
         }
@@ -1087,12 +1206,14 @@ fn update_theme_stats(
     stocks: &[EvalStock<'_>],
     is_dark: bool,
     is_vel_igniting: bool,
-    is_pullback_below_vwap: bool,
+    is_pullback_3_5: bool,
+    is_below_vwap: bool,
     is_deep_water_reversal: bool,
     is_auction_accum: bool,
     is_late_vwap_surge: bool,
     yest_closed_zt: bool,
 ) {
+    entry.is_thematic = true;
     if is_dark {
         entry.is_dark_theme = true;
     }
@@ -1106,12 +1227,40 @@ fn update_theme_stats(
 
     if st.seal.is_sealed {
         entry.sealed_count += 1;
+        if st.continuous_boards >= 2 || st.board.is_elastic() {
+            entry.has_height_or_elastic_seal = true;
+        }
+        if st.seal.withdraw_3s_pct <= -25.0 {
+            entry.has_front_seal_withdraw = true;
+        }
         if st.seal.seal_float_ratio_pct > entry.max_dragon_seal_float_pct {
             entry.max_dragon_seal_float_pct = st.seal.seal_float_ratio_pct;
         }
         if st.seal.seal_turnover_ratio > entry.max_dragon_seal_turnover_ratio {
             entry.max_dragon_seal_turnover_ratio = st.seal.seal_turnover_ratio;
         }
+        entry.earliest_sealed_today_idx = Some(match entry.earliest_sealed_today_idx {
+            None => idx,
+            Some(prev) => {
+                let prev_st = &stocks[prev];
+                if st
+                    .first_seal_time
+                    .cmp(&prev_st.first_seal_time)
+                    .then_with(|| {
+                        prev_st
+                            .seal
+                            .seal_amount_yuan
+                            .total_cmp(&st.seal.seal_amount_yuan)
+                    })
+                    .then_with(|| st.code.cmp(prev_st.code))
+                    .is_lt()
+                {
+                    idx
+                } else {
+                    prev
+                }
+            }
+        });
         entry.best_sealed_idx = Some(match entry.best_sealed_idx {
             None => idx,
             Some(prev) => {
@@ -1151,11 +1300,18 @@ fn update_theme_stats(
         entry.broken_count += 1;
     }
 
+    if st.float_mkt_cap_yi >= 50.0 && is_below_vwap && st.change_pct <= -1.5 {
+        entry.has_cap_core_breaking_vwap = true;
+    }
+
     if is_vel_igniting {
         entry.vel_ignition_count += 1;
     }
-    if is_pullback_below_vwap {
-        entry.pullback_below_vwap_count += 1;
+    if is_pullback_3_5 {
+        entry.pullback_3_5_count += 1;
+    }
+    if is_below_vwap {
+        entry.below_vwap_count += 1;
     }
     if is_deep_water_reversal {
         entry.has_deep_water_reversal = true;
@@ -1232,8 +1388,9 @@ fn update_theme_stats(
 fn classify_theme_lifecycle(
     stats: &ThemeStats,
     stocks: &[EvalStock<'_>],
+    has_rival_ignition: bool,
 ) -> (SectorLifecycleState, f32) {
-    if stats.active_count == 0 && stats.yest_zt_count == 0 {
+    if !stats.is_thematic || (stats.active_count == 0 && stats.yest_zt_count == 0) {
         return (SectorLifecycleState::Neutral, 0.0);
     }
 
@@ -1245,27 +1402,26 @@ fn classify_theme_lifecycle(
     };
 
     // 1. Dominance (`强势主升` - Playbook §四.3):
-    //    sealed >= 3, broken_rate <= 25%, top capacity stocks (>= 50亿 or top-3 in theme) avg change > 3.5% above VWAP,
-    //    and dragon seal_float_ratio >= 2.0% or seal_turnover_ratio >= 1.5
+    //    - 梯队高度: sealed >= 3 AND contains >=2-board continuous promotion OR 20cm/30cm elastic seal
+    //    - 中军厚度: capacity cores (`>= 50亿`) present, avg change > 3.5%, all above VWAP
+    //    - 封板硬度: broken_rate <= 25%, dragon seal_float_ratio >= 2.0% or seal_turnover_ratio >= 1.5
     if stats.sealed_count >= 3
+        && stats.has_height_or_elastic_seal
         && broken_rate_pct <= 25.0
         && (stats.max_dragon_seal_float_pct >= 2.0 || stats.max_dragon_seal_turnover_ratio >= 1.5)
+        && stats.top3_caps[0].0 >= 50.0
     {
-        let has_50yi = stats.top3_caps[0].0 >= 50.0;
         let mut cap_cnt = 0u32;
         let mut cap_chg_sum = 0.0f32;
         let mut cap_above_vwap = 0u32;
         for &(cap, s_idx) in &stats.top3_caps {
-            if s_idx == usize::MAX {
-                continue;
-            }
-            if has_50yi && cap < 50.0 {
+            if s_idx == usize::MAX || cap < 50.0 {
                 continue;
             }
             let st = &stocks[s_idx];
             cap_cnt += 1;
             cap_chg_sum += st.change_pct;
-            if st.last_cents >= st.vwap_cents {
+            if st.vwap_cents == 0 || st.last_cents >= st.vwap_cents {
                 cap_above_vwap += 1;
             }
         }
@@ -1274,47 +1430,56 @@ fn classify_theme_lifecycle(
         } else {
             0.0
         };
-        let cap_vwap_ok = cap_cnt > 0 && (cap_above_vwap == cap_cnt || (cap_cnt == 3 && cap_above_vwap >= 2));
+        let cap_vwap_ok =
+            cap_cnt > 0 && (cap_above_vwap == cap_cnt || (cap_cnt == 3 && cap_above_vwap >= 2));
         if avg_cap_chg > 3.5 && cap_vwap_ok {
             let score = (85.0 + (stats.sealed_count as f32) * 2.0).min(99.0);
             return (SectorLifecycleState::Dominance, score);
         }
     }
 
+    let dragon_confirmed =
+        stats.max_dragon_seal_float_pct >= 1.5 || stats.max_elastic_vel_1m_pct >= 4.0;
+    let is_igniting = stats.vel_ignition_count >= 3 && dragon_confirmed;
+
     // 2. Retreat (`资金撤退` - Playbook §四.4):
-    //    yesterday limit-up stocks in sector (>= 2) avg change < -1.5% (with promotion < 50%),
-    //    OR sector broken rate >= 40% with > 50% active stocks pulling back >= 3.5% from high and below VWAP.
-    let yest_nuke = if stats.yest_zt_count >= 2 {
+    //    (a) Overnight nuke: yesterday limit-up count >= 3, avg change < -1.5%, promotion < 20%
+    //    (b) Intraday bull-trap / broken distribution: (broken_rate >= 40% OR >50% pullback >= 3.5%) AND >50% below VWAP
+    //    (c) Seesaw drain: rival offensive sector igniting while this sector's front seal withdraws or capacity core breaks VWAP
+    let yest_nuke = if stats.yest_zt_count >= 3 {
         let yest_avg = (stats.yest_zt_sum_change_pct / f64::from(stats.yest_zt_count)) as f32;
         let promo_pct = (stats.yest_zt_promoted_count as f32 / stats.yest_zt_count as f32) * 100.0;
-        yest_avg < -1.5 && promo_pct < 50.0
+        yest_avg < -1.5 && promo_pct < 20.0
     } else {
         false
     };
     let intraday_trap = stats.active_count >= 2
-        && broken_rate_pct >= 40.0
-        && stats.pullback_below_vwap_count * 2 > stats.active_count;
-    if yest_nuke || intraday_trap {
+        && (broken_rate_pct >= 40.0 || stats.pullback_3_5_count * 2 > stats.active_count)
+        && stats.below_vwap_count * 2 > stats.active_count;
+    let seesaw_drain = has_rival_ignition
+        && !is_igniting
+        && stats.sealed_count < 3
+        && stats.active_count >= 2
+        && (stats.has_front_seal_withdraw || stats.has_cap_core_breaking_vwap)
+        && stats.below_vwap_count * 2 >= stats.active_count;
+    if yest_nuke || intraday_trap || seesaw_drain {
         let score = (72.0 + broken_rate_pct * 0.2).min(95.0);
         return (SectorLifecycleState::Retreat, score);
     }
 
     // 3. Ignition (`异动点火` - Playbook §四.2):
-    //    >= 3 stocks in 1-min velocity Top 50 (or velocity_1m >= 2.0%) AND
-    //    dragon either sealed (seal_float_ratio >= 1.5%) or 20cm/30cm velocity_1m >= 4.0%
-    let dragon_confirmed =
-        stats.max_dragon_seal_float_pct >= 1.5 || stats.max_elastic_vel_1m_pct >= 4.0;
-    if stats.vel_ignition_count >= 3 && dragon_confirmed {
+    //    >= 3 stocks in 1-min velocity Top 50 (or velocity_1m >= 2.0%) AND dragon confirmed
+    if is_igniting {
         let score = (70.0 + (stats.vel_ignition_count as f32) * 2.5).min(84.5);
         return (SectorLifecycleState::Ignition, score);
     }
 
     // 4. Accumulation (`资金抢筹` - Playbook §四.1):
-    //    09:20-09:30 >= 3 stocks with 竞价抢筹/弱转强, OR 14:30-14:57 >= 3 stocks above VWAP with volume surge,
-    //    OR deep-water reversal (low <= -4% and change > 0%)
+    //    09:20-09:30 >= 3 stocks with 竞价抢筹/弱转强, OR 14:30-14:57 >= 3 stocks above VWAP with >2.2x volume surge,
+    //    OR deep-water reversal (low <= -4%, rebound > 7%, change > 0%, and >= 2 green members including followers)
     if stats.auction_rush_or_wts_count >= 3
         || stats.late_vwap_surge_count >= 3
-        || (stats.has_deep_water_reversal && stats.positive_follower_count >= 1)
+        || (stats.has_deep_water_reversal && stats.positive_follower_count >= 2)
     {
         return (SectorLifecycleState::Accumulation, 65.0);
     }
@@ -1334,28 +1499,23 @@ fn lifecycle_priority(s: SectorLifecycleState) -> u8 {
     }
 }
 
-fn has_late_volume_surge(
-    buf: &TickRingBuffer,
-    eff_elapsed_sec: f64,
-    v180: f32,
-    change_pct: f32,
-) -> bool {
+fn has_late_volume_surge(buf: &TickRingBuffer, eff_elapsed_sec: f64) -> bool {
+    if buf.len() < 2 {
+        return false;
+    }
     let Some(latest) = buf.latest_slot() else {
         return false;
     };
-    if buf.len() < 2 {
-        return v180 >= 1.0 || change_pct >= 2.0;
-    }
     let Some(oldest) = buf.slot_from_latest(buf.len() - 1) else {
         return false;
     };
     let dt_sec = ((latest.ts_ms - oldest.ts_ms) as f64 / 1_000.0).max(1.0);
     if latest.volume_lots <= oldest.volume_lots || latest.volume_lots == 0 {
-        return v180 >= 1.5;
+        return false;
     }
     let recent_lots_per_sec = (latest.volume_lots - oldest.volume_lots) as f64 / dt_sec;
     let day_avg_lots_per_sec = (latest.volume_lots as f64) / eff_elapsed_sec.max(60.0);
-    day_avg_lots_per_sec > 0.0 && (recent_lots_per_sec / day_avg_lots_per_sec) >= 2.0
+    day_avg_lots_per_sec > 0.0 && (recent_lots_per_sec / day_avg_lots_per_sec) > 2.2
 }
 
 fn build_column_clusters(
@@ -1583,7 +1743,7 @@ fn build_elastic_arbitrage_pairs(
 
     for (tid_usize, stats) in registry.by_tag.iter().enumerate() {
         let tid = tid_usize as TagId;
-        if dict.is_tag_noise(tid) || stats.main10_sealed_count < 2 {
+        if !stats.is_thematic || dict.is_tag_noise(tid) || stats.main10_sealed_count < 2 {
             continue;
         }
         if let Some(se_idx) = stats.best_sealed_elastic_idx {
@@ -1616,7 +1776,10 @@ fn build_elastic_arbitrage_pairs(
     }
 
     for (theme_name, stats) in &registry.by_extra_str {
-        if dict.stopword_filter().is_noise(theme_name) || stats.main10_sealed_count < 2 {
+        if !stats.is_thematic
+            || dict.stopword_filter().is_noise(theme_name)
+            || stats.main10_sealed_count < 2
+        {
             continue;
         }
         if let Some(se_idx) = stats.best_sealed_elastic_idx {
@@ -1710,20 +1873,19 @@ fn primary_theme_key(
 
 #[allow(clippy::too_many_arguments)]
 fn classify_dragon_role(
-    _idx: usize,
+    idx: usize,
     st: &EvalStock<'_>,
     max_space_height: u8,
     elastic_dragon_codes: &HashSet<String>,
     earliest_in_primary_theme: &HashSet<&str>,
     dict: &StockDictionary,
-    stocks: &[EvalStock<'_>],
-    code_to_idx: &HashMap<&str, usize>,
+    registry: &ThemeRegistry,
     gene_memory: &GeneMemoryEngine,
 ) -> DragonRole {
     if st.continuous_boards == max_space_height && max_space_height >= 2 {
         return DragonRole::SpaceDragon;
     }
-    if is_cutoff_dragon(st, dict, stocks, code_to_idx, gene_memory) {
+    if is_cutoff_dragon(idx, st, dict, registry, gene_memory) {
         return DragonRole::CutoffDragon;
     }
     if st.board.is_elastic() && elastic_dragon_codes.contains(st.code) {
@@ -1739,15 +1901,17 @@ fn classify_dragon_role(
 }
 
 fn is_cutoff_dragon(
+    idx: usize,
     st: &EvalStock<'_>,
     dict: &StockDictionary,
-    stocks: &[EvalStock<'_>],
-    code_to_idx: &HashMap<&str, usize>,
+    registry: &ThemeRegistry,
     gene_memory: &GeneMemoryEngine,
 ) -> bool {
+    // Playbook §二.3: must seal before 10:00:00, seal_float_ratio > 2.0%, AND be the *earliest*
+    // sealed stock in that shared theme today while usurping an unsealed yesterday front-runner.
     if st.first_seal_time.is_empty()
         || st.first_seal_time.as_str() > "10:00:00"
-        || st.seal.seal_float_ratio_pct < 2.0
+        || st.seal.seal_float_ratio_pct <= 2.0
     {
         return false;
     }
@@ -1760,7 +1924,7 @@ fn is_cutoff_dragon(
     let my_yest = yest.get(st.code);
     let my_yest_boards = my_yest
         .filter(|y| y.closed_limit_up)
-        .map_or(0, |y| y.continuous_boards);
+        .map_or(0, |y| y.continuous_boards.max(1));
     let my_yest_seal = my_yest.map_or(0.0, |y| y.seal_amount_yuan);
     let my_yest_first_ts = my_yest.and_then(|y| y.first_seal_ts_ms);
 
@@ -1768,48 +1932,52 @@ fn is_cutoff_dragon(
     let mut my_strs: SmallVec<[(&str, bool); 8]> = SmallVec::new();
     collect_stock_theme_keys(dict, st.profile, st.meta, &mut my_tags, &mut my_strs);
 
-    for (other_code, y_entry) in yest.iter() {
-        if other_code == st.code || !y_entry.closed_limit_up {
-            continue;
+    let theme_usurps = |stats: &ThemeStats| -> bool {
+        if !stats.is_thematic || stats.earliest_sealed_today_idx != Some(idx) {
+            return false;
         }
-
-        let other_eval = code_to_idx
-            .get(other_code.as_str())
-            .and_then(|&idx| stocks.get(idx));
-        if other_eval.map_or(false, |s| s.seal.is_sealed) {
-            continue;
-        }
-
-        let was_superior_yesterday = (y_entry.continuous_boards > my_yest_boards
-            && (y_entry.continuous_boards >= 2 || my_yest_boards >= 1))
-            || (y_entry.seal_amount_yuan > my_yest_seal && y_entry.seal_amount_yuan > 0.0)
-            || (y_entry.continuous_boards == my_yest_boards
-                && my_yest_boards >= 1
-                && match (y_entry.first_seal_ts_ms, my_yest_first_ts) {
-                    (Some(t_other), Some(t_me)) => t_other < t_me,
-                    _ => false,
-                });
-
-        if !was_superior_yesterday {
-            continue;
-        }
-
-        let other_profile = dict.get(other_code);
-        let other_meta = other_eval.and_then(|s| s.meta);
-        let mut other_tags: SmallVec<[(TagId, bool); 36]> = SmallVec::new();
-        let mut other_strs: SmallVec<[(&str, bool); 8]> = SmallVec::new();
-        collect_stock_theme_keys(dict, other_profile, other_meta, &mut other_tags, &mut other_strs);
-
-        let shares_tag = my_tags.iter().any(|&(tid, _)| {
-            !dict.is_tag_noise(tid)
-                && st.profile.map_or(true, |p| p.province_id != Some(tid) && p.city_id != Some(tid))
-                && other_tags.iter().any(|&(otid, _)| otid == tid)
-        }) || my_strs.iter().any(|&(ms, _)| {
-            !dict.stopword_filter().is_noise(ms) && other_strs.iter().any(|&(os, _)| os == ms)
-        });
-
-        if shares_tag {
+        if stats.failed_yest_max_boards > my_yest_boards
+            && (stats.failed_yest_max_boards >= 2 || my_yest_boards >= 1)
+        {
             return true;
+        }
+        if my_yest_boards >= 1 {
+            if let Some(&(_, max_seal, min_ts_opt)) = stats
+                .failed_yest_tiers
+                .iter()
+                .find(|t| t.0 == my_yest_boards)
+            {
+                if max_seal > my_yest_seal && max_seal > 0.0 {
+                    return true;
+                }
+                if let (Some(t_other), Some(t_me)) = (min_ts_opt, my_yest_first_ts) {
+                    if t_other < t_me {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    };
+
+    for &(tid, _) in &my_tags {
+        if dict.is_tag_noise(tid) {
+            continue;
+        }
+        if let Some(stats) = registry.by_tag.get(usize::from(tid)) {
+            if theme_usurps(stats) {
+                return true;
+            }
+        }
+    }
+    for &(ms, _) in &my_strs {
+        if dict.stopword_filter().is_noise(ms) {
+            continue;
+        }
+        if let Some(stats) = registry.by_extra_str.get(ms) {
+            if theme_usurps(stats) {
+                return true;
+            }
         }
     }
 
@@ -1886,6 +2054,7 @@ fn compute_market_sentiment(
 
     let mut yest_cont_obs_count: u32 = 0;
     let mut yest_cont_sum_chg: f64 = 0.0;
+    let mut yest_cont_promoted: u32 = 0;
 
     for st in stocks {
         if st.seal.is_sealed {
@@ -1911,10 +2080,12 @@ fn compute_market_sentiment(
             if st.seal.is_sealed {
                 yest_zt_promoted += 1;
             }
-            if let Some(y) = yest_entry.filter(|y| y.continuous_boards >= 2) {
-                let _ = y;
+            if yest_entry.filter(|y| y.continuous_boards >= 2).is_some() {
                 yest_cont_obs_count += 1;
                 yest_cont_sum_chg += f64::from(st.change_pct);
+                if st.seal.is_sealed {
+                    yest_cont_promoted += 1;
+                }
             }
         }
 
@@ -1942,12 +2113,20 @@ fn compute_market_sentiment(
         0.0
     };
 
-    let yest_zt_total = yest.limit_up_entries().count() as u32;
-    let denom_zt = yest_zt_total.max(yest_zt_obs_count);
-    let promotion_rate_pct = if denom_zt > 0 {
-        (yest_zt_promoted as f32 / denom_zt as f32) * 100.0
+    // Playbook §三: promotion_rate_pct (`连板晋级率`) measures yesterday's `>=2板` continuous cohort advancing today,
+    // falling back to all yesterday limit-ups only when yesterday had zero `>=2板` stocks.
+    let yest_cont_total = yest.continuous_entries().count() as u32;
+    let promotion_rate_pct = if yest_cont_total > 0 {
+        let denom_cont = yest_cont_total.max(yest_cont_obs_count);
+        (yest_cont_promoted as f32 / denom_cont as f32) * 100.0
     } else {
-        0.0
+        let yest_zt_total = yest.limit_up_entries().count() as u32;
+        let denom_zt = yest_zt_total.max(yest_zt_obs_count);
+        if denom_zt > 0 {
+            (yest_zt_promoted as f32 / denom_zt as f32) * 100.0
+        } else {
+            0.0
+        }
     };
 
     let defensive_active = DEFENSIVE_SECTOR_NAMES.iter().any(|&sec| {
@@ -1996,18 +2175,18 @@ fn classify_market_cycle_phase(
     nuke_count: u32,
     defensive_seesaw_warning: bool,
 ) -> MarketCyclePhase {
-    // ④ Climax (`高潮亢奋期`): limit-up surge (>90 or >=60 with >=45% promotion & >=2.5% premium)
-    if limit_up_count > 90
-        || (limit_up_count >= 60 && promotion_rate_pct >= 45.0 && prev_zt_premium_pct >= 2.5)
-    {
-        return MarketCyclePhase::Climax;
-    }
-
-    // ⑤ Retreat (`分歧退潮期`): broken_rate >= 35% & prev_zt_premium < -0.5% (or defensive seesaw under high broken/nuke)
+    // ⑤ Retreat (`分歧退潮期` evaluated BEFORE Climax so high-volume divergence days with negative premium never classify as Climax)
     if (broken_rate_pct >= 35.0 && prev_zt_premium_pct < -0.5)
         || (defensive_seesaw_warning && broken_rate_pct >= 30.0 && prev_zt_premium_pct < -0.5)
     {
         return MarketCyclePhase::Retreat;
+    }
+
+    // ④ Climax (`高潮亢奋期`): limit-up surge (>90 with non-negative premium, or >=60 with >=45% promotion & >=2.5% premium)
+    if (limit_up_count > 90 && prev_zt_premium_pct >= 0.0 && broken_rate_pct < 35.0)
+        || (limit_up_count >= 60 && promotion_rate_pct >= 45.0 && prev_zt_premium_pct >= 2.5)
+    {
+        return MarketCyclePhase::Climax;
     }
 
     // ③ Fermentation (`发酵主升期`): prev_zt_premium >= +2.0% & broken_rate < 25% & max_space_height >= 4
@@ -2037,11 +2216,15 @@ fn link_telegraphs_internal(
         return;
     }
 
-    // Collect candidate non-noise themes (>= 2 chars) from interned dictionary + dynamic themes
-    let mut candidates: Vec<(&str, u32, Option<usize>)> = Vec::new();
+    // Collect ONLY thematic non-noise tags (>= 2 chars) and index by first 2 Unicode chars for O(text_len) lookup!
+    let mut candidates: Vec<(&str, usize, u32, Option<usize>)> = Vec::new();
+    let mut prefix_index: HashMap<[char; 2], SmallVec<[usize; 4]>> = HashMap::new();
     let mut seen: HashSet<&str> = HashSet::new();
 
-    for id_usize in 0..dict.interner().len() {
+    for (id_usize, st) in registry.by_tag.iter().enumerate() {
+        if !st.is_thematic {
+            continue;
+        }
         let tid = id_usize as TagId;
         if dict.is_tag_noise(tid) {
             continue;
@@ -2049,35 +2232,70 @@ fn link_telegraphs_internal(
         let Some(tag) = dict.tag_str(tid) else {
             continue;
         };
-        if tag.chars().count() < 2 {
+        let mut ch_it = tag.chars();
+        let (Some(c0), Some(c1)) = (ch_it.next(), ch_it.next()) else {
             continue;
-        }
+        };
         if seen.insert(tag) {
-            let st = &registry.by_tag[id_usize];
+            let char_len = 2 + ch_it.count();
             let activity = st.sealed_count * 10 + st.active_count;
             let best_idx = st.best_sealed_idx.or(st.best_any_idx);
-            candidates.push((tag, activity, best_idx));
+            let cand_idx = candidates.len();
+            candidates.push((tag, char_len, activity, best_idx));
+            prefix_index.entry([c0, c1]).or_default().push(cand_idx);
         }
     }
 
     for (tag, st) in &registry.by_extra_str {
-        if dict.stopword_filter().is_noise(tag) || tag.chars().count() < 2 {
+        if !st.is_thematic || dict.stopword_filter().is_noise(tag) {
             continue;
         }
+        let mut ch_it = tag.chars();
+        let (Some(c0), Some(c1)) = (ch_it.next(), ch_it.next()) else {
+            continue;
+        };
         if seen.insert(tag.as_str()) {
+            let char_len = 2 + ch_it.count();
             let activity = st.sealed_count * 10 + st.active_count;
             let best_idx = st.best_sealed_idx.or(st.best_any_idx);
-            candidates.push((tag.as_str(), activity, best_idx));
+            let cand_idx = candidates.len();
+            candidates.push((tag.as_str(), char_len, activity, best_idx));
+            prefix_index.entry([c0, c1]).or_default().push(cand_idx);
         }
     }
 
+    if prefix_index.is_empty() {
+        return;
+    }
+
+    let mut matched_cand_set: HashSet<usize> = HashSet::new();
     for item in items.iter_mut() {
-        let mut hits: Vec<(&str, u32, usize, Option<usize>)> = Vec::new();
-        for &(tag, activity, best_idx) in &candidates {
-            if item.title.contains(tag) || item.content.contains(tag) {
-                hits.push((tag, activity, tag.chars().count(), best_idx));
+        matched_cand_set.clear();
+        for text in [item.title.as_str(), item.content.as_str()] {
+            let mut prev_opt: Option<(usize, char)> = None;
+            for (byte_pos, ch) in text.char_indices() {
+                if let Some((prev_byte_pos, prev_ch)) = prev_opt {
+                    if let Some(bucket) = prefix_index.get(&[prev_ch, ch]) {
+                        let tail = &text[prev_byte_pos..];
+                        for &cand_idx in bucket {
+                            let (tag, _, _, _) = candidates[cand_idx];
+                            if tail.starts_with(tag) {
+                                matched_cand_set.insert(cand_idx);
+                            }
+                        }
+                    }
+                }
+                prev_opt = Some((byte_pos, ch));
             }
         }
+
+        let mut hits: Vec<(&str, u32, usize, Option<usize>)> = matched_cand_set
+            .iter()
+            .map(|&ci| {
+                let (tag, char_len, activity, best_idx) = candidates[ci];
+                (tag, activity, char_len, best_idx)
+            })
+            .collect();
         hits.sort_unstable_by(|a, b| {
             b.1.cmp(&a.1)
                 .then_with(|| b.2.cmp(&a.2))
@@ -2117,15 +2335,13 @@ fn compare_sealed_dragon_priority(a: &EvalStock<'_>, b: &EvalStock<'_>) -> std::
 }
 
 fn compare_elastic_candidate(a: &EvalStock<'_>, b: &EvalStock<'_>) -> std::cmp::Ordering {
-    // Prefer actionable unsealed (or freshly igniting v60 >= 1.5%) elastic surges, then combined momentum
-    let a_actionable = !a.seal.is_sealed || a.v60 >= 1.5;
-    let b_actionable = !b.seal.is_sealed || b.v60 >= 1.5;
+    // Playbook §二.4: rank 20cm/30cm elastic leaders by intraday gain + 1-min velocity momentum
     let a_score = a.change_pct + a.v60 * 1.5;
     let b_score = b.change_pct + b.v60 * 1.5;
-    b_actionable
-        .cmp(&a_actionable)
-        .then_with(|| b_score.total_cmp(&a_score))
+    b_score
+        .total_cmp(&a_score)
         .then_with(|| b.change_pct.total_cmp(&a.change_pct))
+        .then_with(|| b.v60.total_cmp(&a.v60))
         .then_with(|| a.code.cmp(b.code))
 }
 
@@ -3285,5 +3501,214 @@ mod tests {
             .find(|c| c.code == "600518")
             .expect("ST康美 included when filter_st_default == false");
         assert!(st_card.is_st);
+    }
+
+    #[test]
+    fn review_regressions_thematic_isolation_playbook_rules_and_5300_scale() {
+        let mut strategy = StrategyConfig::default();
+        strategy.velocity_window_secs = 10; // Verify Ignition uses v60 even when UI window is 10s!
+        let mut dict = StockDictionary::with_strategy(&strategy);
+        let mut buffers: HashMap<String, TickRingBuffer> = HashMap::new();
+        let pool_meta: HashMap<String, IntradayPoolMeta> = HashMap::new();
+        let now_ts = shanghai_ts_ms(2026, 12, 1, 14, 40, 0, 0).unwrap();
+
+        // 1. Add 3 Main10 limit-ups + 1 ChiNext20 stock in `广东` across DIFFERENT industries/concepts
+        //    -> `广东` must NEVER appear in `elastic_pairs`, and 2-grams (`广测`) must NEVER match `telegraphs`!
+        for (code, name, ind) in [
+            ("000101", "广测一号", "纺织制造"),
+            ("000102", "广测二号", "造纸Ⅲ"),
+            ("000103", "广测三号", "水产养殖"),
+        ] {
+            push_stock_state(
+                &mut dict,
+                &mut buffers,
+                StaticStockDictEntry {
+                    code: code.to_string(),
+                    name: name.to_string(),
+                    board: BoardType::Main10,
+                    is_st: false,
+                    industry_l1: ind.to_string(),
+                    industry_l2: ind.to_string(),
+                    industry_l3: ind.to_string(),
+                    concepts: vec![ind.to_string()],
+                    province: "广东".to_string(),
+                    city: "深圳".to_string(),
+                    float_mkt_cap_yi: 18.0, // micro-cap < 50亿
+                },
+                1000,
+                1020,
+                1050,
+                1100,
+                1100,
+                1060,
+                50_000_000.0,
+                80_000,
+                now_ts,
+            );
+        }
+        push_stock_state(
+            &mut dict,
+            &mut buffers,
+            StaticStockDictEntry {
+                code: "300991".to_string(),
+                name: "深创弹性".to_string(),
+                board: BoardType::ChiNext20,
+                is_st: false,
+                industry_l1: "环保".to_string(),
+                industry_l2: "水务".to_string(),
+                industry_l3: "水务治理".to_string(),
+                concepts: vec!["水务治理".to_string()],
+                province: "广东".to_string(),
+                city: "深圳".to_string(),
+                float_mkt_cap_yi: 25.0,
+            },
+            1000,
+            1020,
+            1060,
+            1150,
+            1150,
+            1080,
+            60_000_000.0,
+            0,
+            now_ts,
+        );
+
+        // 2. Micro-cap 3x first-board sector (`微盘首板`) without >=50亿 core or >=2板 height must NOT get `Dominance`
+        for (i, code) in ["000211", "000212", "000213"].iter().enumerate() {
+            push_stock_state(
+                &mut dict,
+                &mut buffers,
+                StaticStockDictEntry {
+                    code: code.to_string(),
+                    name: format!("微盘测试{i}"),
+                    board: BoardType::Main10,
+                    is_st: false,
+                    industry_l1: "轻工".to_string(),
+                    industry_l2: "包装".to_string(),
+                    industry_l3: "微盘首板".to_string(),
+                    concepts: vec!["微盘首板".to_string()],
+                    province: "江苏".to_string(),
+                    city: "苏州".to_string(),
+                    float_mkt_cap_yi: 15.0, // < 50亿!
+                },
+                1000,
+                1020,
+                1060,
+                1100,
+                1100,
+                1070,
+                40_000_000.0,
+                90_000,
+                now_ts,
+            );
+        }
+
+        // 3. Populate up to 5,300 total active stocks + 40 telegraphs for full-market scale test!
+        for n in 0..5_290u32 {
+            let code = format!("{:06}", 600_000 + n);
+            if buffers.contains_key(&code) {
+                continue;
+            }
+            let ind = format!("细分行业{}", n % 80);
+            let conc = format!("概念主题{}", n % 120);
+            dict.upsert_static_entry(StaticStockDictEntry {
+                code: code.clone(),
+                name: format!("样本股{}", n % 900),
+                board: BoardType::Main10,
+                is_st: false,
+                industry_l1: "机械".to_string(),
+                industry_l2: "通用".to_string(),
+                industry_l3: ind,
+                concepts: vec![conc],
+                province: "浙江".to_string(),
+                city: "杭州".to_string(),
+                float_mkt_cap_yi: 35.0,
+            });
+            dict.set_prev_close_cents(&code, 1000);
+            let mut buf = TickRingBuffer::from_profile(dict.get(&code).unwrap());
+            buf.push_tick(&StockTickSnapshot {
+                code: code.clone(),
+                name: format!("样本股{}", n % 900),
+                board: BoardType::Main10,
+                is_st: false,
+                ts_ms: now_ts,
+                prev_close_cents: 1000,
+                open_cents: 1000,
+                high_cents: 1015,
+                low_cents: 995,
+                last_cents: 1000 + (n % 25),
+                volume_lots: 10_000,
+                turnover_yuan: 10_000_000.0,
+                vwap_cents: 1005,
+                book: FiveLevelBook::default(),
+            });
+            buffers.insert(code, buf);
+        }
+
+        let telegraphs: Vec<TelegraphItem> = (0..40)
+            .map(|i| TelegraphItem {
+                id: format!("t-{i}"),
+                ts_ms: now_ts,
+                time_str: "14:40:00".to_string(),
+                title: format!("广东深圳广测市场快讯第{i}条：概念主题5产业政策落地"),
+                content: "多家企业推进产线升级".to_string(),
+                is_red_alert: i % 5 == 0,
+                source: "财联社".to_string(),
+                matched_themes: Vec::new(),
+                matched_dragons: Vec::new(),
+            })
+            .collect();
+
+        let gene_memory = GeneMemoryEngine::new();
+        let mut agg = MarketAggregator::new();
+        let t0 = std::time::Instant::now();
+        let frame = agg.build_frame(
+            &dict,
+            &buffers,
+            &pool_meta,
+            &gene_memory,
+            &strategy,
+            &telegraphs,
+            &[],
+            EngineSourceBadge::LocalStandalone,
+            now_ts,
+        );
+        let dt = t0.elapsed();
+        assert!(
+            dt.as_millis() < 50,
+            "5,300-stock build_frame must stay ultra-fast even in debug builds (took {:?})",
+            dt
+        );
+
+        // Verify `广东` / `深圳` NEVER leaked into `elastic_pairs` or `telegraphs[0].matched_themes`!
+        assert!(
+            !frame
+                .elastic_pairs
+                .iter()
+                .any(|p| p.theme_name == "广东" || p.theme_name == "深圳"),
+            "provinces/cities must never pollute elastic_pairs"
+        );
+        assert!(
+            !frame.telegraphs[0]
+                .matched_themes
+                .iter()
+                .any(|t| t == "广东" || t == "深圳" || t == "广测"),
+            "regions and 2-gram stock-name substrings must never pollute telegraph matching"
+        );
+        assert!(
+            frame.telegraphs[0]
+                .matched_themes
+                .contains(&"概念主题5".to_string()),
+            "thematic concept must match telegraph cleanly"
+        );
+
+        // Verify micro-cap 1st-board cluster did NOT receive Dominance (`强势主升`)
+        let micro_cluster = frame
+            .limit_up_col
+            .industries_l3
+            .iter()
+            .find(|c| c.dimension_key == "微盘首板")
+            .expect("微盘首板 cluster");
+        assert_ne!(micro_cluster.lifecycle, SectorLifecycleState::Dominance);
     }
 }

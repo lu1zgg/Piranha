@@ -9,7 +9,8 @@ use piranha_proto::{
 
 use crate::calendar::{
     effective_trading_ms, format_shanghai_time, shanghai_datetime, shanghai_ms_of_day,
-    CALL_AUCTION_LOCK_MS, CALL_AUCTION_MATCH_MS, CALL_AUCTION_OPEN_MS, MORNING_OPEN_MS,
+    AFTERNOON_OPEN_MS, CALL_AUCTION_LOCK_MS, CALL_AUCTION_MATCH_MS, CALL_AUCTION_OPEN_MS,
+    MORNING_DURATION_MS, MORNING_OPEN_MS, TOTAL_TRADING_DURATION_MS,
 };
 use chrono::Datelike;
 use crate::dictionary::{calc_limit_prices_cents, StockStaticProfile};
@@ -28,6 +29,7 @@ pub const SEAL_ALERT_COOLDOWN_MS: i64 = 60_000;
 pub struct CompactTickSlot {
     pub ts_ms: i64,
     pub eff_trading_ms: Option<i64>,
+    pub clamped_eff_ms: i32,
     pub last_cents: u32,
     pub high_cents: u32,
     pub low_cents: u32,
@@ -363,7 +365,9 @@ impl TickRingBuffer {
             self.open_cents = tick.open_cents;
         }
 
+        let ms_of_day = shanghai_ms_of_day(tick.ts_ms);
         let eff_trading_ms = effective_trading_ms(tick.ts_ms);
+        let clamped_eff_ms = compute_clamped_eff_ms(ms_of_day, eff_trading_ms);
         if eff_trading_ms.is_some() && self.earliest_morning_cents == 0 && tick.last_cents > 0 {
             self.earliest_morning_cents = tick.last_cents;
         }
@@ -379,6 +383,7 @@ impl TickRingBuffer {
         let slot = CompactTickSlot {
             ts_ms: tick.ts_ms,
             eff_trading_ms,
+            clamped_eff_ms,
             last_cents: tick.last_cents,
             high_cents: tick.high_cents,
             low_cents: tick.low_cents,
@@ -418,7 +423,6 @@ impl TickRingBuffer {
         self.latest_book.ask_prices_cents = tick.book.ask_prices_cents;
         self.latest_book.ask_vols_lots = tick.book.ask_vols_lots;
 
-        let ms_of_day = shanghai_ms_of_day(slot.ts_ms);
         let in_pre_match_auction = ms_of_day
             .map(|m| (CALL_AUCTION_OPEN_MS..CALL_AUCTION_MATCH_MS).contains(&m))
             .unwrap_or(false);
@@ -526,7 +530,7 @@ impl TickRingBuffer {
         calc_pct_delta(curr_slot.last_cents, base_cents)
     }
 
-    /// Computes `(10s, 30s, 60s, 180s)` velocities in a single pass over the 360-slot ring buffer.
+    /// Computes `(10s, 30s, 60s, 180s)` velocities via `O(log len)` binary searches over the 360-slot ring buffer.
     pub fn velocities_all(&self) -> (f32, f32, f32, f32) {
         let Some((curr_idx, curr_slot, curr_eff_ms)) = self.latest_continuous_slot() else {
             return (0.0, 0.0, 0.0, 0.0);
@@ -536,72 +540,16 @@ impl TickRingBuffer {
             return (0.0, 0.0, 0.0, 0.0);
         }
 
-        let targets = [
-            curr_eff_ms - 10_000,
-            curr_eff_ms - 30_000,
-            curr_eff_ms - 60_000,
-            curr_eff_ms - 180_000,
-        ];
-        let mut bases = [0u32; 4];
-        let mut resolved = [false; 4];
-
-        let early_fallback = if self.open_cents > 0 {
-            self.open_cents
-        } else {
-            self.earliest_morning_cents
-        };
-
-        for i in 0..4 {
-            if targets[i] < 0 && early_fallback > 0 {
-                bases[i] = early_fallback;
-                resolved[i] = true;
-            }
-        }
-
-        let mut oldest_cont_cents = curr_cents;
-        for k in (curr_idx + 1)..self.len {
-            let Some(slot) = self.slot_from_latest(k) else {
-                break;
-            };
-            let Some(slot_eff) = slot.eff_trading_ms else {
-                continue;
-            };
-            if slot.last_cents == 0 {
-                continue;
-            }
-            oldest_cont_cents = slot.last_cents;
-
-            let mut all_done = true;
-            for i in 0..4 {
-                if !resolved[i] {
-                    if targets[i] >= 0 && slot_eff <= targets[i] {
-                        bases[i] = slot.last_cents;
-                        resolved[i] = true;
-                    } else {
-                        all_done = false;
-                    }
-                }
-            }
-            if all_done {
-                break;
-            }
-        }
-
-        for i in 0..4 {
-            if !resolved[i] {
-                bases[i] = if targets[i] <= 0 && early_fallback > 0 {
-                    early_fallback
-                } else {
-                    oldest_cont_cents
-                };
-            }
-        }
+        let b10 = self.find_velocity_base_cents(curr_idx, curr_eff_ms, 10_000);
+        let b30 = self.find_velocity_base_cents(curr_idx, curr_eff_ms, 30_000);
+        let b60 = self.find_velocity_base_cents(curr_idx, curr_eff_ms, 60_000);
+        let b180 = self.find_velocity_base_cents(curr_idx, curr_eff_ms, 180_000);
 
         (
-            calc_pct_delta(curr_cents, bases[0]),
-            calc_pct_delta(curr_cents, bases[1]),
-            calc_pct_delta(curr_cents, bases[2]),
-            calc_pct_delta(curr_cents, bases[3]),
+            calc_pct_delta(curr_cents, b10),
+            calc_pct_delta(curr_cents, b30),
+            calc_pct_delta(curr_cents, b60),
+            calc_pct_delta(curr_cents, b180),
         )
     }
 
@@ -765,32 +713,74 @@ impl TickRingBuffer {
             return early_fallback;
         }
 
-        let mut oldest_cont_cents = self
+        let curr_cents = self
             .slot_from_latest(curr_idx)
             .map(|s| s.last_cents)
             .unwrap_or(0);
+        if curr_idx + 1 >= self.len {
+            return if target_eff_ms <= 0 && early_fallback > 0 {
+                early_fallback
+            } else {
+                curr_cents
+            };
+        }
 
-        for k in (curr_idx + 1)..self.len {
-            let Some(slot) = self.slot_from_latest(k) else {
-                break;
-            };
-            let Some(slot_eff) = slot.eff_trading_ms else {
-                continue;
-            };
-            if slot.last_cents == 0 {
-                continue;
+        if target_eff_ms >= 0 {
+            // Binary search over monotonically non-increasing `clamped_eff_ms` in `(curr_idx + 1)..self.len`
+            let target_i32 = target_eff_ms as i32;
+            let mut lo = curr_idx + 1;
+            let mut hi = self.len;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let mid_clamped = self.slot_from_latest(mid).map_or(-1, |s| s.clamped_eff_ms);
+                if mid_clamped <= target_i32 {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
             }
-            oldest_cont_cents = slot.last_cents;
-            if target_eff_ms >= 0 && slot_eff <= target_eff_ms {
-                return slot.last_cents;
+
+            for k in lo..self.len {
+                let Some(slot) = self.slot_from_latest(k) else {
+                    break;
+                };
+                if slot.clamped_eff_ms < 0 {
+                    break;
+                }
+                if slot.eff_trading_ms.is_some() && slot.last_cents > 0 {
+                    return slot.last_cents;
+                }
             }
         }
 
         if target_eff_ms <= 0 && early_fallback > 0 {
-            early_fallback
-        } else {
-            oldest_cont_cents
+            return early_fallback;
         }
+
+        // Buffer has not yet accumulated `window_ms` of history: binary search for oldest continuous slot (`clamped_eff_ms >= 0`)
+        let mut lo = curr_idx + 1;
+        let mut hi = self.len;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let mid_clamped = self.slot_from_latest(mid).map_or(-1, |s| s.clamped_eff_ms);
+            if mid_clamped >= 0 {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        // `lo - 1` is the largest index with `clamped_eff_ms >= 0`
+        let mut k = lo.saturating_sub(1);
+        while k > curr_idx {
+            if let Some(slot) = self.slot_from_latest(k) {
+                if slot.eff_trading_ms.is_some() && slot.last_cents > 0 {
+                    return slot.last_cents;
+                }
+            }
+            k -= 1;
+        }
+
+        curr_cents
     }
 
     fn update_call_auction(
@@ -1062,6 +1052,23 @@ impl TickRingBuffer {
             drop_pct,
             message,
         })
+    }
+}
+
+#[inline]
+fn compute_clamped_eff_ms(ms_of_day: Option<i64>, eff_trading_ms: Option<i64>) -> i32 {
+    if let Some(eff) = eff_trading_ms {
+        return eff as i32;
+    }
+    let Some(m) = ms_of_day else {
+        return -1;
+    };
+    if m < MORNING_OPEN_MS {
+        -1
+    } else if m <= AFTERNOON_OPEN_MS {
+        MORNING_DURATION_MS as i32
+    } else {
+        TOTAL_TRADING_DURATION_MS as i32 + 1
     }
 }
 

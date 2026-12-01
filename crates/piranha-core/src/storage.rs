@@ -3,7 +3,7 @@
 //! `RadarFrame` archive (`<= ts_ms` sub-millisecond playback & retention pruning).
 
 use std::collections::HashSet;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -22,8 +22,18 @@ pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
 /// Maximum decompressed payload size for a single stored item (`32 MiB`).
 const MAX_SINGLE_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
 
-/// Maximum decompressed payload size for bulk day/dictionary archive imports (`256 MiB`).
+/// Maximum compressed payload size for a single `frame_zstd` row (`16 MiB`).
+const MAX_SINGLE_COMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum decompressed envelope size for bulk day/dictionary archive imports (`256 MiB`).
 const MAX_BULK_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
+
+/// Maximum number of replay frames allowed in a single day archive (`50,000`).
+const MAX_REPLAY_DAY_FRAMES: usize = 50_000;
+
+/// Streaming day-archive header magic (`"PRNHSDAY"`) + format version `1`.
+const REPLAY_DAY_ARCHIVE_MAGIC: &[u8; 8] = b"PRNHSDAY";
+const REPLAY_DAY_ARCHIVE_VERSION: u32 = 1;
 
 const KV_STRATEGY_CONFIG: &str = "strategy_config";
 const KV_THS_COOKIE: &str = "ths_cookie";
@@ -45,6 +55,8 @@ pub enum StorageError {
     Io(#[from] std::io::Error),
     #[error("decompressed zstd payload exceeded safety cap ({max_bytes} bytes)")]
     DecompressedSizeExceeded { max_bytes: usize },
+    #[error("invalid replay day archive format: {reason}")]
+    InvalidArchiveFormat { reason: String },
     #[error("storage mutex poisoned")]
     LockPoisoned,
 }
@@ -402,51 +414,162 @@ impl CoreStorage {
         Ok(deleted)
     }
 
-    /// Exports an entire trading day's `RadarFrame` sequence (chronological `ts_ms ASC`) as a single Zstd-compressed MsgPack blob.
+    /// Streams an entire trading day's already-compressed `(trading_date, ts_ms, frame_zstd)` rows
+    /// (chronological `ts_ms ASC`) into a length-prefixed Zstd envelope WITHOUT inflating `RadarFrame`s
+    /// in RAM, keeping peak memory `< 60 MB` even for 14,400 full-day snapshots on a 4C4G VPS.
     pub fn export_replay_day_zstd(&self, trading_date: &str) -> StorageResult<Vec<u8>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
-            "SELECT frame_zstd FROM replay_frames
+            "SELECT trading_date, ts_ms, frame_zstd FROM replay_frames
              WHERE trading_date = ?1
              ORDER BY ts_ms ASC;",
         )?;
-        let blobs: Vec<Vec<u8>> = stmt
-            .query_map(params![trading_date.trim()], |row| row.get::<_, Vec<u8>>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(stmt);
-        drop(conn);
 
-        let mut frames: Vec<RadarFrame> = Vec::with_capacity(blobs.len());
-        for blob in &blobs {
-            frames.push(decode_zstd(blob, MAX_SINGLE_DECOMPRESSED_BYTES)?);
+        let mut encoder = zstd::Encoder::new(Vec::new(), 1)?;
+        encoder.write_all(REPLAY_DAY_ARCHIVE_MAGIC)?;
+        encoder.write_all(&REPLAY_DAY_ARCHIVE_VERSION.to_le_bytes())?;
+
+        let mut rows = stmt.query(params![trading_date.trim()])?;
+        while let Some(row) = rows.next()? {
+            let row_date: String = row.get(0)?;
+            let ts_ms: i64 = row.get(1)?;
+            let frame_zstd: Vec<u8> = row.get(2)?;
+
+            let date_bytes = row_date.trim().as_bytes();
+            if date_bytes.is_empty() || date_bytes.len() > 32 {
+                return Err(StorageError::InvalidArchiveFormat {
+                    reason: format!("invalid trading_date length {}", date_bytes.len()),
+                });
+            }
+            if frame_zstd.is_empty() || frame_zstd.len() > MAX_SINGLE_COMPRESSED_BYTES {
+                return Err(StorageError::InvalidArchiveFormat {
+                    reason: format!("invalid frame_zstd byte length {}", frame_zstd.len()),
+                });
+            }
+
+            encoder.write_all(&[1u8])?;
+            encoder.write_all(&(date_bytes.len() as u16).to_le_bytes())?;
+            encoder.write_all(date_bytes)?;
+            encoder.write_all(&ts_ms.to_le_bytes())?;
+            encoder.write_all(&(frame_zstd.len() as u32).to_le_bytes())?;
+            encoder.write_all(&frame_zstd)?;
         }
-        encode_zstd(&frames, DEFAULT_ZSTD_LEVEL)
+
+        // Write end-of-stream sentinel
+        encoder.write_all(&[0u8])?;
+        Ok(encoder.finish()?)
     }
 
-    /// Imports an exported trading-day Zstd archive blob back into `replay_frames`, returning frame count.
+    /// Streams an exported trading-day archive back into `replay_frames`, validating each individual
+    /// `frame_zstd` one-by-one (`<= 32 MiB`) inside an atomic SQLite transaction without holding
+    /// multiple decompressed `RadarFrame`s in RAM.
     pub fn import_replay_day_zstd(&self, zstd_blob: &[u8]) -> StorageResult<usize> {
-        let frames: Vec<RadarFrame> = decode_zstd(zstd_blob, MAX_BULK_DECOMPRESSED_BYTES)?;
-        let mut encoded = Vec::with_capacity(frames.len());
-        for f in &frames {
-            encoded.push((
-                f.trading_date.trim().to_string(),
-                f.ts_ms,
-                encode_zstd(f, DEFAULT_ZSTD_LEVEL)?,
-            ));
+        let decoder = zstd::Decoder::new(zstd_blob)?;
+        let mut reader = decoder.take((MAX_BULK_DECOMPRESSED_BYTES as u64).saturating_add(1));
+
+        let mut magic = [0u8; 8];
+        reader.read_exact(&mut magic)?;
+        if &magic != REPLAY_DAY_ARCHIVE_MAGIC {
+            return Err(StorageError::InvalidArchiveFormat {
+                reason: "bad archive magic header".to_string(),
+            });
+        }
+
+        let mut ver_buf = [0u8; 4];
+        reader.read_exact(&mut ver_buf)?;
+        let version = u32::from_le_bytes(ver_buf);
+        if version != REPLAY_DAY_ARCHIVE_VERSION {
+            return Err(StorageError::InvalidArchiveFormat {
+                reason: format!("unsupported archive version {version}"),
+            });
         }
 
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
+        let mut imported_count = 0usize;
         {
             let mut stmt = tx.prepare(
                 "INSERT OR REPLACE INTO replay_frames (trading_date, ts_ms, frame_zstd) VALUES (?1, ?2, ?3);",
             )?;
-            for (date, ts_ms, blob) in &encoded {
-                stmt.execute(params![date, ts_ms, blob])?;
+
+            loop {
+                if reader.limit() == 0 {
+                    return Err(StorageError::DecompressedSizeExceeded {
+                        max_bytes: MAX_BULK_DECOMPRESSED_BYTES,
+                    });
+                }
+
+                let mut tag = [0u8; 1];
+                reader.read_exact(&mut tag)?;
+                if tag[0] == 0 {
+                    break;
+                }
+                if tag[0] != 1 {
+                    return Err(StorageError::InvalidArchiveFormat {
+                        reason: format!("unexpected record tag {}", tag[0]),
+                    });
+                }
+                if imported_count >= MAX_REPLAY_DAY_FRAMES {
+                    return Err(StorageError::InvalidArchiveFormat {
+                        reason: format!(
+                            "replay archive exceeded max frames ({MAX_REPLAY_DAY_FRAMES})"
+                        ),
+                    });
+                }
+
+                let mut date_len_buf = [0u8; 2];
+                reader.read_exact(&mut date_len_buf)?;
+                let date_len = usize::from(u16::from_le_bytes(date_len_buf));
+                if date_len == 0 || date_len > 32 {
+                    return Err(StorageError::InvalidArchiveFormat {
+                        reason: format!("invalid trading_date length {date_len}"),
+                    });
+                }
+                let mut date_bytes = vec![0u8; date_len];
+                reader.read_exact(&mut date_bytes)?;
+                let trading_date =
+                    std::str::from_utf8(&date_bytes).map_err(|_| StorageError::InvalidArchiveFormat {
+                        reason: "non-utf8 trading_date".to_string(),
+                    })?;
+
+                let mut ts_buf = [0u8; 8];
+                reader.read_exact(&mut ts_buf)?;
+                let ts_ms = i64::from_le_bytes(ts_buf);
+
+                let mut blob_len_buf = [0u8; 4];
+                reader.read_exact(&mut blob_len_buf)?;
+                let blob_len = u32::from_le_bytes(blob_len_buf) as usize;
+                if blob_len == 0 || blob_len > MAX_SINGLE_COMPRESSED_BYTES {
+                    return Err(StorageError::InvalidArchiveFormat {
+                        reason: format!("invalid frame_zstd length {blob_len}"),
+                    });
+                }
+                if (blob_len as u64) > reader.limit() {
+                    return Err(StorageError::DecompressedSizeExceeded {
+                        max_bytes: MAX_BULK_DECOMPRESSED_BYTES,
+                    });
+                }
+
+                let mut frame_zstd = vec![0u8; blob_len];
+                reader.read_exact(&mut frame_zstd)?;
+
+                // Validate single compressed frame (`<= 32 MiB` inflated) and drop immediately
+                let validated: RadarFrame =
+                    decode_zstd(&frame_zstd, MAX_SINGLE_DECOMPRESSED_BYTES)?;
+                if validated.trading_date.trim() != trading_date.trim() || validated.ts_ms != ts_ms
+                {
+                    return Err(StorageError::InvalidArchiveFormat {
+                        reason: "frame header metadata mismatch".to_string(),
+                    });
+                }
+                drop(validated);
+
+                stmt.execute(params![trading_date.trim(), ts_ms, frame_zstd])?;
+                imported_count += 1;
             }
         }
         tx.commit()?;
-        Ok(encoded.len())
+        Ok(imported_count)
     }
 
     /// Batch-inserts daily stock history records and trims dates beyond `MAX_GENE_MEMORY_DAYS` (`90`),
@@ -772,5 +895,74 @@ mod tests {
 
         drop(store);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn streaming_multi_frame_day_export_import_and_corrupted_rollback() {
+        let src = CoreStorage::open_in_memory().unwrap();
+        let frame_total = 320usize;
+        let base_ts = 1_764_552_600_000_i64;
+
+        for i in 0..frame_total {
+            let mut f = sample_radar_frame(
+                "2026-12-02",
+                base_ts + (i as i64) * 500,
+                (i + 1) as u64,
+                "09:30:00",
+            );
+            f.sentiment.limit_up_count = (20 + (i % 70)) as u32;
+            src.append_replay_frame(&f).unwrap();
+        }
+
+        let archive_blob = src.export_replay_day_zstd("2026-12-02").unwrap();
+        // Verify Zstd outer magic bytes (0xFD2FB528 LE)
+        assert_eq!(&archive_blob[0..4], &[0x28, 0xB5, 0x2F, 0xFD]);
+
+        let dst = CoreStorage::open_in_memory().unwrap();
+        let imported = dst.import_replay_day_zstd(&archive_blob).unwrap();
+        assert_eq!(imported, frame_total);
+        assert_eq!(dst.list_replay_days().unwrap()[0].frame_count, frame_total as u32);
+
+        // Verify exact frame lookup across beginning, middle, and end
+        let mid_frame = dst
+            .query_replay_frame_at("2026-12-02", base_ts + 155 * 500 + 200)
+            .unwrap()
+            .unwrap();
+        assert_eq!(mid_frame.seq, 156);
+        assert_eq!(mid_frame.sentiment.limit_up_count, (20 + (155 % 70)) as u32);
+
+        // Verify corrupted / mismatched archive rejects and rolls back atomically
+        let clean_dst = CoreStorage::open_in_memory().unwrap();
+        let mut bad_stream = zstd::Encoder::new(Vec::new(), 1).unwrap();
+        bad_stream.write_all(REPLAY_DAY_ARCHIVE_MAGIC).unwrap();
+        bad_stream
+            .write_all(&REPLAY_DAY_ARCHIVE_VERSION.to_le_bytes())
+            .unwrap();
+        // Record 1: valid frame
+        let valid_f = sample_radar_frame("2026-12-02", base_ts, 1, "09:30:00");
+        let valid_zstd = encode_zstd(&valid_f, DEFAULT_ZSTD_LEVEL).unwrap();
+        bad_stream.write_all(&[1u8]).unwrap();
+        bad_stream.write_all(&(10u16).to_le_bytes()).unwrap();
+        bad_stream.write_all(b"2026-12-02").unwrap();
+        bad_stream.write_all(&base_ts.to_le_bytes()).unwrap();
+        bad_stream
+            .write_all(&(valid_zstd.len() as u32).to_le_bytes())
+            .unwrap();
+        bad_stream.write_all(&valid_zstd).unwrap();
+        // Record 2: invalid inner zstd bytes -> must trigger error AND roll back Record 1!
+        bad_stream.write_all(&[1u8]).unwrap();
+        bad_stream.write_all(&(10u16).to_le_bytes()).unwrap();
+        bad_stream.write_all(b"2026-12-02").unwrap();
+        bad_stream.write_all(&(base_ts + 500).to_le_bytes()).unwrap();
+        bad_stream.write_all(&(6u32).to_le_bytes()).unwrap();
+        bad_stream.write_all(b"BADZST").unwrap();
+        bad_stream.write_all(&[0u8]).unwrap();
+        let bad_blob = bad_stream.finish().unwrap();
+
+        assert!(clean_dst.import_replay_day_zstd(&bad_blob).is_err());
+        assert!(
+            clean_dst.list_replay_days().unwrap().is_empty(),
+            "failed import must roll back partial inserts atomically"
+        );
     }
 }

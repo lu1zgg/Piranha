@@ -3,7 +3,7 @@
 //! `YesterdayCohort` tracker for overnight premium, promotion rate, `"弱转强"`,
 //! and `CutoffDragon` (`卡位龙头`) / `MiniHudSnapshot::retreat_pool` evaluation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use piranha_proto::{BoardType, StockGeneBadges};
 use serde::{Deserialize, Serialize};
@@ -234,7 +234,7 @@ impl GeneMemoryEngine {
     where
         I: IntoIterator<Item = DailyStockHistoryRecord>,
     {
-        let mut touched_codes: Vec<String> = Vec::new();
+        let mut touched_codes: HashSet<String> = HashSet::new();
         for mut rec in records {
             let norm = normalize_stock_code(&rec.code).to_string();
             if norm.is_empty() || rec.trading_date.trim().is_empty() {
@@ -263,9 +263,7 @@ impl GeneMemoryEngine {
                 state.records.push(rec);
             }
 
-            if !touched_codes.contains(&norm) {
-                touched_codes.push(norm);
-            }
+            touched_codes.insert(norm);
         }
 
         for code in touched_codes {
@@ -374,8 +372,7 @@ impl GeneMemoryEngine {
                 index_pct: intraday_index_change_pct.unwrap_or(0.0),
             });
             badges.severe_abnormal_warning =
-                badges.severe_abnormal_warning
-                    || evaluate_severe_abnormal(&state.recent_30d_returns, board, live_sample);
+                evaluate_severe_abnormal(&state.recent_30d_returns, board, live_sample);
         }
         badges
     }
@@ -835,5 +832,45 @@ mod tests {
             .yesterday_cohort_mut()
             .enrich_seal_meta("002100", 3, 50_000_000.0);
         assert!(engine.yesterday_cohort().is_prev_was_weak("002100"));
+
+        // 3. Non-sticky intraday rollover: when d-10 surge rolls out of the 10-day window and today drops -10%,
+        //    `badges_with_intraday` must clear `severe_abnormal_warning` to false rather than sticking to yesterday's flag!
+        let mut roll_recs = Vec::new();
+        // Days 1..=4: four ChiNext20 +20% boards (+107.4% -> triggers severe warning when within 10d),
+        // followed by Days 5..=10: six flat 0% consolidation days (10d total still +107.4% at Day 10 close).
+        let mut p = 1000u32;
+        for d in 1..=10u32 {
+            let c = if d <= 4 { (p * 120 + 50) / 100 } else { p };
+            roll_recs.push(make_rec(
+                &format!("2026-10-{d:02}"),
+                "300777",
+                p,
+                p,
+                c,
+                0.0,
+                d <= 4,
+                d <= 4,
+                if d <= 4 { d as u8 } else { 0 },
+                false,
+            ));
+            p = c;
+        }
+        let roll_engine = GeneMemoryEngine::from_records(roll_recs);
+        assert!(
+            roll_engine.badges("300777").severe_abnormal_warning,
+            "at Day 10 close, 10d cumulative deviation is +107.4% >= +90%"
+        );
+        // On Day 11 intraday (-12.0%), Day 1 (+20%) rolls out of the 10d window [Day 2..=Day 11]:
+        // Days 2..=4 (+72.8%) * 0.88 = +52.1% (< 90%) and only 1x 30% trigger (< 2) -> warning clears!
+        let d11_live = roll_engine.badges_with_intraday(
+            "300777",
+            Some(BoardType::ChiNext20),
+            Some(-12.0),
+            Some(0.0),
+        );
+        assert!(
+            !d11_live.severe_abnormal_warning,
+            "intraday rollover out of 10d window must clear severe_abnormal_warning without sticky OR"
+        );
     }
 }
