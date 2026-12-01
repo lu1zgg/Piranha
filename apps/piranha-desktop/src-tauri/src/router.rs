@@ -88,6 +88,7 @@ pub struct RouterConnectionState {
     pub cloud_configured: bool,
     pub cloud_addr: Option<String>,
     pub cloud_node_name: Option<String>,
+    pub cloud_server_fingerprint: Option<String>,
     pub cloud_latency_ms: Option<u32>,
     pub local_engine_active: bool,
     pub last_error: Option<String>,
@@ -229,6 +230,7 @@ impl EngineSourceRouter {
             cloud_configured: false,
             cloud_addr: None,
             cloud_node_name: None,
+            cloud_server_fingerprint: None,
             cloud_latency_ms: None,
             local_engine_active: initial_local_active,
             last_error: None,
@@ -311,16 +313,46 @@ impl EngineSourceRouter {
         reply_rx.await.map_err(|_| RouterError::RouterStopped)
     }
 
-    /// Connects to a remote `piranha-server` via encrypted `PRNH` binary TCP, authenticates,
-    /// activates live streaming, puts the embedded local engine into `ForceSleep`, and updates
-    /// routing state.
+    /// Connects to a remote `piranha-server` via authenticated encrypted `PRNH` binary TCP,
+    /// enforcing explicit or TOFU-pinned Ed25519 server identity, persists verified TOFU pin in
+    /// local SQLite `kv_meta`, activates live streaming, puts the embedded local engine into
+    /// `ForceSleep`, and updates routing state.
     pub async fn connect_cloud(
         &self,
-        config: CloudConnectionConfig,
+        mut config: CloudConnectionConfig,
     ) -> Result<RouterConnectionState, RouterError> {
+        let trimmed_addr = config.addr.trim().to_string();
+        let tofu_key = format!("tofu_server_fp:{trimmed_addr}");
+
+        // H1 TOFU Enforcement: when no explicit fingerprint override is supplied, enforce any
+        // previously trusted Ed25519 fingerprint for this endpoint stored in local SQLite kv_meta.
+        let has_explicit_fp = config
+            .expected_server_fingerprint
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if !has_explicit_fp && !trimmed_addr.is_empty() {
+            if let Ok(Some(pinned_fp)) = self.inner.local_runtime.storage().get_kv(&tofu_key) {
+                if !pinned_fp.trim().is_empty() {
+                    config.expected_server_fingerprint = Some(pinned_fp);
+                }
+            }
+        }
+
         let client =
             CloudClient::connect_with_options(config.clone(), self.inner.config.client_options())
                 .await?;
+        let verified_fp = client.session_info().server_fingerprint.clone();
+        if !trimmed_addr.is_empty() {
+            let _ = self
+                .inner
+                .local_runtime
+                .storage()
+                .set_kv(&tofu_key, &verified_fp);
+        }
+        // Pin the verified fingerprint onto saved config so automatic failback probes enforce it!
+        config.expected_server_fingerprint = Some(verified_fp);
+
         let (reply_tx, reply_rx) = oneshot::channel();
         self.inner
             .action_tx
@@ -953,29 +985,42 @@ fn emit_unified_frame(shared: &Arc<RouterShared>, frame: RadarFrame) {
 }
 
 fn publish_status(shared: &Arc<RouterShared>, st: &SupervisorState) -> RouterConnectionState {
-    let (source_badge, cloud_node_name, cloud_latency_ms) = if let Some(cloud) = st.cloud.as_ref() {
-        let lat = cloud.latency_ms();
-        let node = cloud.session_info().node_name.clone();
-        (
-            EngineSourceBadge::CloudConnected {
-                latency_ms: lat,
-                node_name: node.clone(),
-            },
-            Some(node),
-            Some(lat),
-        )
-    } else if st.local_active {
-        (st.local_badge.clone(), None, None)
-    } else {
-        (
-            EngineSourceBadge::CloudConnected {
-                latency_ms: 0,
-                node_name: "云端未连接".to_string(),
-            },
-            None,
-            None,
-        )
-    };
+    let (source_badge, cloud_node_name, cloud_server_fingerprint, cloud_latency_ms) =
+        if let Some(cloud) = st.cloud.as_ref() {
+            let lat = cloud.latency_ms();
+            let node = cloud.session_info().node_name.clone();
+            let fp = cloud.session_info().server_fingerprint.clone();
+            (
+                EngineSourceBadge::CloudConnected {
+                    latency_ms: lat,
+                    node_name: node.clone(),
+                },
+                Some(node),
+                Some(fp),
+                Some(lat),
+            )
+        } else if st.local_active {
+            (
+                st.local_badge.clone(),
+                None,
+                st.cloud_config
+                    .as_ref()
+                    .and_then(|c| c.expected_server_fingerprint.clone()),
+                None,
+            )
+        } else {
+            (
+                EngineSourceBadge::CloudConnected {
+                    latency_ms: 0,
+                    node_name: "云端未连接".to_string(),
+                },
+                None,
+                st.cloud_config
+                    .as_ref()
+                    .and_then(|c| c.expected_server_fingerprint.clone()),
+                None,
+            )
+        };
 
     let state = RouterConnectionState {
         run_mode: st.run_mode,
@@ -983,6 +1028,7 @@ fn publish_status(shared: &Arc<RouterShared>, st: &SupervisorState) -> RouterCon
         cloud_configured: st.cloud_config.is_some(),
         cloud_addr: st.cloud_config.as_ref().map(|c| c.addr.clone()),
         cloud_node_name,
+        cloud_server_fingerprint,
         cloud_latency_ms,
         local_engine_active: st.local_active,
         last_error: st.last_error.clone(),
@@ -1220,15 +1266,22 @@ mod tests {
         let mut unified_sub = router.subscribe_frames();
 
         // Connect to real encrypted PRNH cloud server.
+        let expected_fp = server.server_fingerprint();
         let conn_state = router
             .connect_cloud(CloudConnectionConfig {
                 addr: server_addr.clone(),
                 username: "admin".to_string(),
                 password: "DragonPass888".to_string(),
                 device_name: "Test-MacBook".to_string(),
+                expected_server_fingerprint: Some(expected_fp.clone()),
             })
             .await
             .unwrap();
+
+        assert_eq!(
+            conn_state.cloud_server_fingerprint.as_deref(),
+            Some(expected_fp.as_str())
+        );
 
         assert_eq!(conn_state.run_mode, RunMode::CloudPreferred);
         assert!(matches!(
@@ -1359,7 +1412,8 @@ mod tests {
     async fn silent_blackhole_heartbeat_watchdog_triggers_failover_within_budget() {
         use piranha_proto::{
             decode_handshake_header, decode_handshake_payload, encode_handshake_packet,
-            ClientEnvelope, ServerEnvelope, ServerHandshake, HANDSHAKE_HEADER_LEN,
+            ClientEnvelope, ServerEnvelope, ServerHandshake, ServerIdentityKeypair,
+            HANDSHAKE_HEADER_LEN,
         };
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
@@ -1368,6 +1422,7 @@ mod tests {
         // all Ping frames (simulating a half-open network partition with no TCP FIN/RST).
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
+        let blackhole_id = ServerIdentityKeypair::generate();
         let blackhole_task = tokio::spawn(async move {
             let Ok((mut stream, _)) = listener.accept().await else {
                 return;
@@ -1386,7 +1441,9 @@ mod tests {
             let Ok(hello) = decode_handshake_payload(kind, &payload) else {
                 return;
             };
-            let Ok((challenge, cipher)) = ServerHandshake::respond(&hello) else {
+            let Ok((challenge, cipher)) =
+                ServerHandshake::respond(blackhole_id.signing_key(), &hello)
+            else {
                 return;
             };
             let _ = stream.write_all(&encode_handshake_packet(&challenge)).await;
@@ -1440,6 +1497,7 @@ mod tests {
                 username: "admin".to_string(),
                 password: "test-password".to_string(),
                 device_name: "Watchdog-Test".to_string(),
+                expected_server_fingerprint: None,
             })
             .await
             .unwrap();
@@ -1520,6 +1578,7 @@ mod tests {
                 username: "admin".to_string(),
                 password: "WrongPassword000".to_string(),
                 device_name: "Test-Client".to_string(),
+                expected_server_fingerprint: None,
             })
             .await
             .unwrap_err();
@@ -1538,6 +1597,7 @@ mod tests {
                 username: "admin".to_string(),
                 password: "RightSecret999".to_string(),
                 device_name: "Test-Client".to_string(),
+                expected_server_fingerprint: None,
             })
             .await
             .unwrap();
@@ -1622,6 +1682,114 @@ mod tests {
             Err(RouterError::CloudDisconnected)
         ));
 
+        router.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn tofu_and_explicit_ed25519_pin_reject_rogue_server_identity() {
+        let legit_runtime = build_in_memory_runtime(
+            "legit",
+            EngineSourceBadge::CloudConnected {
+                latency_ms: 1,
+                node_name: "合法云节点".to_string(),
+            },
+        );
+        let legit_auth = Arc::new(
+            AuthManager::new_with_credentials(
+                legit_runtime.storage().clone(),
+                "admin",
+                "LegitPass#2026",
+            )
+            .unwrap(),
+        );
+        let legit_server = PiranhaTcpServer::bind(
+            ServerConfig::new("127.0.0.1:0", "合法云节点"),
+            legit_runtime.clone(),
+            legit_auth,
+        )
+        .await
+        .unwrap();
+        let addr_str = legit_server.local_addr().to_string();
+        let legit_fp = legit_server.server_fingerprint();
+
+        let local_runtime = build_in_memory_runtime("local-tofu", EngineSourceBadge::LocalStandalone);
+        let router = EngineSourceRouter::with_local_runtime(local_runtime, RouterConfig::default());
+
+        // 1. Explicit wrong pin must fail handshake immediately BEFORE sending Login credentials!
+        let wrong_fp = "0".repeat(64);
+        let wrong_pin_err = router
+            .connect_cloud(CloudConnectionConfig {
+                addr: addr_str.clone(),
+                username: "admin".to_string(),
+                password: "LegitPass#2026".to_string(),
+                device_name: "Pin-Test".to_string(),
+                expected_server_fingerprint: Some(wrong_fp),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            wrong_pin_err,
+            RouterError::Cloud(CloudClientError::HandshakeFailed(_))
+        ));
+
+        // 2. First connection with None establishes TOFU pin in local SQLite & surfaces fingerprint
+        let state = router
+            .connect_cloud(CloudConnectionConfig {
+                addr: addr_str.clone(),
+                username: "admin".to_string(),
+                password: "LegitPass#2026".to_string(),
+                device_name: "Pin-Test".to_string(),
+                expected_server_fingerprint: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(state.cloud_server_fingerprint.as_deref(), Some(legit_fp.as_str()));
+
+        // 3. Shut down legit server and spin up a ROGUE server with a fresh Ed25519 key on the same addr
+        router.disconnect_cloud().await.unwrap();
+        legit_server.shutdown().await;
+
+        let rogue_runtime = build_in_memory_runtime(
+            "rogue",
+            EngineSourceBadge::CloudConnected {
+                latency_ms: 1,
+                node_name: "伪造中间人节点".to_string(),
+            },
+        );
+        let rogue_auth = Arc::new(
+            AuthManager::new_with_credentials(
+                rogue_runtime.storage().clone(),
+                "admin",
+                "LegitPass#2026",
+            )
+            .unwrap(),
+        );
+        let rogue_server = PiranhaTcpServer::bind(
+            ServerConfig::new(addr_str.clone(), "伪造中间人节点"),
+            rogue_runtime,
+            rogue_auth,
+        )
+        .await
+        .unwrap();
+        assert_ne!(rogue_server.server_fingerprint(), legit_fp);
+
+        // 4. Reconnecting with expected_server_fingerprint: None MUST FAIL because TOFU pin mismatches rogue key!
+        let tofu_reject = router
+            .connect_cloud(CloudConnectionConfig {
+                addr: addr_str,
+                username: "admin".to_string(),
+                password: "LegitPass#2026".to_string(),
+                device_name: "Pin-Test".to_string(),
+                expected_server_fingerprint: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            tofu_reject,
+            RouterError::Cloud(CloudClientError::HandshakeFailed(_))
+        ));
+
+        rogue_server.shutdown().await;
         router.shutdown().await;
     }
 }

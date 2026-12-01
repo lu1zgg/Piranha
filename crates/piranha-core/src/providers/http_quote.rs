@@ -1,6 +1,7 @@
 //! Tencent (`qt.gtimg.cn`) & Sina (`hq.sinajs.cn`) GB18030/GBK batch HTTP
 //! Level-1 snapshot parsers and concurrent chunked (`500` codes × `6` workers) fetchers.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,8 @@ pub const HTTP_QUOTE_CHUNK_SIZE: usize = 500;
 
 /// Maximum concurrent HTTP chunk requests per market-wide snapshot sweep.
 pub const HTTP_QUOTE_MAX_CONCURRENCY: usize = 6;
+
+const MAX_QUOTE_NAME_CHARS: usize = 128;
 
 const BROWSER_UA: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -126,7 +129,7 @@ pub fn parse_tencent_quote_line(line: &str, ts_ms: i64) -> Option<(StockTickSnap
         return None;
     }
 
-    let name = fields[1].trim().to_string();
+    let name: String = fields[1].trim().chars().take(MAX_QUOTE_NAME_CHARS).collect();
     let code = normalize_stock_code(fields[2]).to_string();
     if name.is_empty() || code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -211,12 +214,37 @@ pub fn parse_tencent_quote_bytes(
     bytes: &[u8],
     ts_ms: i64,
 ) -> Vec<(StockTickSnapshot, Option<f32>)> {
+    parse_tencent_quote_bytes_for_batch(bytes, ts_ms, None)
+}
+
+/// Decodes a GB18030/GBK Tencent batch response body, retaining ONLY quotes whose normalized
+/// 6-digit code belongs to `allowed_codes` when provided (rejecting unsolicited symbols).
+pub fn parse_tencent_quote_bytes_for_batch(
+    bytes: &[u8],
+    ts_ms: i64,
+    allowed_codes: Option<&HashSet<String>>,
+) -> Vec<(StockTickSnapshot, Option<f32>)> {
     let decoded = decode_gb18030(bytes);
-    decoded
-        .lines()
-        .flat_map(|l| l.split(';'))
-        .filter_map(|segment| parse_tencent_quote_line(segment, ts_ms))
-        .collect()
+    let mut seen: HashSet<String> = HashSet::new();
+    let max_items = allowed_codes.map(|s| s.len()).unwrap_or(usize::MAX);
+    let mut out = Vec::new();
+    for segment in decoded.lines().flat_map(|l| l.split(';')) {
+        if out.len() >= max_items {
+            break;
+        }
+        let Some((snap, cap)) = parse_tencent_quote_line(segment, ts_ms) else {
+            continue;
+        };
+        if let Some(allowed) = allowed_codes {
+            if !allowed.contains(&snap.code) {
+                continue;
+            }
+        }
+        if seen.insert(snap.code.clone()) {
+            out.push((snap, cap));
+        }
+    }
+    out
 }
 
 /// Parses a single Sina `hq.sinajs.cn` quote line (`var hq_str_sz002189="中光学,17.80,17.36,19.10,..."`).
@@ -247,7 +275,7 @@ pub fn parse_sina_quote_line(line: &str, ts_ms: i64) -> Option<StockTickSnapshot
         return None;
     }
 
-    let name = fields[0].trim().to_string();
+    let name: String = fields[0].trim().chars().take(MAX_QUOTE_NAME_CHARS).collect();
     if name.is_empty() {
         return None;
     }
@@ -305,11 +333,37 @@ pub fn parse_sina_quote_line(line: &str, ts_ms: i64) -> Option<StockTickSnapshot
 
 /// Decodes a GB18030/GBK Sina batch response body into `StockTickSnapshot` items.
 pub fn parse_sina_quote_bytes(bytes: &[u8], ts_ms: i64) -> Vec<StockTickSnapshot> {
+    parse_sina_quote_bytes_for_batch(bytes, ts_ms, None)
+}
+
+/// Decodes a GB18030/GBK Sina batch response body, retaining ONLY quotes whose normalized
+/// 6-digit code belongs to `allowed_codes` when provided (rejecting unsolicited symbols).
+pub fn parse_sina_quote_bytes_for_batch(
+    bytes: &[u8],
+    ts_ms: i64,
+    allowed_codes: Option<&HashSet<String>>,
+) -> Vec<StockTickSnapshot> {
     let decoded = decode_gb18030(bytes);
-    decoded
-        .lines()
-        .filter_map(|line| parse_sina_quote_line(line, ts_ms))
-        .collect()
+    let mut seen: HashSet<String> = HashSet::new();
+    let max_items = allowed_codes.map(|s| s.len()).unwrap_or(usize::MAX);
+    let mut out = Vec::new();
+    for line in decoded.lines() {
+        if out.len() >= max_items {
+            break;
+        }
+        let Some(snap) = parse_sina_quote_line(line, ts_ms) else {
+            continue;
+        };
+        if let Some(allowed) = allowed_codes {
+            if !allowed.contains(&snap.code) {
+                continue;
+            }
+        }
+        if seen.insert(snap.code.clone()) {
+            out.push(snap);
+        }
+    }
+    out
 }
 
 /// Reusable concurrent HTTP snapshot client for Tencent (`qt.gtimg.cn`) and Sina (`hq.sinajs.cn`).
@@ -409,6 +463,10 @@ impl HttpQuoteClient {
         for chunk in prefixed.chunks(self.chunk_size.max(1)) {
             let query_list = chunk.join(",");
             let url = format!("https://qt.gtimg.cn/q={query_list}");
+            let allowed_codes: HashSet<String> = chunk
+                .iter()
+                .map(|c| normalize_stock_code(c).to_string())
+                .collect();
             let client = self.client.clone();
             let timeout = self.request_timeout;
             let sem_clone = Arc::clone(&sem);
@@ -428,7 +486,7 @@ impl HttpQuoteClient {
                     .error_for_status()?;
                 let bytes = read_bounded_bytes(resp, MAX_HTTP_RESPONSE_BYTES).await?;
                 Ok::<Vec<(StockTickSnapshot, Option<f32>)>, ProviderError>(
-                    parse_tencent_quote_bytes(&bytes, ts_ms),
+                    parse_tencent_quote_bytes_for_batch(&bytes, ts_ms, Some(&allowed_codes)),
                 )
             });
         }
@@ -471,6 +529,10 @@ impl HttpQuoteClient {
         for chunk in prefixed.chunks(self.chunk_size.max(1)) {
             let query_list = chunk.join(",");
             let url = format!("https://hq.sinajs.cn/list={query_list}");
+            let allowed_codes: HashSet<String> = chunk
+                .iter()
+                .map(|c| normalize_stock_code(c).to_string())
+                .collect();
             let client = self.client.clone();
             let timeout = self.request_timeout;
             let sem_clone = Arc::clone(&sem);
@@ -490,7 +552,11 @@ impl HttpQuoteClient {
                     .await?
                     .error_for_status()?;
                 let bytes = read_bounded_bytes(resp, MAX_HTTP_RESPONSE_BYTES).await?;
-                Ok::<Vec<StockTickSnapshot>, ProviderError>(parse_sina_quote_bytes(&bytes, ts_ms))
+                Ok::<Vec<StockTickSnapshot>, ProviderError>(parse_sina_quote_bytes_for_batch(
+                    &bytes,
+                    ts_ms,
+                    Some(&allowed_codes),
+                ))
             });
         }
 
@@ -618,5 +684,12 @@ mod tests {
         assert_eq!(s1.board, BoardType::Bse30);
         assert_eq!(s1.last_cents, 2275);
         assert_eq!(s1.book.bid_vols_lots[0], 9_500);
+
+        // H4: Unsolicited symbol not in requested batch must be filtered out
+        let requested: HashSet<String> = HashSet::from(["002189".to_string()]);
+        let filtered_sina =
+            parse_sina_quote_bytes_for_batch(&gbk_bytes, 1_732_932_303_500, Some(&requested));
+        assert_eq!(filtered_sina.len(), 1);
+        assert_eq!(filtered_sina[0].code, "002189");
     }
 }

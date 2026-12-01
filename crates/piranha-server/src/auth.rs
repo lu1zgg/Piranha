@@ -1,13 +1,17 @@
-//! `Argon2id` credential manager backed by `CoreStorage` (`kv_meta`) and per-IP
-//! brute-force lockout state machine (`5` consecutive failures -> `30` minute IP ban).
+//! `Argon2id` credential manager backed by `CoreStorage` (`kv_meta`), persistent Ed25519
+//! server identity keypair bootstrap, credential-generation session revocation, and per-IP
+//! brute-force lockout state machine (`5` consecutive failures -> `30` minute IP ban) with
+//! active bans strictly isolated from evictable failure counters.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use argon2::Argon2;
 use password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use piranha_core::{CoreStorage, StorageError};
+use piranha_proto::ServerIdentityKeypair;
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -19,6 +23,9 @@ pub const KV_ADMIN_USERNAME: &str = "admin_username";
 /// SQLite `kv_meta` key storing the `Argon2id` PHC password hash string.
 pub const KV_ADMIN_PASSWORD_HASH: &str = "admin_password_hash";
 
+/// SQLite `kv_meta` key storing the persistent 32-byte Ed25519 server identity seed (64-char hex).
+pub const KV_SERVER_IDENTITY_SEED_HEX: &str = "server_identity_seed_hex";
+
 /// Default administrator username when `PIRANHA_ADMIN_USER` is unset.
 pub const DEFAULT_ADMIN_USERNAME: &str = "admin";
 
@@ -28,7 +35,7 @@ pub const MAX_FAILED_ATTEMPTS: u32 = 5;
 /// Temporary IP lockout duration upon reaching `MAX_FAILED_ATTEMPTS` (`30 minutes` in ms).
 pub const BAN_DURATION_MS: i64 = 30 * 60 * 1_000;
 
-/// Minimum required byte/character length when updating administrator password.
+/// Minimum required character length for administrator passwords (bootstrap & rotation).
 pub const MIN_PASSWORD_LEN: usize = 8;
 
 /// Maximum permitted password byte length to prevent Argon2 DoS allocations.
@@ -37,11 +44,27 @@ const MAX_PASSWORD_LEN: usize = 256;
 /// Maximum permitted username character length.
 const MAX_USERNAME_CHARS: usize = 64;
 
-/// Upper bound on tracked IP lockout records to guarantee bounded RAM on 4C4G VPS.
-const MAX_LOCKOUT_ENTRIES: usize = 10_000;
+/// Upper bound on tracked pre-ban IP failure counters to guarantee bounded RAM on 4C4G VPS.
+/// Active unexpired bans are stored separately and NEVER evicted to make room for failure counters.
+const MAX_FAILURE_COUNTER_ENTRIES: usize = 10_000;
 
 const ALPHANUMERIC_CHARSET: &[u8; 62] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+/// Loads the persistent Ed25519 server identity keypair from `CoreStorage` (`kv_meta`), or
+/// generates and atomically persists a fresh CSPRNG 32-byte seed on first launch.
+pub fn load_or_init_server_identity(
+    storage: &CoreStorage,
+) -> Result<ServerIdentityKeypair, StorageError> {
+    if let Some(existing_hex) = storage.get_kv(KV_SERVER_IDENTITY_SEED_HEX)? {
+        if let Ok(kp) = ServerIdentityKeypair::from_seed_hex(&existing_hex) {
+            return Ok(kp);
+        }
+    }
+    let kp = ServerIdentityKeypair::generate();
+    storage.set_kv(KV_SERVER_IDENTITY_SEED_HEX, &kp.to_seed_hex())?;
+    Ok(kp)
+}
 
 /// Errors returned during credential initialization or `change_credentials`.
 #[derive(Debug, Error)]
@@ -52,7 +75,7 @@ pub enum AuthError {
     #[error("原管理员口令校验失败")]
     InvalidOldPassword,
 
-    #[error("新口令长度不得少于 {MIN_PASSWORD_LEN} 位且不得超过 {MAX_PASSWORD_LEN} 字节")]
+    #[error("口令不满足安全策略：长度需为 {MIN_PASSWORD_LEN}..={MAX_PASSWORD_LEN} 且禁止首尾空格或控制字符")]
     WeakNewPassword,
 
     #[error("管理员账号名称无效（需为 1..={MAX_USERNAME_CHARS} 个可见字符）")]
@@ -79,27 +102,52 @@ struct StoredCredentials {
 }
 
 #[derive(Debug, Clone)]
-struct IpLockoutRecord {
+struct FailureRecord {
     failed_count: u32,
-    ban_until_ms: Option<i64>,
     last_attempt_ms: i64,
 }
 
-/// Thread-safe `Argon2id` credential manager and brute-force IP lockout gate.
+#[derive(Debug, Default)]
+struct LockoutState {
+    /// Active IP bans (`ip -> ban_until_ms`). Unexpired bans are NEVER evicted by failure-counter floods.
+    active_bans: HashMap<IpAddr, i64>,
+    /// Bounded evictable per-IP consecutive failure counters (`<= MAX_FAILURE_COUNTER_ENTRIES`).
+    failure_counters: HashMap<IpAddr, FailureRecord>,
+}
+
+/// Thread-safe `Argon2id` credential manager, credential generation tracker, and brute-force IP lockout gate.
 pub struct AuthManager {
     storage: Arc<CoreStorage>,
     credentials: RwLock<StoredCredentials>,
+    credential_generation: AtomicU64,
     update_gate: Mutex<()>,
-    lockouts: Mutex<HashMap<IpAddr, IpLockoutRecord>>,
+    lockouts: Mutex<LockoutState>,
 }
 
 impl std::fmt::Debug for AuthManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuthManager")
             .field("admin_username", &self.admin_username())
-            .field("banned_ip_count", &self.banned_ip_count(chrono::Utc::now().timestamp_millis()))
+            .field("credential_generation", &self.credential_generation())
+            .field(
+                "banned_ip_count",
+                &self.banned_ip_count(chrono::Utc::now().timestamp_millis()),
+            )
             .finish_non_exhaustive()
     }
+}
+
+/// Enforces uniform password policy across BOTH first-run bootstrap (`PIRANHA_ADMIN_PASS`) and
+/// credential rotation (`change_credentials`): `>= 8` chars, `<= 256` bytes, no leading/trailing
+/// whitespace, and no control characters (`\r`, `\n`, `\t`, `\0`, etc.).
+pub fn validate_password_policy(password: &str) -> Result<(), AuthError> {
+    if password.chars().count() < MIN_PASSWORD_LEN || password.len() > MAX_PASSWORD_LEN {
+        return Err(AuthError::WeakNewPassword);
+    }
+    if password.trim() != password || password.chars().any(|c| c.is_control()) {
+        return Err(AuthError::WeakNewPassword);
+    }
+    Ok(())
 }
 
 impl AuthManager {
@@ -144,8 +192,9 @@ impl AuthManager {
                             username: trimmed_u,
                             password_hash: trimmed_h,
                         }),
+                        credential_generation: AtomicU64::new(1),
                         update_gate: Mutex::new(()),
-                        lockouts: Mutex::new(HashMap::new()),
+                        lockouts: Mutex::new(LockoutState::default()),
                     },
                     None,
                 ));
@@ -161,12 +210,15 @@ impl AuthManager {
             return Err(AuthError::InvalidUsername);
         }
 
-        let (initial_password, synthesized) = match env_pass.filter(|s| !s.is_empty()) {
-            Some(explicit) => {
-                if explicit.len() > MAX_PASSWORD_LEN {
-                    return Err(AuthError::WeakNewPassword);
-                }
+        let (initial_password, synthesized) = match env_pass {
+            Some(explicit) if !explicit.is_empty() => {
+                validate_password_policy(explicit)?;
                 (explicit.to_string(), None)
+            }
+            Some(_) => {
+                // Explicit empty string still falls back to synthesized strong password
+                let generated = generate_random_alphanumeric_16();
+                (generated.clone(), Some(generated))
             }
             None => {
                 let generated = generate_random_alphanumeric_16();
@@ -187,8 +239,9 @@ impl AuthManager {
                     username,
                     password_hash,
                 }),
+                credential_generation: AtomicU64::new(1),
                 update_gate: Mutex::new(()),
-                lockouts: Mutex::new(HashMap::new()),
+                lockouts: Mutex::new(LockoutState::default()),
             },
             synthesized,
         ))
@@ -204,9 +257,7 @@ impl AuthManager {
         if !is_valid_username(trimmed_user) {
             return Err(AuthError::InvalidUsername);
         }
-        if password.is_empty() || password.len() > MAX_PASSWORD_LEN {
-            return Err(AuthError::WeakNewPassword);
-        }
+        validate_password_policy(password)?;
         let password_hash = hash_password_argon2id(password)?;
         storage.set_kvs(&[
             (KV_ADMIN_USERNAME, trimmed_user),
@@ -218,8 +269,9 @@ impl AuthManager {
                 username: trimmed_user.to_string(),
                 password_hash,
             }),
+            credential_generation: AtomicU64::new(1),
             update_gate: Mutex::new(()),
-            lockouts: Mutex::new(HashMap::new()),
+            lockouts: Mutex::new(LockoutState::default()),
         })
     }
 
@@ -228,12 +280,32 @@ impl AuthManager {
         self.read_credentials().username.clone()
     }
 
+    /// Returns the active monotonic credential generation (incremented on every `change_credentials`).
+    pub fn credential_generation(&self) -> u64 {
+        self.credential_generation.load(Ordering::SeqCst)
+    }
+
+    /// Fast lock-bounded check whether `ip` is currently under an active temporary ban at `now_ms`.
+    /// Returns `Some(remaining_secs)` if banned, or `None` if permitted.
+    pub fn is_ip_banned(&self, ip: IpAddr, now_ms: i64) -> Option<u64> {
+        let norm_ip = canonical_ip(ip);
+        let mut lockouts = self.lock_lockouts();
+        if let Some(&until_ms) = lockouts.active_bans.get(&norm_ip) {
+            if until_ms > now_ms {
+                return Some(remaining_ban_secs(until_ms, now_ms));
+            }
+            lockouts.active_bans.remove(&norm_ip);
+        }
+        None
+    }
+
     /// Returns the number of currently banned IPs at `now_ms`.
     pub fn banned_ip_count(&self, now_ms: i64) -> usize {
         let guard = self.lock_lockouts();
         guard
+            .active_bans
             .values()
-            .filter(|rec| rec.ban_until_ms.map_or(false, |until| until > now_ms))
+            .filter(|&&until| until > now_ms)
             .count()
     }
 
@@ -249,19 +321,8 @@ impl AuthManager {
         let norm_ip = canonical_ip(ip);
 
         // 1. Pre-check active IP ban before running expensive Argon2id verification.
-        {
-            let mut lockouts = self.lock_lockouts();
-            if let Some(rec) = lockouts.get_mut(&norm_ip) {
-                if let Some(until_ms) = rec.ban_until_ms {
-                    if until_ms > now_ms {
-                        return Err(AuthFailure::IpTemporarilyBanned {
-                            remaining_secs: remaining_ban_secs(until_ms, now_ms),
-                        });
-                    }
-                    // Previous ban window has expired; reset cleanly.
-                    lockouts.remove(&norm_ip);
-                }
-            }
+        if let Some(remaining_secs) = self.is_ip_banned(norm_ip, now_ms) {
+            return Err(AuthFailure::IpTemporarilyBanned { remaining_secs });
         }
 
         // 2. Snapshot stored credentials and run constant-time Argon2id + username verification
@@ -285,39 +346,40 @@ impl AuthManager {
         let user_ok = constant_time_str_eq(username.trim(), &creds.username);
         let authenticated = pass_ok && user_ok;
 
-        // 3. Atomically update per-IP failure state (re-checking ban in case of parallel burst).
+        // 3. Atomically update per-IP failure state (re-checking active ban in case of parallel burst).
         let mut lockouts = self.lock_lockouts();
-        if let Some(rec) = lockouts.get(&norm_ip) {
-            if let Some(until_ms) = rec.ban_until_ms {
-                if until_ms > now_ms {
-                    return Err(AuthFailure::IpTemporarilyBanned {
-                        remaining_secs: remaining_ban_secs(until_ms, now_ms),
-                    });
-                }
+        if let Some(&until_ms) = lockouts.active_bans.get(&norm_ip) {
+            if until_ms > now_ms {
+                return Err(AuthFailure::IpTemporarilyBanned {
+                    remaining_secs: remaining_ban_secs(until_ms, now_ms),
+                });
             }
+            lockouts.active_bans.remove(&norm_ip);
         }
 
         if authenticated {
-            lockouts.remove(&norm_ip);
+            lockouts.failure_counters.remove(&norm_ip);
             return Ok(());
         }
 
-        evict_stale_lockouts_if_full(&mut lockouts, now_ms);
-        let entry = lockouts.entry(norm_ip).or_insert(IpLockoutRecord {
-            failed_count: 0,
-            ban_until_ms: None,
-            last_attempt_ms: now_ms,
-        });
-        if entry.ban_until_ms.map_or(false, |until| until <= now_ms) {
-            entry.failed_count = 0;
-            entry.ban_until_ms = None;
-        }
+        // Prune only EXPIRED active bans; NEVER evict unexpired active bans!
+        lockouts.active_bans.retain(|_, until| *until > now_ms);
+        evict_stale_failure_counters_if_full(&mut lockouts.failure_counters, now_ms);
+
+        let entry = lockouts
+            .failure_counters
+            .entry(norm_ip)
+            .or_insert(FailureRecord {
+                failed_count: 0,
+                last_attempt_ms: now_ms,
+            });
         entry.failed_count = entry.failed_count.saturating_add(1);
         entry.last_attempt_ms = now_ms;
 
         if entry.failed_count >= MAX_FAILED_ATTEMPTS {
             let until_ms = now_ms.saturating_add(BAN_DURATION_MS);
-            entry.ban_until_ms = Some(until_ms);
+            lockouts.failure_counters.remove(&norm_ip);
+            lockouts.active_bans.insert(norm_ip, until_ms);
             Err(AuthFailure::IpTemporarilyBanned {
                 remaining_secs: remaining_ban_secs(until_ms, now_ms),
             })
@@ -327,8 +389,9 @@ impl AuthManager {
         }
     }
 
-    /// Validates `old_password`, enforces `new_password.len() >= 8`, and atomically updates
-    /// the `Argon2id` hash and optional `new_username` in both SQLite (`CoreStorage`) and memory.
+    /// Validates `old_password`, enforces `validate_password_policy(new_password)`, atomically updates
+    /// the `Argon2id` hash and optional `new_username` in SQLite (`CoreStorage`) and memory, and
+    /// increments `credential_generation` so callers can immediately revoke older sessions.
     pub fn change_credentials(
         &self,
         new_username: Option<String>,
@@ -337,12 +400,7 @@ impl AuthManager {
     ) -> Result<(), AuthError> {
         let _serial = self.lock_update_gate();
 
-        if new_password.len() < MIN_PASSWORD_LEN
-            || new_password.len() > MAX_PASSWORD_LEN
-            || new_password.trim().is_empty()
-        {
-            return Err(AuthError::WeakNewPassword);
-        }
+        validate_password_policy(new_password)?;
 
         let current = self.read_credentials().clone();
         let target_username = match new_username {
@@ -371,17 +429,21 @@ impl AuthManager {
             (KV_ADMIN_PASSWORD_HASH, &new_hash),
         ])?;
 
-        let mut guard = self.write_credentials();
-        guard.username = target_username;
-        guard.password_hash = new_hash;
+        {
+            let mut guard = self.write_credentials();
+            guard.username = target_username;
+            guard.password_hash = new_hash;
+        }
+        self.credential_generation.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
-    /// Clears all IP failure counters and temporary bans, returning the number of cleared entries.
+    /// Clears all IP failure counters and temporary bans, returning the total cleared entry count.
     pub fn clear_banned_ips(&self) -> usize {
         let mut lockouts = self.lock_lockouts();
-        let cleared = lockouts.len();
-        lockouts.clear();
+        let cleared = lockouts.active_bans.len() + lockouts.failure_counters.len();
+        lockouts.active_bans.clear();
+        lockouts.failure_counters.clear();
         cleared
     }
 
@@ -406,7 +468,7 @@ impl AuthManager {
         }
     }
 
-    fn lock_lockouts(&self) -> MutexGuard<'_, HashMap<IpAddr, IpLockoutRecord>> {
+    fn lock_lockouts(&self) -> MutexGuard<'_, LockoutState> {
         match self.lockouts.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -454,22 +516,17 @@ fn remaining_ban_secs(until_ms: i64, now_ms: i64) -> u64 {
     ((delta_ms.saturating_add(999)) / 1_000).max(1) as u64
 }
 
-fn evict_stale_lockouts_if_full(
-    lockouts: &mut HashMap<IpAddr, IpLockoutRecord>,
+fn evict_stale_failure_counters_if_full(
+    counters: &mut HashMap<IpAddr, FailureRecord>,
     now_ms: i64,
 ) {
-    if lockouts.len() < MAX_LOCKOUT_ENTRIES {
+    if counters.len() < MAX_FAILURE_COUNTER_ENTRIES {
         return;
     }
-    lockouts.retain(|_, rec| {
-        rec.ban_until_ms.map_or(
-            now_ms.saturating_sub(rec.last_attempt_ms) < BAN_DURATION_MS,
-            |until| until > now_ms,
-        )
-    });
-    if lockouts.len() >= MAX_LOCKOUT_ENTRIES {
-        if let Some((&oldest_ip, _)) = lockouts.iter().min_by_key(|(_, rec)| rec.last_attempt_ms) {
-            lockouts.remove(&oldest_ip);
+    counters.retain(|_, rec| now_ms.saturating_sub(rec.last_attempt_ms) < BAN_DURATION_MS);
+    if counters.len() >= MAX_FAILURE_COUNTER_ENTRIES {
+        if let Some((&oldest_ip, _)) = counters.iter().min_by_key(|(_, rec)| rec.last_attempt_ms) {
+            counters.remove(&oldest_ip);
         }
     }
 }
@@ -572,5 +629,77 @@ mod tests {
         assert_eq!(auth.admin_username(), "dragon_master");
         assert!(auth.verify_login(other_ip, "chief", "Dragon8888", t0 + 2_000_000).is_err());
         assert!(auth.verify_login(other_ip, "dragon_master", "NewDragon999", t0 + 2_000_100).is_ok());
+    }
+
+    #[test]
+    fn active_ban_survives_10000_failure_counter_flood_and_policies_enforced() {
+        let storage = Arc::new(CoreStorage::open_in_memory().unwrap());
+
+        // H1: Server identity keypair persists in kv_meta and reloads identically
+        let id1 = load_or_init_server_identity(&storage).unwrap();
+        let id2 = load_or_init_server_identity(&storage).unwrap();
+        assert_eq!(id1.public_key_bytes(), id2.public_key_bytes());
+        assert_eq!(id1.fingerprint_hex(), id2.fingerprint_hex());
+
+        // L2: Bootstrap rejects weak / whitespace / control passwords identically to change_credentials
+        for bad_pw in ["short7", " leadingSpace", "trailingSpace ", "ctrl\npass123", "tab\tpass123"] {
+            let fresh = Arc::new(CoreStorage::open_in_memory().unwrap());
+            assert!(
+                matches!(
+                    AuthManager::load_or_init_with_env(fresh, Some("admin"), Some(bad_pw)),
+                    Err(AuthError::WeakNewPassword)
+                ),
+                "bootstrap must reject weak password `{bad_pw:?}`"
+            );
+        }
+
+        let auth = AuthManager::new_with_credentials(storage, "chief", "Dragon8888").unwrap();
+        assert_eq!(auth.credential_generation(), 1);
+        let attacker_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77));
+        let t0 = 1_764_560_000_000_i64;
+
+        // Ban attacker_ip via 5 failed attempts
+        for i in 1..=5 {
+            let _ = auth.verify_login(attacker_ip, "chief", "wrong_pass", t0 + i * 10);
+        }
+        assert!(auth.is_ip_banned(attacker_ip, t0 + 100).is_some());
+
+        // M1: Flood failure_counters with 10,500 distinct spoofed IPs -> triggers eviction repeatedly
+        {
+            let mut guard = auth.lock_lockouts();
+            for idx in 0u32..10_500 {
+                let flood_ip = IpAddr::V4(Ipv4Addr::new(
+                    10,
+                    ((idx >> 16) & 0xFF) as u8,
+                    ((idx >> 8) & 0xFF) as u8,
+                    (idx & 0xFF) as u8,
+                ));
+                evict_stale_failure_counters_if_full(
+                    &mut guard.failure_counters,
+                    t0 + 1_000 + i64::from(idx),
+                );
+                guard.failure_counters.insert(
+                    flood_ip,
+                    FailureRecord {
+                        failed_count: 1,
+                        last_attempt_ms: t0 + 1_000 + i64::from(idx),
+                    },
+                );
+            }
+            assert!(guard.failure_counters.len() <= MAX_FAILURE_COUNTER_ENTRIES);
+            assert!(guard.active_bans.contains_key(&attacker_ip));
+        }
+
+        // Active ban MUST survive the 10,500-entry failure-counter flood!
+        assert!(auth.is_ip_banned(attacker_ip, t0 + 20_000).is_some());
+        assert!(matches!(
+            auth.verify_login(attacker_ip, "chief", "Dragon8888", t0 + 20_000),
+            Err(AuthFailure::IpTemporarilyBanned { .. })
+        ));
+
+        // M2: change_credentials increments credential_generation
+        auth.change_credentials(None, "Dragon8888", "RotatedDragon#2026")
+            .unwrap();
+        assert_eq!(auth.credential_generation(), 2);
     }
 }

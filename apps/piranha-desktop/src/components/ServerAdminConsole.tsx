@@ -44,9 +44,10 @@ export function ServerAdminConsole() {
   );
 
   // Top binary TCP connection bar form state
-  const [addr, setAddr] = useState(connectionState?.cloud_addr ?? '47.101.88.12:19888');
+  const [addr, setAddr] = useState(connectionState?.cloud_addr ?? '47.101.88.12:39527');
   const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
+  const [expectedFingerprint, setExpectedFingerprint] = useState('');
   const [deviceName] = useState('Piranha-Desktop');
 
   // Panel 3: THS cookie input
@@ -78,11 +79,13 @@ export function ServerAdminConsole() {
 
   const onLoginSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    const trimmedFp = expectedFingerprint.trim();
     void handleConnectCloud({
       addr,
       username,
       password,
       device_name: deviceName,
+      expected_server_fingerprint: trimmedFp ? trimmedFp : null,
     });
   };
 
@@ -169,6 +172,15 @@ export function ServerAdminConsole() {
             aria-label="管理员密码"
             data-testid="admin-password-input"
             className="piranha-input w-[125px]"
+          />
+          <input
+            type="text"
+            value={expectedFingerprint}
+            onChange={(e) => setExpectedFingerprint(e.target.value)}
+            placeholder="Ed25519 指纹 (可选/首次TOFU自动固定)"
+            aria-label="服务端 Ed25519 指纹"
+            data-testid="admin-fingerprint-input"
+            className="piranha-input mono-num w-[220px]"
           />
 
           <select
@@ -266,6 +278,19 @@ export function ServerAdminConsole() {
                       {adminOverview.sessions.length}
                     </div>
                   </div>
+                </div>
+
+                {/* Verified Ed25519 Server Fingerprint (TOFU / Pin) */}
+                <div
+                  className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-[4px] bg-[#0B0D10] border border-[#212731] text-[11px]"
+                  data-testid="verified-server-fingerprint"
+                >
+                  <span className="text-[#8C97A8] shrink-0">已验证服务端 Ed25519 指纹</span>
+                  <span className="mono-num text-[#18A058] truncate">
+                    {connectionState?.cloud_server_fingerprint
+                      ? `sha256:${connectionState.cloud_server_fingerprint}`
+                      : '未连接云端节点 (本地独立模式)'}
+                  </span>
                 </div>
 
                 {/* Engine Work Mode Switcher */}

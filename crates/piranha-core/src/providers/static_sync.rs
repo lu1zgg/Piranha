@@ -1,7 +1,7 @@
 //! Pre-market `08:50` static gene dictionary synchronization (`clist/get` + THS
 //! concept enrichment) and built-in ~42-stock representative A-share seed dictionary.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,15 @@ pub const EASTMONEY_CLIST_PAGE_SIZE: usize = 100;
 
 /// Maximum pagination bound (`80 * 100 = 8,000` equities) for full A-share sweeps.
 pub const EASTMONEY_CLIST_MAX_PAGES: usize = 80;
+
+/// Maximum rows parsed from a single `clist/get` response page (`200`).
+pub const MAX_CLIST_ROWS_PER_PAGE: usize = 200;
+
+/// Maximum accumulated static stocks across pagination (`8,000`).
+pub const MAX_ACCUMULATED_STATIC_STOCKS: usize = 8_000;
+
+const MAX_CONCEPTS_PER_STOCK: usize = 64;
+const MAX_STATIC_STRING_CHARS: usize = 128;
 
 const EASTMONEY_CLIST_UT: &str = "bd1d9ddb04089700cf9c27f6f7426281";
 
@@ -151,13 +160,19 @@ fn clean_region_province(raw: &str) -> String {
         .trim_end_matches("维吾尔自治区")
         .trim_end_matches("自治区")
         .trim()
-        .to_string()
+        .chars()
+        .take(MAX_STATIC_STRING_CHARS)
+        .collect()
 }
 
 fn clean_concepts_csv(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
+    let mut seen = HashSet::new();
     for token in raw.split([',', '，', ';', '；']) {
-        let t = token.trim();
+        if out.len() >= MAX_CONCEPTS_PER_STOCK {
+            break;
+        }
+        let t: String = token.trim().chars().take(MAX_STATIC_STRING_CHARS).collect();
         if t.is_empty() || t == "-" {
             continue;
         }
@@ -167,8 +182,8 @@ fn clean_concepts_csv(raw: &str) -> Vec<String> {
         {
             continue;
         }
-        if !out.iter().any(|existing| existing == t) {
-            out.push(t.to_string());
+        if seen.insert(t.clone()) {
+            out.push(t);
         }
     }
     out
@@ -207,8 +222,8 @@ pub fn parse_eastmoney_clist_page(
     };
 
     let rows: Vec<&Value> = match diff {
-        Value::Array(arr) => arr.iter().collect(),
-        Value::Object(map) => map.values().collect(),
+        Value::Array(arr) => arr.iter().take(MAX_CLIST_ROWS_PER_PAGE).collect(),
+        Value::Object(map) => map.values().take(MAX_CLIST_ROWS_PER_PAGE).collect(),
         _ => return Ok((Vec::new(), 0, total_opt)),
     };
     let raw_diff_len = rows.len();
@@ -225,7 +240,7 @@ pub fn parse_eastmoney_clist_page(
         let Some(raw_name) = item.get("f14").and_then(Value::as_str) else {
             continue;
         };
-        let name = raw_name.trim().to_string();
+        let name: String = raw_name.trim().chars().take(MAX_STATIC_STRING_CHARS).collect();
         if name.is_empty() || name == "-" || name.contains("退") {
             continue;
         }
@@ -243,13 +258,15 @@ pub fn parse_eastmoney_clist_page(
             .map(|yuan| (yuan / 100_000_000.0) as f32)
             .unwrap_or(0.0);
 
-        let ind = item
+        let ind: String = item
             .get("f100")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|&s| s != "-")
             .unwrap_or("")
-            .to_string();
+            .chars()
+            .take(MAX_STATIC_STRING_CHARS)
+            .collect();
 
         let province = item
             .get("f102")
@@ -286,8 +303,8 @@ pub fn parse_eastmoney_clist_json(json_str: &str) -> Result<Vec<StaticStockDictE
     parse_eastmoney_clist_page(json_str).map(|(entries, _, _)| entries)
 }
 
-/// Paginates `clist/get` pages (`pz = 100`), stopping ONLY when `raw_diff_len == 0`
-/// or `total_opt.is_some_and(|tot| page * 100 >= tot)`.
+/// Paginates `clist/get` pages (`pz = 100`), stopping when `raw_diff_len == 0`,
+/// `total_opt.is_some_and(|tot| page * 100 >= tot)`, or `MAX_ACCUMULATED_STATIC_STOCKS` (`8,000`) is reached.
 pub async fn paginate_eastmoney_clist<F, Fut>(
     max_pages: usize,
     mut fetch_page: F,
@@ -300,8 +317,12 @@ where
     for page in 1..=max_pages.max(1) {
         let text = fetch_page(page, EASTMONEY_CLIST_PAGE_SIZE).await?;
         let (batch, raw_diff_len, total_opt) = parse_eastmoney_clist_page(&text)?;
-        collected.extend(batch);
-        if raw_diff_len == 0 || total_opt.is_some_and(|tot| page * EASTMONEY_CLIST_PAGE_SIZE >= tot) {
+        let remaining = MAX_ACCUMULATED_STATIC_STOCKS.saturating_sub(collected.len());
+        collected.extend(batch.into_iter().take(remaining));
+        if collected.len() >= MAX_ACCUMULATED_STATIC_STOCKS
+            || raw_diff_len == 0
+            || total_opt.is_some_and(|tot| page * EASTMONEY_CLIST_PAGE_SIZE >= tot)
+        {
             break;
         }
     }
@@ -320,6 +341,12 @@ pub fn merge_with_seed_dictionary(
 
     for mut item in upstream {
         let code = normalize_stock_code(&item.code).to_string();
+        if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if !map.contains_key(&code) && map.len() >= MAX_ACCUMULATED_STATIC_STOCKS {
+            continue;
+        }
         item.code = code.clone();
         if let Some(existing_seed) = map.get(&code) {
             if item.industry_l3.is_empty() {
@@ -340,9 +367,14 @@ pub fn merge_with_seed_dictionary(
             if item.float_mkt_cap_yi <= 0.0 {
                 item.float_mkt_cap_yi = existing_seed.float_mkt_cap_yi;
             }
+            let mut seen: HashSet<String> = item.concepts.iter().cloned().collect();
             for c in &existing_seed.concepts {
-                if !item.concepts.iter().any(|x| x == c) {
-                    item.concepts.push(c.clone());
+                if item.concepts.len() >= MAX_CONCEPTS_PER_STOCK {
+                    break;
+                }
+                let cleaned: String = c.trim().chars().take(MAX_STATIC_STRING_CHARS).collect();
+                if !cleaned.is_empty() && seen.insert(cleaned.clone()) {
+                    item.concepts.push(cleaned);
                 }
             }
         }

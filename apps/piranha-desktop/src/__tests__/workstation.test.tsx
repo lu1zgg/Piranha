@@ -189,9 +189,11 @@ describe('Piranha Workstation Frontend', () => {
     expect(screen.getByTestId('admin-panel-strategy')).toBeInTheDocument();
     expect(screen.getByTestId('admin-panel-security')).toBeInTheDocument();
 
-    // Test binary TCP login form submission
+    // Test binary TCP login form submission with optional Ed25519 fingerprint pin
+    expect(screen.getByTestId('admin-fingerprint-input')).toBeInTheDocument();
+    expect(screen.getByTestId('verified-server-fingerprint')).toHaveTextContent('sha256:');
     fireEvent.change(screen.getByTestId('admin-addr-input'), {
-      target: { value: '10.0.0.8:19888' },
+      target: { value: '10.0.0.8:39527' },
     });
     fireEvent.change(screen.getByTestId('admin-password-input'), {
       target: { value: 'strong-pass-123' },
@@ -199,7 +201,7 @@ describe('Piranha Workstation Frontend', () => {
     fireEvent.click(screen.getByTestId('admin-connect-btn'));
 
     await waitFor(() => {
-      expect(screen.getByTestId('status-banner')).toHaveTextContent('10.0.0.8:19888');
+      expect(screen.getByTestId('status-banner')).toHaveTextContent('10.0.0.8:39527');
     });
 
     // Test Panel 1: Switch engine work mode

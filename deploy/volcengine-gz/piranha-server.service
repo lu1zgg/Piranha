@@ -2,6 +2,7 @@
 Description=Piranha Zero-WebUI PRNH Encrypted A-Share Quant Daemon (Guangzhou Volcengine 4C4G)
 Documentation=https://piranha.local/docs/volcengine-gz
 After=network-online.target piranha-ipset.service
+Requires=piranha-ipset.service
 Wants=network-online.target
 
 [Service]
@@ -29,8 +30,11 @@ MemoryHigh=2800M
 MemoryMax=3200M
 
 # Systemd security sandboxing
+UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
+PrivateDevices=true
+CapabilityBoundingSet=
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/var/lib/piranha

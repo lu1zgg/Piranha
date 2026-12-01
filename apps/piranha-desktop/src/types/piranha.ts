@@ -413,6 +413,7 @@ export interface CloudConnectionConfig {
   username: string;
   password: string;
   device_name: string;
+  expected_server_fingerprint?: string | null;
 }
 
 export interface ConnectionStatusSnapshot {
@@ -421,6 +422,7 @@ export interface ConnectionStatusSnapshot {
   cloud_configured: boolean;
   cloud_addr: string | null;
   cloud_node_name: string | null;
+  cloud_server_fingerprint: string | null;
   cloud_latency_ms: number | null;
   local_engine_active: boolean;
   last_error: string | null;

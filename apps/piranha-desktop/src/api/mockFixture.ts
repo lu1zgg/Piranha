@@ -1741,8 +1741,10 @@ export class MockBackendState {
         CloudConnected: { latency_ms: 14, node_name: 'cn-shanghai-ecs01' },
       },
       cloud_configured: true,
-      cloud_addr: '47.101.88.12:19888',
+      cloud_addr: '47.101.88.12:39527',
       cloud_node_name: 'cn-shanghai-ecs01',
+      cloud_server_fingerprint:
+        'a9b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091',
       cloud_latency_ms: 14,
       local_engine_active: false,
       last_error: null,
@@ -1808,11 +1810,15 @@ export class MockBackendState {
     if (!config.addr.trim() || !config.username.trim() || !config.password.trim()) {
       throw new Error('请填写完整的服务器地址、管理员账号与密码');
     }
+    const verifiedFp =
+      config.expected_server_fingerprint?.trim() ||
+      'a9b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091';
     this.connection = {
       ...this.connection,
       cloud_configured: true,
       cloud_addr: config.addr.trim(),
       cloud_node_name: `node@${config.addr.trim().split(':')[0]}`,
+      cloud_server_fingerprint: verifiedFp,
       cloud_latency_ms: 12,
       local_engine_active: false,
       last_error: null,
@@ -1835,6 +1841,7 @@ export class MockBackendState {
     this.connection = {
       ...this.connection,
       cloud_configured: false,
+      cloud_server_fingerprint: null,
       cloud_latency_ms: null,
       local_engine_active: this.connection.run_mode !== 'CloudOnly',
       source_badge:

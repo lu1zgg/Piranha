@@ -19,6 +19,9 @@ use crate::gene_memory::{DailyStockHistoryRecord, MAX_GENE_MEMORY_DAYS};
 /// Default Zstd compression level balancing sub-ms latency and ~6-8x compression ratio.
 pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
 
+/// Maximum Zstd decompression window log (`2^21 = 2 MiB`) enforced on all decoders.
+const ZSTD_WINDOW_LOG_MAX: u32 = 21;
+
 /// Maximum decompressed payload size for a single stored item (`32 MiB`).
 const MAX_SINGLE_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
 
@@ -28,8 +31,18 @@ const MAX_SINGLE_COMPRESSED_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum decompressed envelope size for bulk day/dictionary archive imports (`256 MiB`).
 const MAX_BULK_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
 
-/// Maximum number of replay frames allowed in a single day archive (`50,000`).
-const MAX_REPLAY_DAY_FRAMES: usize = 50_000;
+/// Maximum number of replay frames allowed in a single day archive import (`20,000`).
+pub const MAX_REPLAY_IMPORT_FRAMES: usize = 20_000;
+
+/// Maximum cumulative inflated inner-frame bytes across a single replay day import (`512 MiB`).
+pub const MAX_REPLAY_IMPORT_INFLATED_BYTES: usize = 512 * 1024 * 1024;
+
+/// Maximum stock entries allowed in a static dictionary Zstd import (`10,000`).
+pub const MAX_STATIC_DICT_IMPORT_STOCKS: usize = 10_000;
+
+/// Maximum compressed output size for `export_replay_day_zstd` (`12 MiB`) so exports fit safely
+/// within the `16 MiB` PRNH wire frame ceiling without exhausting VPS RAM.
+pub const MAX_REPLAY_EXPORT_BYTES: usize = 12 * 1024 * 1024;
 
 /// Streaming day-archive header magic (`"PRNHSDAY"`) + format version `1`.
 const REPLAY_DAY_ARCHIVE_MAGIC: &[u8; 8] = b"PRNHSDAY";
@@ -55,6 +68,8 @@ pub enum StorageError {
     Io(#[from] std::io::Error),
     #[error("decompressed zstd payload exceeded safety cap ({max_bytes} bytes)")]
     DecompressedSizeExceeded { max_bytes: usize },
+    #[error("replay day export exceeded maximum size ({max_bytes} bytes)")]
+    ExportSizeExceeded { max_bytes: usize },
     #[error("invalid replay day archive format: {reason}")]
     InvalidArchiveFormat { reason: String },
     #[error("storage mutex poisoned")]
@@ -264,7 +279,8 @@ impl CoreStorage {
         encode_zstd(&entries, DEFAULT_ZSTD_LEVEL)
     }
 
-    /// Imports a Zstd-compressed MsgPack `Vec<StaticStockDictEntry>` blob and updates sync timestamps.
+    /// Imports a Zstd-compressed MsgPack `Vec<StaticStockDictEntry>` blob (capped at `10,000` stocks)
+    /// and updates sync timestamps.
     pub fn import_static_dict_zstd(
         &self,
         zstd_blob: &[u8],
@@ -273,6 +289,14 @@ impl CoreStorage {
     ) -> StorageResult<usize> {
         let entries: Vec<StaticStockDictEntry> =
             decode_zstd(zstd_blob, MAX_BULK_DECOMPRESSED_BYTES)?;
+        if entries.len() > MAX_STATIC_DICT_IMPORT_STOCKS {
+            return Err(StorageError::InvalidArchiveFormat {
+                reason: format!(
+                    "static dict import exceeded max stocks ({} > {MAX_STATIC_DICT_IMPORT_STOCKS})",
+                    entries.len()
+                ),
+            });
+        }
         let status = self.save_static_dict(&entries, date, time)?;
         Ok(status.stock_count as usize)
     }
@@ -416,8 +440,17 @@ impl CoreStorage {
 
     /// Streams an entire trading day's already-compressed `(trading_date, ts_ms, frame_zstd)` rows
     /// (chronological `ts_ms ASC`) into a length-prefixed Zstd envelope WITHOUT inflating `RadarFrame`s
-    /// in RAM, keeping peak memory `< 60 MB` even for 14,400 full-day snapshots on a 4C4G VPS.
+    /// in RAM, capping compressed output at `MAX_REPLAY_EXPORT_BYTES` (`12 MiB`) so exports fit safely
+    /// within the `16 MiB` PRNH wire limit without exhausting VPS RAM.
     pub fn export_replay_day_zstd(&self, trading_date: &str) -> StorageResult<Vec<u8>> {
+        self.export_replay_day_zstd_capped(trading_date, MAX_REPLAY_EXPORT_BYTES)
+    }
+
+    fn export_replay_day_zstd_capped(
+        &self,
+        trading_date: &str,
+        max_export_bytes: usize,
+    ) -> StorageResult<Vec<u8>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT trading_date, ts_ms, frame_zstd FROM replay_frames
@@ -425,9 +458,14 @@ impl CoreStorage {
              ORDER BY ts_ms ASC;",
         )?;
 
-        let mut encoder = zstd::Encoder::new(Vec::new(), 1)?;
-        encoder.write_all(REPLAY_DAY_ARCHIVE_MAGIC)?;
-        encoder.write_all(&REPLAY_DAY_ARCHIVE_VERSION.to_le_bytes())?;
+        let mut encoder = zstd::Encoder::new(BoundedVecWriter::new(max_export_bytes), 1)
+            .map_err(|e| map_export_io_error(e, max_export_bytes))?;
+        encoder
+            .write_all(REPLAY_DAY_ARCHIVE_MAGIC)
+            .map_err(|e| map_export_io_error(e, max_export_bytes))?;
+        encoder
+            .write_all(&REPLAY_DAY_ARCHIVE_VERSION.to_le_bytes())
+            .map_err(|e| map_export_io_error(e, max_export_bytes))?;
 
         let mut rows = stmt.query(params![trading_date.trim()])?;
         while let Some(row) = rows.next()? {
@@ -447,25 +485,44 @@ impl CoreStorage {
                 });
             }
 
-            encoder.write_all(&[1u8])?;
-            encoder.write_all(&(date_bytes.len() as u16).to_le_bytes())?;
-            encoder.write_all(date_bytes)?;
-            encoder.write_all(&ts_ms.to_le_bytes())?;
-            encoder.write_all(&(frame_zstd.len() as u32).to_le_bytes())?;
-            encoder.write_all(&frame_zstd)?;
+            encoder
+                .write_all(&[1u8])
+                .map_err(|e| map_export_io_error(e, max_export_bytes))?;
+            encoder
+                .write_all(&(date_bytes.len() as u16).to_le_bytes())
+                .map_err(|e| map_export_io_error(e, max_export_bytes))?;
+            encoder
+                .write_all(date_bytes)
+                .map_err(|e| map_export_io_error(e, max_export_bytes))?;
+            encoder
+                .write_all(&ts_ms.to_le_bytes())
+                .map_err(|e| map_export_io_error(e, max_export_bytes))?;
+            encoder
+                .write_all(&(frame_zstd.len() as u32).to_le_bytes())
+                .map_err(|e| map_export_io_error(e, max_export_bytes))?;
+            encoder
+                .write_all(&frame_zstd)
+                .map_err(|e| map_export_io_error(e, max_export_bytes))?;
         }
 
         // Write end-of-stream sentinel
-        encoder.write_all(&[0u8])?;
-        Ok(encoder.finish()?)
+        encoder
+            .write_all(&[0u8])
+            .map_err(|e| map_export_io_error(e, max_export_bytes))?;
+        let bounded = encoder
+            .finish()
+            .map_err(|e| map_export_io_error(e, max_export_bytes))?;
+        Ok(bounded.into_inner())
     }
 
     /// Streams an exported trading-day archive back into `replay_frames`, validating each individual
-    /// `frame_zstd` one-by-one (`<= 32 MiB`) inside an atomic SQLite transaction without holding
-    /// multiple decompressed `RadarFrame`s in RAM.
+    /// `frame_zstd` one-by-one (`<= 32 MiB`, `window_log_max(21)`), enforcing `<= 20,000` frames,
+    /// `<= 512 MiB` cumulative inflated inner-frame bytes, and clean outer Zstd `EOF` after the
+    /// `0u8` sentinel before committing atomically.
     pub fn import_replay_day_zstd(&self, zstd_blob: &[u8]) -> StorageResult<usize> {
-        let decoder = zstd::Decoder::new(zstd_blob)?;
-        let mut reader = decoder.take((MAX_BULK_DECOMPRESSED_BYTES as u64).saturating_add(1));
+        let mut outer_decoder = zstd::Decoder::new(zstd_blob)?;
+        outer_decoder.window_log_max(ZSTD_WINDOW_LOG_MAX)?;
+        let mut reader = outer_decoder.take((MAX_BULK_DECOMPRESSED_BYTES as u64).saturating_add(1));
 
         let mut magic = [0u8; 8];
         reader.read_exact(&mut magic)?;
@@ -487,6 +544,7 @@ impl CoreStorage {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
         let mut imported_count = 0usize;
+        let mut total_inner_inflated_bytes = 0usize;
         {
             let mut stmt = tx.prepare(
                 "INSERT OR REPLACE INTO replay_frames (trading_date, ts_ms, frame_zstd) VALUES (?1, ?2, ?3);",
@@ -509,10 +567,10 @@ impl CoreStorage {
                         reason: format!("unexpected record tag {}", tag[0]),
                     });
                 }
-                if imported_count >= MAX_REPLAY_DAY_FRAMES {
+                if imported_count >= MAX_REPLAY_IMPORT_FRAMES {
                     return Err(StorageError::InvalidArchiveFormat {
                         reason: format!(
-                            "replay archive exceeded max frames ({MAX_REPLAY_DAY_FRAMES})"
+                            "replay archive exceeded max frames ({MAX_REPLAY_IMPORT_FRAMES})"
                         ),
                     });
                 }
@@ -553,9 +611,28 @@ impl CoreStorage {
                 let mut frame_zstd = vec![0u8; blob_len];
                 reader.read_exact(&mut frame_zstd)?;
 
-                // Validate single compressed frame (`<= 32 MiB` inflated) and drop immediately
-                let validated: RadarFrame =
-                    decode_zstd(&frame_zstd, MAX_SINGLE_DECOMPRESSED_BYTES)?;
+                // Enforce both per-frame cap (`32 MiB`) and cumulative inner-frame inflated cap (`512 MiB`)
+                let remaining_inner = MAX_REPLAY_IMPORT_INFLATED_BYTES
+                    .saturating_sub(total_inner_inflated_bytes);
+                let per_frame_cap = MAX_SINGLE_DECOMPRESSED_BYTES.min(remaining_inner);
+                let (validated, inflated_len): (RadarFrame, usize) =
+                    decode_zstd_with_len(&frame_zstd, per_frame_cap).map_err(|err| match err {
+                        StorageError::DecompressedSizeExceeded { .. }
+                            if remaining_inner < MAX_SINGLE_DECOMPRESSED_BYTES =>
+                        {
+                            StorageError::DecompressedSizeExceeded {
+                                max_bytes: MAX_REPLAY_IMPORT_INFLATED_BYTES,
+                            }
+                        }
+                        other => other,
+                    })?;
+                total_inner_inflated_bytes = total_inner_inflated_bytes.saturating_add(inflated_len);
+                if total_inner_inflated_bytes > MAX_REPLAY_IMPORT_INFLATED_BYTES {
+                    return Err(StorageError::DecompressedSizeExceeded {
+                        max_bytes: MAX_REPLAY_IMPORT_INFLATED_BYTES,
+                    });
+                }
+
                 if validated.trading_date.trim() != trading_date.trim() || validated.ts_ms != ts_ms
                 {
                     return Err(StorageError::InvalidArchiveFormat {
@@ -568,6 +645,17 @@ impl CoreStorage {
                 imported_count += 1;
             }
         }
+
+        // L4: Verify the outer Zstd stream reaches clean EOF with zero trailing bytes and valid checksum.
+        let mut outer_decoder = reader.into_inner();
+        let mut trailing = [0u8; 1];
+        let extra = outer_decoder.read(&mut trailing)?;
+        if extra != 0 {
+            return Err(StorageError::InvalidArchiveFormat {
+                reason: "trailing garbage bytes after replay archive end sentinel".to_string(),
+            });
+        }
+
         tx.commit()?;
         Ok(imported_count)
     }
@@ -696,21 +784,77 @@ fn set_kv_in_tx(tx: &rusqlite::Transaction<'_>, key: &str, val: &str) -> Storage
     Ok(())
 }
 
+const EXPORT_LIMIT_MARKER: &str = "piranha_export_size_exceeded";
+
+struct BoundedVecWriter {
+    buf: Vec<u8>,
+    max_bytes: usize,
+}
+
+impl BoundedVecWriter {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            max_bytes,
+        }
+    }
+
+    fn into_inner(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
+impl Write for BoundedVecWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                EXPORT_LIMIT_MARKER,
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn map_export_io_error(err: std::io::Error, max_bytes: usize) -> StorageError {
+    if err.kind() == std::io::ErrorKind::InvalidData
+        && err.to_string().contains(EXPORT_LIMIT_MARKER)
+    {
+        StorageError::ExportSizeExceeded { max_bytes }
+    } else {
+        StorageError::Io(err)
+    }
+}
+
 fn encode_zstd<T: Serialize + ?Sized>(val: &T, level: i32) -> StorageResult<Vec<u8>> {
     let msgpack = rmp_serde::to_vec_named(val)?;
     let compressed = zstd::encode_all(msgpack.as_slice(), level)?;
     Ok(compressed)
 }
 
-fn decode_zstd<T: DeserializeOwned>(zstd_blob: &[u8], max_bytes: usize) -> StorageResult<T> {
-    let decoder = zstd::Decoder::new(zstd_blob)?;
+fn decode_zstd_with_len<T: DeserializeOwned>(
+    zstd_blob: &[u8],
+    max_bytes: usize,
+) -> StorageResult<(T, usize)> {
+    let mut decoder = zstd::Decoder::new(zstd_blob)?;
+    decoder.window_log_max(ZSTD_WINDOW_LOG_MAX)?;
     let limit = (max_bytes as u64).saturating_add(1);
     let mut buf = Vec::new();
     decoder.take(limit).read_to_end(&mut buf)?;
     if buf.len() > max_bytes {
         return Err(StorageError::DecompressedSizeExceeded { max_bytes });
     }
-    Ok(rmp_serde::from_slice(&buf)?)
+    let decoded = rmp_serde::from_slice(&buf)?;
+    Ok((decoded, buf.len()))
+}
+
+fn decode_zstd<T: DeserializeOwned>(zstd_blob: &[u8], max_bytes: usize) -> StorageResult<T> {
+    decode_zstd_with_len(zstd_blob, max_bytes).map(|(v, _)| v)
 }
 
 #[cfg(test)]
@@ -992,5 +1136,76 @@ mod tests {
             clean_dst.list_replay_days().unwrap().is_empty(),
             "failed import must roll back partial inserts atomically"
         );
+    }
+
+    #[test]
+    fn replay_import_rejects_trailing_garbage_after_sentinel_and_export_enforces_cap() {
+        let base_ts = 1_764_639_000_000_i64;
+        let valid_f = sample_radar_frame("2026-12-02", base_ts, 1, "09:30:00");
+        let valid_zstd = encode_zstd(&valid_f, DEFAULT_ZSTD_LEVEL).unwrap();
+
+        // 1. L4: Trailing bytes INSIDE Zstd stream after 0u8 sentinel must be rejected & rolled back!
+        let mut inner_trailing = zstd::Encoder::new(Vec::new(), 1).unwrap();
+        inner_trailing.write_all(REPLAY_DAY_ARCHIVE_MAGIC).unwrap();
+        inner_trailing
+            .write_all(&REPLAY_DAY_ARCHIVE_VERSION.to_le_bytes())
+            .unwrap();
+        inner_trailing.write_all(&[1u8]).unwrap();
+        inner_trailing.write_all(&(10u16).to_le_bytes()).unwrap();
+        inner_trailing.write_all(b"2026-12-02").unwrap();
+        inner_trailing.write_all(&base_ts.to_le_bytes()).unwrap();
+        inner_trailing
+            .write_all(&(valid_zstd.len() as u32).to_le_bytes())
+            .unwrap();
+        inner_trailing.write_all(&valid_zstd).unwrap();
+        inner_trailing.write_all(&[0u8]).unwrap();
+        inner_trailing.write_all(b"GARBAGE_AFTER_SENTINEL").unwrap();
+        let inner_trailing_blob = inner_trailing.finish().unwrap();
+
+        let dst1 = CoreStorage::open_in_memory().unwrap();
+        let err1 = dst1.import_replay_day_zstd(&inner_trailing_blob).unwrap_err();
+        assert!(matches!(err1, StorageError::InvalidArchiveFormat { .. }));
+        assert!(dst1.list_replay_days().unwrap().is_empty());
+
+        // 2. L4: Trailing raw bytes appended AFTER outer Zstd frame must also be rejected!
+        let src = CoreStorage::open_in_memory().unwrap();
+        src.append_replay_frame(&valid_f).unwrap();
+        let mut outer_trailing_blob = src.export_replay_day_zstd("2026-12-02").unwrap();
+        outer_trailing_blob.extend_from_slice(b"\xDE\xAD\xBE\xEF");
+
+        let dst2 = CoreStorage::open_in_memory().unwrap();
+        assert!(dst2.import_replay_day_zstd(&outer_trailing_blob).is_err());
+        assert!(dst2.list_replay_days().unwrap().is_empty());
+
+        // 3. M7: Export exceeding cap fails cleanly with ExportSizeExceeded
+        let cap_err = src
+            .export_replay_day_zstd_capped("2026-12-02", 32)
+            .unwrap_err();
+        assert!(matches!(
+            cap_err,
+            StorageError::ExportSizeExceeded { max_bytes: 32 }
+        ));
+
+        // 4. M6: Static dict Zstd import exceeding 10,000 stocks is rejected
+        let oversized_entries: Vec<StaticStockDictEntry> = (0..=MAX_STATIC_DICT_IMPORT_STOCKS)
+            .map(|i| StaticStockDictEntry {
+                code: format!("{:06}", i % 999_999),
+                name: "测试".to_string(),
+                board: BoardType::Main10,
+                is_st: false,
+                industry_l1: String::new(),
+                industry_l2: String::new(),
+                industry_l3: String::new(),
+                concepts: Vec::new(),
+                province: String::new(),
+                city: String::new(),
+                float_mkt_cap_yi: 10.0,
+            })
+            .collect();
+        let oversized_blob = encode_zstd(&oversized_entries, 1).unwrap();
+        let err_dict = dst2
+            .import_static_dict_zstd(&oversized_blob, "2026-12-02", "08:50:00")
+            .unwrap_err();
+        assert!(matches!(err_dict, StorageError::InvalidArchiveFormat { .. }));
     }
 }

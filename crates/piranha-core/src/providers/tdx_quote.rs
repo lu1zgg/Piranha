@@ -2,7 +2,7 @@
 //! latency prober, signed variable-length integer codec, and `0x053E` batch
 //! 5-level orderbook snapshot builder/parser.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -240,6 +240,28 @@ pub fn parse_tdx_053e_quotes_with_names(
     ts_ms: i64,
     name_map: Option<&HashMap<String, String>>,
 ) -> Result<Vec<StockTickSnapshot>, ProviderError> {
+    parse_tdx_053e_quotes_internal(payload, ts_ms, name_map, None)
+}
+
+/// Parses an uncompressed TDX `0x053E` response body while strictly enforcing batch membership:
+/// - `parsed_count <= requested_codes.len()` (and `<= TDX_MAX_BATCH_SIZE`)
+/// - every symbol is strictly 6 ASCII digits
+/// - every returned symbol belongs to `requested_codes` (rejecting unsolicited symbols!)
+pub fn parse_tdx_053e_quotes_for_batch(
+    payload: &[u8],
+    ts_ms: i64,
+    name_map: Option<&HashMap<String, String>>,
+    requested_codes: &[String],
+) -> Result<Vec<StockTickSnapshot>, ProviderError> {
+    parse_tdx_053e_quotes_internal(payload, ts_ms, name_map, Some(requested_codes))
+}
+
+fn parse_tdx_053e_quotes_internal(
+    payload: &[u8],
+    ts_ms: i64,
+    name_map: Option<&HashMap<String, String>>,
+    requested_codes: Option<&[String]>,
+) -> Result<Vec<StockTickSnapshot>, ProviderError> {
     if payload.len() < 4 {
         return Err(ProviderError::Protocol {
             provider: "tdx_tcp",
@@ -248,8 +270,27 @@ pub fn parse_tdx_053e_quotes_with_names(
     }
 
     let count = usize::from(u16::from_le_bytes([payload[2], payload[3]]));
+    let max_allowed = requested_codes
+        .map(|req| req.len().min(TDX_MAX_BATCH_SIZE))
+        .unwrap_or(TDX_MAX_BATCH_SIZE);
+    if count > max_allowed {
+        return Err(ProviderError::Protocol {
+            provider: "tdx_tcp",
+            reason: format!(
+                "0x053E response count {count} exceeds requested batch cap {max_allowed}"
+            ),
+        });
+    }
+
+    let allowed_set: Option<HashSet<String>> = requested_codes.map(|req| {
+        req.iter()
+            .map(|c| normalize_stock_code(c).to_string())
+            .filter(|c| c.len() == 6 && c.bytes().all(|b| b.is_ascii_digit()))
+            .collect()
+    });
+
     let mut pos: usize = 4;
-    let mut out = Vec::with_capacity(count.min(TDX_MAX_BATCH_SIZE));
+    let mut out = Vec::with_capacity(count);
 
     for idx in 0..count {
         if pos + 9 > payload.len() {
@@ -260,6 +301,12 @@ pub fn parse_tdx_053e_quotes_with_names(
         }
         let _market = payload[pos];
         let code_slice = &payload[pos + 1..pos + 7];
+        if code_slice.len() != 6 || !code_slice.iter().all(u8::is_ascii_digit) {
+            return Err(ProviderError::Protocol {
+                provider: "tdx_tcp",
+                reason: format!("invalid non-6-digit ASCII stock code at index {idx}"),
+            });
+        }
         let code_str = std::str::from_utf8(code_slice).map_err(|_| ProviderError::Protocol {
             provider: "tdx_tcp",
             reason: format!("non-ASCII stock code at index {idx}"),
@@ -354,6 +401,20 @@ pub fn parse_tdx_053e_quotes_with_names(
         };
 
         let clean_code = normalize_stock_code(code_str).to_string();
+        if clean_code.len() != 6 || !clean_code.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ProviderError::Protocol {
+                provider: "tdx_tcp",
+                reason: format!("invalid normalized stock code `{clean_code}` at index {idx}"),
+            });
+        }
+        if let Some(ref allowed) = allowed_set {
+            if !allowed.contains(&clean_code) {
+                return Err(ProviderError::Protocol {
+                    provider: "tdx_tcp",
+                    reason: format!("unsolicited stock code `{clean_code}` not in requested batch"),
+                });
+            }
+        }
         let name = name_map
             .and_then(|m| m.get(&clean_code))
             .cloned()
@@ -571,10 +632,11 @@ impl TdxQuoteClient {
                             }
                             Err(e) => return Err(e),
                         };
-                        let parsed = parse_tdx_053e_quotes_with_names(
+                        let parsed = parse_tdx_053e_quotes_for_batch(
                             &body,
                             ts_ms,
                             names_arc.as_deref(),
+                            &c_codes,
                         )?;
                         chunk_outputs.push((c_idx, parsed));
                     }
@@ -878,5 +940,63 @@ mod tests {
         return_empty_quotes.store(true, Ordering::SeqCst);
         let err = client.fetch_quotes_from_node(&addr, &codes[..10], None, 1_732_932_304_000).await.unwrap_err();
         assert!(matches!(err, ProviderError::UpstreamRejected { provider: "tdx_tcp", .. }));
+    }
+
+    #[test]
+    fn tdx_053e_parser_rejects_unsolicited_symbols_non_digits_and_excess_count() {
+        // 1. Unsolicited stock code not in requested batch -> rejected
+        let mut payload = vec![0x00, 0x00, 0x01, 0x00];
+        append_mock_tdx_stock(
+            &mut payload,
+            0,
+            b"999999",
+            [1000, -10, -5, 0, -5, 1000],
+            0x4B80_0000,
+            [(0, 100); 5],
+            true,
+        );
+        let req = vec!["002189".to_string()];
+        let err = parse_tdx_053e_quotes_for_batch(&payload, 1_732_932_303_000, None, &req)
+            .unwrap_err();
+        assert!(matches!(err, ProviderError::Protocol { provider: "tdx_tcp", .. }));
+
+        // 2. Non-6-digit ASCII stock code -> rejected
+        let mut bad_code_payload = vec![0x00, 0x00, 0x01, 0x00];
+        append_mock_tdx_stock(
+            &mut bad_code_payload,
+            0,
+            b"00AB89",
+            [1000, -10, -5, 0, -5, 1000],
+            0x4B80_0000,
+            [(0, 100); 5],
+            true,
+        );
+        let err2 = parse_tdx_053e_quotes_with_names(&bad_code_payload, 1_732_932_303_000, None)
+            .unwrap_err();
+        assert!(matches!(err2, ProviderError::Protocol { provider: "tdx_tcp", .. }));
+
+        // 3. Response count > requested_codes.len() -> rejected
+        let mut excess_payload = vec![0x00, 0x00, 0x02, 0x00];
+        append_mock_tdx_stock(
+            &mut excess_payload,
+            0,
+            b"002189",
+            [1910, -174, -130, 0, -135, 1000],
+            0x4B80_0000,
+            [(0, 100); 5],
+            true,
+        );
+        append_mock_tdx_stock(
+            &mut excess_payload,
+            0,
+            b"002189",
+            [1910, -174, -130, 0, -135, 1000],
+            0x4B80_0000,
+            [(0, 100); 5],
+            true,
+        );
+        let err3 = parse_tdx_053e_quotes_for_batch(&excess_payload, 1_732_932_303_000, None, &req)
+            .unwrap_err();
+        assert!(matches!(err3, ProviderError::Protocol { provider: "tdx_tcp", .. }));
     }
 }

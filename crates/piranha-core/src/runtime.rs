@@ -19,12 +19,19 @@ use crate::dictionary::{normalize_stock_code, StockDictionary};
 use crate::gene_memory::{DailyStockHistoryRecord, GeneMemoryEngine, MAX_GENE_MEMORY_DAYS};
 use crate::providers::{builtin_seed_dictionary, merge_single_pool_meta, ProviderCoordinator};
 use crate::ring_buffer::{SealAlertConfig, TickRingBuffer};
-use crate::storage::{CoreStorage, StorageError};
+use crate::storage::{CoreStorage, StorageError, MAX_STATIC_DICT_IMPORT_STOCKS};
 
 const MAX_RECENT_ALERTS: usize = 64;
 const MAX_RECENT_TELEGRAPHS: usize = 64;
 const MAX_AUDIT_LOGS: usize = 200;
 const FRAME_BROADCAST_CAPACITY: usize = 64;
+
+/// Hard upper bound on tracked `TickRingBuffer` instances for unsolicited symbols outside the
+/// approved static stock dictionary, preventing unbounded memory growth from malformed feeds.
+pub const MAX_TRACKED_BUFFERS: usize = 6_500;
+
+/// Maximum character length for any sanitized operational or security audit log message.
+pub const MAX_AUDIT_MESSAGE_CHARS: usize = 256;
 
 struct EngineState {
     dict: StockDictionary,
@@ -211,9 +218,15 @@ impl CoreEngineRuntime {
         sync_date: &str,
         entries: &[StaticStockDictEntry],
     ) -> Result<usize, String> {
-        let has_valid = entries
-            .iter()
-            .any(|e| !normalize_stock_code(&e.code).is_empty());
+        if entries.len() > MAX_STATIC_DICT_IMPORT_STOCKS {
+            return Err(format!(
+                "上传的静态基因字典超出上限（最多允许 {MAX_STATIC_DICT_IMPORT_STOCKS} 只标的）"
+            ));
+        }
+        let has_valid = entries.iter().any(|e| {
+            let norm = normalize_stock_code(&e.code);
+            norm.len() == 6 && norm.bytes().all(|b| b.is_ascii_digit())
+        });
         if !has_valid {
             return Err("上传的静态基因字典不包含有效股票代码".to_string());
         }
@@ -289,11 +302,28 @@ impl CoreEngineRuntime {
             let seal_cfg = SealAlertConfig::from_strategy(&guard.strategy);
             for tick in ticks {
                 let norm = normalize_stock_code(&tick.code).to_string();
-                if norm.is_empty() { continue; }
-                if tick.prev_close_cents > 0 { let _ = guard.dict.set_prev_close_cents(&norm, tick.prev_close_cents); }
+                if norm.len() != 6 || !norm.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                if tick.prev_close_cents > 0 {
+                    let _ = guard.dict.set_prev_close_cents(&norm, tick.prev_close_cents);
+                }
                 if !guard.buffers.contains_key(&norm) {
+                    let in_dict = guard.dict.get(&norm).is_some();
+                    if !in_dict && guard.buffers.len() >= MAX_TRACKED_BUFFERS {
+                        continue;
+                    }
                     let mut buf = guard.dict.get(&norm).map_or_else(
-                        || TickRingBuffer::new(norm.clone(), tick.name.clone(), tick.board, tick.is_st, tick.prev_close_cents, 0.0),
+                        || {
+                            TickRingBuffer::new(
+                                norm.clone(),
+                                tick.name.clone(),
+                                tick.board,
+                                tick.is_st,
+                                tick.prev_close_cents,
+                                0.0,
+                            )
+                        },
                         TickRingBuffer::from_profile,
                     );
                     buf.update_seal_config(seal_cfg);
@@ -303,7 +333,9 @@ impl CoreEngineRuntime {
                 if let Some(buf) = guard.buffers.get_mut(&norm) {
                     if let Some(alert) = buf.push_tick(tick) {
                         guard.recent_alerts.push_front(alert);
-                        while guard.recent_alerts.len() > MAX_RECENT_ALERTS { guard.recent_alerts.pop_back(); }
+                        while guard.recent_alerts.len() > MAX_RECENT_ALERTS {
+                            guard.recent_alerts.pop_back();
+                        }
                     }
                 }
             }
@@ -611,9 +643,37 @@ impl CoreEngineRuntime {
     }
 }
 
+/// Strips control characters (including CR/LF/NUL/ANSI escapes) and caps length at
+/// `MAX_AUDIT_MESSAGE_CHARS` (`256`) to prevent log injection and unbounded audit-log bloat.
+pub fn sanitize_audit_message(msg: &str) -> String {
+    msg.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_AUDIT_MESSAGE_CHARS)
+        .collect()
+}
+
 fn push_audit_log(logs: &mut VecDeque<AuditLogEntry>, ts_ms: i64, level: &str, message: String) {
-    logs.push_front(AuditLogEntry { ts_ms, time_str: format_shanghai_time(ts_ms), level: level.into(), message });
-    while logs.len() > MAX_AUDIT_LOGS { logs.pop_back(); }
+    let clean_level: String = level
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(16)
+        .collect();
+    let clean_msg = sanitize_audit_message(&message);
+    logs.push_front(AuditLogEntry {
+        ts_ms,
+        time_str: format_shanghai_time(ts_ms),
+        level: if clean_level.is_empty() {
+            "INFO".to_string()
+        } else {
+            clean_level
+        },
+        message: clean_msg,
+    });
+    while logs.len() > MAX_AUDIT_LOGS {
+        logs.pop_back();
+    }
 }
 
 fn sample_host_metrics() -> (f32, u64, u64, f32) {
@@ -859,5 +919,71 @@ mod tests {
         let _ = runtime.ingest_market_batch(&[], None, None, None, ts_next_day);
         let detail_next = runtime.inspect_stock("002189").unwrap();
         assert!(!detail_next.reasons.contains(&"光学光电子".to_string()));
+    }
+
+    #[test]
+    fn runtime_caps_unsolicited_symbol_buffers_and_sanitizes_audit_messages() {
+        // L3: sanitize_audit_message strips CR/LF/ESC/NUL and caps at 256 chars
+        let raw = format!("ALERT\r\n\x1b[31mFAKE_LOG\0 {}", "X".repeat(400));
+        let sanitized = sanitize_audit_message(&raw);
+        assert!(!sanitized.chars().any(|c| c.is_control()));
+        assert_eq!(sanitized.chars().count(), MAX_AUDIT_MESSAGE_CHARS);
+
+        // H4: Invalid non-6-digit symbol is ignored, and unsolicited symbols cannot exceed MAX_TRACKED_BUFFERS
+        let storage = Arc::new(CoreStorage::open_in_memory().unwrap());
+        let coord = Arc::new(ProviderCoordinator::with_backend(
+            Arc::new(OfflineMockBackend),
+            Duration::from_millis(500),
+        ));
+        let runtime =
+            CoreEngineRuntime::initialize_from_storage(storage, coord, EngineSourceBadge::LocalStandalone)
+                .unwrap();
+
+        let ts = shanghai_ts_ms(2026, 11, 30, 10, 0, 0, 0).unwrap();
+        let bad_tick = StockTickSnapshot {
+            code: "BAD_CODE".into(),
+            name: "恶意代码".into(),
+            board: BoardType::Main10,
+            is_st: false,
+            ts_ms: ts,
+            prev_close_cents: 1000,
+            open_cents: 1000,
+            high_cents: 1000,
+            low_cents: 1000,
+            last_cents: 1000,
+            volume_lots: 10,
+            turnover_yuan: 10_000.0,
+            vwap_cents: 1000,
+            book: FiveLevelBook::default(),
+        };
+        let _ = runtime.ingest_market_batch(&[bad_tick], None, None, None, ts);
+        assert!(runtime.inspect_stock("BAD_CODE").is_none());
+
+        // Flood 7,000 synthetic unsolicited 6-digit codes -> tracked buffers MUST stay <= MAX_TRACKED_BUFFERS (6,500)
+        let flood_ticks: Vec<StockTickSnapshot> = (900_000..907_000)
+            .map(|n| StockTickSnapshot {
+                code: format!("{n:06}"),
+                name: format!("洪水{n}"),
+                board: BoardType::Main10,
+                is_st: false,
+                ts_ms: ts,
+                prev_close_cents: 1000,
+                open_cents: 1000,
+                high_cents: 1000,
+                low_cents: 1000,
+                last_cents: 1000,
+                volume_lots: 1,
+                turnover_yuan: 1_000.0,
+                vwap_cents: 1000,
+                book: FiveLevelBook::default(),
+            })
+            .collect();
+        let _ = runtime.ingest_market_batch(&flood_ticks, None, None, None, ts + 1_000);
+        let tracked = runtime.read_state().buffers.len();
+        assert!(
+            tracked <= MAX_TRACKED_BUFFERS,
+            "tracked buffers ({tracked}) must not exceed MAX_TRACKED_BUFFERS ({MAX_TRACKED_BUFFERS})"
+        );
+        assert_eq!(tracked, MAX_TRACKED_BUFFERS);
     }
 }

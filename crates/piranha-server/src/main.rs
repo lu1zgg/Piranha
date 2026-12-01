@@ -57,12 +57,13 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     .await?;
 
     eprintln!(
-        "[piranha-server] Zero-WebUI PRNH v{} 量化守护进程已就绪 | 节点={} | 监听={} | 数据库={} | 管理员账号={}",
+        "[piranha-server] Zero-WebUI PRNH v{} 量化守护进程已就绪 | 节点={} | 监听={} | 数据库={} | 管理员账号={} | Ed25519指纹=sha256:{}",
         PROTOCOL_VERSION,
         node_name,
         server.local_addr(),
         db_path,
-        auth.admin_username()
+        auth.admin_username(),
+        server.server_fingerprint()
     );
 
     wait_for_shutdown_signal().await;

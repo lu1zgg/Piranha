@@ -150,7 +150,10 @@ pub struct AdminOverview {
 }
 
 /// Administrative RPC command sent over the encrypted `PRNH` session.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+///
+/// Custom `Debug` redacts sensitive credentials (`UpdateThsCookie.cookie` and
+/// `ChangePassword.{old_password, new_password}`) so raw secrets cannot leak into logs.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub enum AdminCommand {
     GetOverview,
     KickSession {
@@ -185,6 +188,59 @@ pub enum AdminCommand {
     },
     ClearBannedIps,
     SoftRestartEngine,
+}
+
+impl std::fmt::Debug for AdminCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::GetOverview => f.write_str("GetOverview"),
+            Self::KickSession { session_id } => f
+                .debug_struct("KickSession")
+                .field("session_id", session_id)
+                .finish(),
+            Self::SetEngineWorkMode { mode } => f
+                .debug_struct("SetEngineWorkMode")
+                .field("mode", mode)
+                .finish(),
+            Self::RunProviderSpeedtest => f.write_str("RunProviderSpeedtest"),
+            Self::SwitchPrimaryProvider {
+                category,
+                provider_id,
+            } => f
+                .debug_struct("SwitchPrimaryProvider")
+                .field("category", category)
+                .field("provider_id", provider_id)
+                .finish(),
+            Self::SetTelegraphEnabled { enabled } => f
+                .debug_struct("SetTelegraphEnabled")
+                .field("enabled", enabled)
+                .finish(),
+            Self::TriggerStaticSync => f.write_str("TriggerStaticSync"),
+            Self::UpdateThsCookie { .. } => f
+                .debug_struct("UpdateThsCookie")
+                .field("cookie", &"[REDACTED]")
+                .finish(),
+            Self::UpdateStrategyConfig(cfg) => {
+                f.debug_tuple("UpdateStrategyConfig").field(cfg).finish()
+            }
+            Self::DeleteReplayDay { trading_date } => f
+                .debug_struct("DeleteReplayDay")
+                .field("trading_date", trading_date)
+                .finish(),
+            Self::ExportReplayDay { trading_date } => f
+                .debug_struct("ExportReplayDay")
+                .field("trading_date", trading_date)
+                .finish(),
+            Self::ChangePassword { new_username, .. } => f
+                .debug_struct("ChangePassword")
+                .field("new_username", new_username)
+                .field("old_password", &"[REDACTED]")
+                .field("new_password", &"[REDACTED]")
+                .finish(),
+            Self::ClearBannedIps => f.write_str("ClearBannedIps"),
+            Self::SoftRestartEngine => f.write_str("SoftRestartEngine"),
+        }
+    }
 }
 
 /// Administrative RPC response returned over the encrypted `PRNH` session.
@@ -280,5 +336,26 @@ mod tests {
             let decoded: AdminResponse = rmp_serde::from_slice(&encoded).unwrap();
             assert_eq!(resp, decoded);
         }
+    }
+
+    #[test]
+    fn admin_command_debug_redacts_passwords_and_ths_cookie() {
+        let pw_cmd = AdminCommand::ChangePassword {
+            new_username: Some("chief".to_string()),
+            old_password: "OLD_TOP_SECRET_PASSWORD".to_string(),
+            new_password: "NEW_TOP_SECRET_PASSWORD".to_string(),
+        };
+        let pw_dbg = format!("{pw_cmd:?}");
+        assert!(pw_dbg.contains("chief"));
+        assert!(pw_dbg.contains("[REDACTED]"));
+        assert!(!pw_dbg.contains("OLD_TOP_SECRET_PASSWORD"));
+        assert!(!pw_dbg.contains("NEW_TOP_SECRET_PASSWORD"));
+
+        let cookie_cmd = AdminCommand::UpdateThsCookie {
+            cookie: "v=ULTRA_SECRET_COOKIE_XYZ".to_string(),
+        };
+        let cookie_dbg = format!("{cookie_cmd:?}");
+        assert!(cookie_dbg.contains("[REDACTED]"));
+        assert!(!cookie_dbg.contains("ULTRA_SECRET_COOKIE_XYZ"));
     }
 }

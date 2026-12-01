@@ -22,6 +22,7 @@ use piranha_proto::{
     AdminOverview, AdminResponse, AuthErrorCode, BoardType, ClientEnvelope, ClientHandshake,
     DirectionalCipher, EngineSourceBadge, FiveLevelBook, ServerEnvelope, StaticStockDictEntry,
     StockTickSnapshot, StrategyConfig, TelegraphItem, HANDSHAKE_HEADER_LEN,
+    MAX_PRE_AUTH_FRAME_LEN, SERVER_HELLO_PAYLOAD_LEN,
 };
 use piranha_server::{AuthManager, PiranhaTcpServer, ServerConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -228,10 +229,10 @@ impl TestPrnhClient {
         stream.write_all(&hello_bytes).await.unwrap();
         stream.flush().await.unwrap();
 
-        let mut resp_buf = vec![0u8; HANDSHAKE_HEADER_LEN + 64];
+        let mut resp_buf = vec![0u8; HANDSHAKE_HEADER_LEN + SERVER_HELLO_PAYLOAD_LEN];
         stream.read_exact(&mut resp_buf).await.unwrap();
         let challenge = decode_handshake_packet(&resp_buf).unwrap();
-        let cipher_pair = client_hs.complete(&challenge).unwrap();
+        let (cipher_pair, _server_pub) = client_hs.complete(&challenge, None).unwrap();
         let (tx_cipher, rx_cipher) = cipher_pair.split();
         let (reader, writer) = stream.into_split();
 
@@ -419,19 +420,26 @@ async fn brute_force_ip_lockout_blocks_sixth_attempt_and_recovers_on_clear_banne
         "5th failure must ban IP, got {reply5:?}"
     );
 
-    // Attempt 6 with the CORRECT password -> rejected due to active temporary IP ban!
-    let (_, reply6) =
-        TestPrnhClient::connect_and_login(addr, "admin", "CorrectDragon#88", "Legit-Blocked").await;
-    assert!(
-        matches!(
-            reply6,
-            ServerEnvelope::AuthErr {
-                code: AuthErrorCode::IpTemporarilyBanned,
-                ..
-            }
-        ),
-        "6th attempt with correct password must fail while IP is banned, got {reply6:?}"
-    );
+    // Attempt 6 from the banned IP is dropped silently BEFORE handshake / Argon2id (H3)!
+    {
+        let mut banned_stream = TcpStream::connect(addr).await.unwrap();
+        let (_, hello) = ClientHandshake::new();
+        let _ = banned_stream.write_all(&encode_handshake_packet(&hello)).await;
+        let _ = banned_stream.flush().await;
+        let mut response_bytes = Vec::new();
+        let read_res = tokio::time::timeout(
+            Duration::from_millis(500),
+            banned_stream.read_to_end(&mut response_bytes),
+        )
+        .await
+        .expect("banned IP connection must close promptly");
+        // Either clean 0-byte EOF or immediate ECONNRESET with zero bytes sent
+        assert!(
+            response_bytes.is_empty(),
+            "banned IP must receive 0 handshake bytes, got {} bytes (read_res={read_res:?})",
+            response_bytes.len()
+        );
+    }
 
     // Operator clears banned IPs over AdminRpc -> subsequent login immediately recovers!
     let clear_resp = operator.admin_rpc(10, AdminCommand::ClearBannedIps).await;
@@ -861,12 +869,149 @@ async fn full_authenticated_workflow_live_radar_and_six_module_admin_rpc() {
         other => panic!("expected Overview, got {other:?}"),
     }
 
-    // Also test UnsubscribeRadar cleanly stops radar streaming without closing RPC channel.
-    client_a.send(&ClientEnvelope::UnsubscribeRadar).await;
-    let final_ping = client_a
+    // M2: Caller's older-generation session (`client_a`) receives SessionKicked and closes cleanly!
+    let kicked_a = client_a
+        .recv_matching(|e| {
+            matches!(
+                e,
+                ServerEnvelope::AuthErr {
+                    code: AuthErrorCode::SessionKicked,
+                    ..
+                }
+            )
+        })
+        .await;
+    assert!(matches!(
+        kicked_a,
+        ServerEnvelope::AuthErr {
+            code: AuthErrorCode::SessionKicked,
+            ..
+        }
+    ));
+
+    // Also test UnsubscribeRadar cleanly stops radar streaming on new-generation `client_c`.
+    client_c.send(&ClientEnvelope::UnsubscribeRadar).await;
+    let final_ping = client_c
         .admin_rpc(302, AdminCommand::ClearBannedIps)
         .await;
     assert!(matches!(final_ping, AdminResponse::Ok { .. }));
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn pre_auth_oversized_frame_over_8kib_rejected_immediately() {
+    let server = spawn_offline_server("admin", "DragonPass#2026").await;
+    let addr = server.local_addr();
+
+    let mut unauth = TestPrnhClient::connect_handshake_only(addr).await;
+
+    // H2: Send a 4-byte length prefix claiming MAX_PRE_AUTH_FRAME_LEN + 1 (8193 bytes) before Login!
+    let oversized_len = (MAX_PRE_AUTH_FRAME_LEN as u32) + 1;
+    unauth
+        .writer
+        .write_all(&oversized_len.to_be_bytes())
+        .await
+        .unwrap();
+    unauth.writer.flush().await.unwrap();
+
+    // Server must reject & close immediately without waiting for the 8193-byte body or allocating!
+    let mut eof_buf = Vec::new();
+    let bytes_read = tokio::time::timeout(
+        Duration::from_millis(500),
+        unauth.reader.read_to_end(&mut eof_buf),
+    )
+    .await
+    .expect("server must reject >8KiB pre-auth frame immediately")
+    .unwrap();
+    assert_eq!(bytes_read, 0);
+    assert!(eof_buf.is_empty());
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn change_password_immediately_kicks_all_prior_generation_sessions() {
+    let server = spawn_offline_server("admin", "GenOnePass#2026").await;
+    let addr = server.local_addr();
+
+    // Connect two active sessions under credential generation 1.
+    let (mut session_admin, reply1) =
+        TestPrnhClient::connect_and_login(addr, "admin", "GenOnePass#2026", "Admin-Desktop").await;
+    assert!(matches!(reply1, ServerEnvelope::AuthOk { .. }));
+
+    let (mut session_peer, reply2) =
+        TestPrnhClient::connect_and_login(addr, "admin", "GenOnePass#2026", "Peer-Laptop").await;
+    assert!(matches!(reply2, ServerEnvelope::AuthOk { .. }));
+    assert_eq!(server.active_session_count(), 2);
+
+    // Admin rotates password -> bumps credential_generation from 1 to 2!
+    let resp = session_admin
+        .admin_rpc(
+            1,
+            AdminCommand::ChangePassword {
+                new_username: None,
+                old_password: "GenOnePass#2026".to_string(),
+                new_password: "GenTwoPass#9999".to_string(),
+            },
+        )
+        .await;
+    assert!(matches!(resp, AdminResponse::Ok { .. }));
+
+    // 1. Peer session (generation 1) MUST be immediately kicked with SessionKicked + TCP EOF!
+    let peer_kick = tokio::time::timeout(Duration::from_secs(2), session_peer.recv_raw())
+        .await
+        .expect("peer session must receive SessionKicked promptly")
+        .expect("peer session must receive SessionKicked frame");
+    assert!(matches!(
+        peer_kick,
+        ServerEnvelope::AuthErr {
+            code: AuthErrorCode::SessionKicked,
+            ..
+        }
+    ));
+    let mut peer_tail = Vec::new();
+    let peer_eof = tokio::time::timeout(
+        Duration::from_secs(2),
+        session_peer.reader.read_to_end(&mut peer_tail),
+    )
+    .await
+    .expect("peer socket must close cleanly")
+    .unwrap();
+    assert_eq!(peer_eof, 0);
+
+    // 2. Caller session (generation 1) ALSO receives SessionKicked + TCP EOF after Ok reply!
+    let admin_kick = tokio::time::timeout(Duration::from_secs(2), session_admin.recv_raw())
+        .await
+        .expect("caller session must receive SessionKicked after reply")
+        .expect("caller session must receive SessionKicked frame");
+    assert!(matches!(
+        admin_kick,
+        ServerEnvelope::AuthErr {
+            code: AuthErrorCode::SessionKicked,
+            ..
+        }
+    ));
+    let mut admin_tail = Vec::new();
+    let admin_eof = tokio::time::timeout(
+        Duration::from_secs(2),
+        session_admin.reader.read_to_end(&mut admin_tail),
+    )
+    .await
+    .expect("caller socket must close cleanly")
+    .unwrap();
+    assert_eq!(admin_eof, 0);
+
+    assert_eq!(server.active_session_count(), 0);
+
+    // 3. Fresh login with new generation-2 credentials works normally.
+    let (mut fresh, reply3) =
+        TestPrnhClient::connect_and_login(addr, "admin", "GenTwoPass#9999", "Admin-Reauth").await;
+    assert!(matches!(reply3, ServerEnvelope::AuthOk { .. }));
+    assert!(matches!(
+        fresh.admin_rpc(2, AdminCommand::GetOverview).await,
+        AdminResponse::Overview(_)
+    ));
 
     server.shutdown().await;
 }

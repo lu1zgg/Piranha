@@ -83,6 +83,10 @@ elif [[ ! -x "${PIRANHA_BIN_DST}" ]]; then
 fi
 
 ENV_FILE="${PIRANHA_ETC_DIR}/piranha-server.env"
+if [[ -L "${ENV_FILE}" ]]; then
+    echo "[ERROR] 凭据配置文件 ${ENV_FILE} 不允许为符号链接，请移除后重试" >&2
+    exit 1
+fi
 if [[ ! -f "${ENV_FILE}" ]]; then
     INIT_PASS="$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 16 || true)"
     if [[ "${#INIT_PASS}" -lt 16 ]]; then
@@ -97,10 +101,11 @@ PIRANHA_NODE_NAME=广州火山云
 PIRANHA_ADMIN_USER=admin
 PIRANHA_ADMIN_PASS=${INIT_PASS}
 EOF
-    chown root:"${PIRANHA_GROUP}" "${ENV_FILE}"
-    chmod 0640 "${ENV_FILE}"
-    echo "      已生成初始凭据配置文件: ${ENV_FILE} (权限 0640，请登录后及时通过 F4 控制台修改口令)"
+    echo "      已生成初始凭据配置文件: ${ENV_FILE} (root:${PIRANHA_GROUP} 0640，请登录后及时通过 F4 控制台修改口令)"
 fi
+# 无论新建还是已存在，统一强制加固属主与权限 (L1)
+chown root:"${PIRANHA_GROUP}" "${ENV_FILE}"
+chmod 0640 "${ENV_FILE}"
 
 echo "[4/7] 拉取中国大陆 IPv4 地址段并原子构建 ipset (${IPSET_NAME})..."
 TMP_CIDR_FILE="$(mktemp)"
@@ -149,18 +154,64 @@ ipset destroy "${IPSET_TMP_NAME}"
 ipset save "${IPSET_NAME}" >"${IPSET_RULES_FILE}"
 chmod 0640 "${IPSET_RULES_FILE}"
 
-echo "[5/7] 配置SSH防锁死规则与持久化 iptables / UFW 境外流量内核级丢弃..."
-DETECTED_SSH_PORT=""
-if command -v sshd >/dev/null 2>&1; then
-    DETECTED_SSH_PORT="$(sshd -T 2>/dev/null | awk '/^port / { print $2; exit }' || true)"
-fi
-if [[ -z "${DETECTED_SSH_PORT}" && -f /etc/ssh/sshd_config ]]; then
-    DETECTED_SSH_PORT="$(awk '/^[[:space:]]*Port[[:space:]]+[0-9]+/ { print $2; exit }' /etc/ssh/sshd_config || true)"
-fi
-SSH_PORT="${SSH_PORT:-${DETECTED_SSH_PORT:-22}}"
+echo "[5/7] 配置多端口SSH防锁死规则与持久化 iptables / UFW 境外流量内核级丢弃..."
+declare -A SSH_PORTS_SET=()
+add_ssh_port() {
+    local p="$1"
+    if [[ "${p}" =~ ^[0-9]+$ ]] && (( p >= 1 && p <= 65535 )); then
+        SSH_PORTS_SET["${p}"]=1
+    fi
+}
 
-# 先放行当前 SSH 端口再启用 UFW，杜绝锁死风险；39527 端口交由 INPUT 顶层 PIRANHA_CN_GUARD 精确接管
-ufw allow "${SSH_PORT}/tcp" comment "SSH anti-lockout" >/dev/null
+# 1. 显式传入的 SSH_PORT 覆盖
+if [[ -n "${SSH_PORT:-}" ]]; then
+    add_ssh_port "${SSH_PORT}"
+fi
+
+# 2. 当前活跃 SSH 会话端口 ($SSH_CONNECTION 第 4 字段)
+if [[ -n "${SSH_CONNECTION:-}" ]]; then
+    ACTIVE_SSH_PORT="$(awk '{ print $4 }' <<<"${SSH_CONNECTION}" || true)"
+    add_ssh_port "${ACTIVE_SSH_PORT}"
+fi
+
+# 3. sshd -T 解析出的全部 Port 监听配置
+if command -v sshd >/dev/null 2>&1; then
+    while IFS= read -r p; do
+        add_ssh_port "${p}"
+    done < <(sshd -T 2>/dev/null | awk '/^port / { print $2 }' || true)
+fi
+
+# 4. /etc/ssh/sshd_config 及 drop-in 目录中的全部 Port 指令
+for cfg in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do
+    if [[ -f "${cfg}" ]]; then
+        while IFS= read -r p; do
+            add_ssh_port "${p}"
+        done < <(awk 'tolower($1) == "port" && $2 ~ /^[0-9]+$/ { print $2 }' "${cfg}" || true)
+    fi
+done
+
+# 5. 当前内核中 sshd 进程实际监听的全部 TCP 端口 (ss -tlnp)
+if command -v ss >/dev/null 2>&1; then
+    while IFS= read -r p; do
+        add_ssh_port "${p}"
+    done < <(ss -tlnp 2>/dev/null | awk '/sshd/ { split($4, a, ":"); print a[length(a)] }' || true)
+fi
+
+if [[ "${#SSH_PORTS_SET[@]}" -eq 0 ]]; then
+    add_ssh_port 22
+fi
+
+SSH_PORTS_LIST=()
+for p in "${!SSH_PORTS_SET[@]}"; do
+    SSH_PORTS_LIST+=("${p}")
+done
+IFS=$'\n' SSH_PORTS_LIST=($(sort -n <<<"${SSH_PORTS_LIST[*]}"))
+unset IFS
+
+# 先放行全部检测到的 SSH 端口再启用 UFW，杜绝多监听端口锁死风险；39527 交由 INPUT 顶层 PIRANHA_CN_GUARD 精确接管
+for p in "${SSH_PORTS_LIST[@]}"; do
+    ufw allow "${p}/tcp" comment "SSH anti-lockout" >/dev/null
+done
 ufw delete allow "${PIRANHA_PORT}/tcp" >/dev/null 2>&1 || true
 ufw --force enable >/dev/null
 
@@ -180,15 +231,19 @@ while iptables -C INPUT -p tcp --dport "${PIRANHA_PORT}" -j "${IPTABLES_CHAIN}" 
 done
 iptables -I INPUT 1 -p tcp --dport "${PIRANHA_PORT}" -j "${IPTABLES_CHAIN}"
 
-if command -v ip6tables >/dev/null 2>&1; then
+IPV6_DISABLED="0"
+if [[ -r /proc/sys/net/ipv6/conf/all/disable_ipv6 ]]; then
+    IPV6_DISABLED="\$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6)"
+fi
+if command -v ip6tables >/dev/null 2>&1 && [[ "\${IPV6_DISABLED}" != "1" ]]; then
     while ip6tables -C INPUT -i lo -p tcp --dport "${PIRANHA_PORT}" -j ACCEPT 2>/dev/null; do
-        ip6tables -D INPUT -i lo -p tcp --dport "${PIRANHA_PORT}" -j ACCEPT || true
+        ip6tables -D INPUT -i lo -p tcp --dport "${PIRANHA_PORT}" -j ACCEPT
     done
     while ip6tables -C INPUT -p tcp --dport "${PIRANHA_PORT}" -j DROP 2>/dev/null; do
-        ip6tables -D INPUT -p tcp --dport "${PIRANHA_PORT}" -j DROP || true
+        ip6tables -D INPUT -p tcp --dport "${PIRANHA_PORT}" -j DROP
     done
-    ip6tables -I INPUT 1 -p tcp --dport "${PIRANHA_PORT}" -j DROP || true
-    ip6tables -I INPUT 1 -i lo -p tcp --dport "${PIRANHA_PORT}" -j ACCEPT || true
+    ip6tables -I INPUT 1 -p tcp --dport "${PIRANHA_PORT}" -j DROP
+    ip6tables -I INPUT 1 -i lo -p tcp --dport "${PIRANHA_PORT}" -j ACCEPT
 fi
 EOF
 chmod 0750 "${FIREWALL_APPLY_SCRIPT}"
@@ -219,6 +274,7 @@ systemctl enable --now piranha-server.service
 echo "[7/7] 部署完成！服务运行状态摘要："
 systemctl status --no-pager -l piranha-server.service || true
 echo "=============================================================================="
-echo "Piranha 广州火山云节点已启动 (TCP ${PIRANHA_PORT} | SSH 端口 ${SSH_PORT} 已放行 | 境外非CN流量已内核级丢弃)"
-echo "初始管理员凭据文件: ${ENV_FILE} (root 只读)"
+echo "Piranha 广州火山云节点已启动 (TCP ${PIRANHA_PORT} | SSH 端口 ${SSH_PORTS_LIST[*]} 已放行 | 境外非CN流量已内核级丢弃)"
+echo "初始管理员凭据文件: ${ENV_FILE} (root:${PIRANHA_GROUP} 0640)"
+echo "查看服务端 Ed25519 公钥指纹: journalctl -u piranha-server -n 20 --no-pager"
 echo "=============================================================================="

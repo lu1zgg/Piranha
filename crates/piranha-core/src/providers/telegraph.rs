@@ -14,6 +14,10 @@ use crate::providers::{
     read_bounded_utf8, HTTP_CONNECT_TIMEOUT, MAX_HTTP_RESPONSE_BYTES, ProviderError,
 };
 
+const MAX_PARSED_TELEGRAPH_ITEMS: usize = 50;
+const MAX_TELEGRAPH_TITLE_CHARS: usize = 128;
+const MAX_TELEGRAPH_CONTENT_CHARS: usize = 1024;
+
 const BROWSER_UA: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -88,8 +92,8 @@ pub fn parse_cls_telegraph_json(json_str: &str) -> Result<Vec<TelegraphItem>, Pr
         });
     };
 
-    let mut out = Vec::with_capacity(roll_data.len());
-    for item in roll_data {
+    let mut out = Vec::with_capacity(roll_data.len().min(MAX_PARSED_TELEGRAPH_ITEMS));
+    for item in roll_data.iter().take(MAX_PARSED_TELEGRAPH_ITEMS) {
         let Some(id) = extract_id_string(item.get("id"), "cls") else {
             continue;
         };
@@ -108,7 +112,7 @@ pub fn parse_cls_telegraph_json(json_str: &str) -> Result<Vec<TelegraphItem>, Pr
         };
         let time_str = format_shanghai_time(ts_ms);
 
-        let content = item
+        let content: String = item
             .get("content")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
@@ -119,18 +123,23 @@ pub fn parse_cls_telegraph_json(json_str: &str) -> Result<Vec<TelegraphItem>, Pr
             })
             .unwrap_or("")
             .trim()
-            .to_string();
+            .chars()
+            .take(MAX_TELEGRAPH_CONTENT_CHARS)
+            .collect();
 
         let raw_title = item
             .get("title")
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
-        let title = if raw_title.is_empty() {
+        let title: String = if raw_title.is_empty() {
             derive_fallback_title(&content)
         } else {
             raw_title.to_string()
-        };
+        }
+        .chars()
+        .take(MAX_TELEGRAPH_TITLE_CHARS)
+        .collect();
 
         if title.is_empty() && content.is_empty() {
             continue;
@@ -182,8 +191,8 @@ pub fn parse_eastmoney_fastnews_json(json_str: &str) -> Result<Vec<TelegraphItem
         });
     };
 
-    let mut out = Vec::with_capacity(list.len());
-    for item in list {
+    let mut out = Vec::with_capacity(list.len().min(MAX_PARSED_TELEGRAPH_ITEMS));
+    for item in list.iter().take(MAX_PARSED_TELEGRAPH_ITEMS) {
         let Some(id) = extract_id_string(item.get("code").or_else(|| item.get("id")), "em") else {
             continue;
         };
@@ -211,25 +220,30 @@ pub fn parse_eastmoney_fastnews_json(json_str: &str) -> Result<Vec<TelegraphItem
             })
             .unwrap_or_else(|| (0, "00:00:00".to_string()));
 
-        let content = item
+        let content: String = item
             .get("summary")
             .or_else(|| item.get("digest"))
             .or_else(|| item.get("content"))
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim()
-            .to_string();
+            .chars()
+            .take(MAX_TELEGRAPH_CONTENT_CHARS)
+            .collect();
 
         let raw_title = item
             .get("title")
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
-        let title = if raw_title.is_empty() {
+        let title: String = if raw_title.is_empty() {
             derive_fallback_title(&content)
         } else {
             raw_title.to_string()
-        };
+        }
+        .chars()
+        .take(MAX_TELEGRAPH_TITLE_CHARS)
+        .collect();
 
         if title.is_empty() && content.is_empty() {
             continue;

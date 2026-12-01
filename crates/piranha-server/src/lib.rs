@@ -13,7 +13,11 @@ pub mod auth;
 pub mod tcp_server;
 
 pub use auth::{
-    AuthError, AuthFailure, AuthManager, BAN_DURATION_MS, DEFAULT_ADMIN_USERNAME,
-    KV_ADMIN_PASSWORD_HASH, KV_ADMIN_USERNAME, MAX_FAILED_ATTEMPTS, MIN_PASSWORD_LEN,
+    load_or_init_server_identity, validate_password_policy, AuthError, AuthFailure, AuthManager,
+    BAN_DURATION_MS, DEFAULT_ADMIN_USERNAME, KV_ADMIN_PASSWORD_HASH, KV_ADMIN_USERNAME,
+    KV_SERVER_IDENTITY_SEED_HEX, MAX_FAILED_ATTEMPTS, MIN_PASSWORD_LEN,
 };
-pub use tcp_server::{PiranhaTcpServer, ServerConfig, ServerError, DEFAULT_BIND_ADDR};
+pub use tcp_server::{
+    PiranhaTcpServer, ServerConfig, ServerError, DEFAULT_BIND_ADDR, MAX_CONCURRENT_AUTH_WORK,
+    MAX_INFLIGHT_CIPHERTEXT_BYTES, MAX_PRE_AUTH_PER_IP,
+};

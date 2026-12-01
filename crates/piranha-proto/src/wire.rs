@@ -1,10 +1,12 @@
-//! Zero-HTTP `PRNH` pure-binary wire protocol, directional X25519 ECDH session key
-//! derivation, Zstd compression, and ChaCha20-Poly1305 AEAD length-prefixed framing.
+//! Zero-HTTP `PRNH` pure-binary wire protocol, Ed25519 authenticated X25519 ECDH
+//! directional session key derivation, Zstd compression, and ChaCha20-Poly1305 AEAD
+//! length-prefixed framing.
 
 use chacha20poly1305::{
     aead::{Aead, KeyInit},
     ChaCha20Poly1305, Key, Nonce,
 };
+pub use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand_core::{OsRng, RngCore};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -30,12 +32,26 @@ pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 /// Maximum decompressed MsgPack payload length (`64 MiB`) to defeat Zstd zip bombs.
 pub const MAX_DECOMPRESSED_LEN: usize = 64 * 1024 * 1024;
 
+/// Maximum encrypted ciphertext length allowed before `Login` succeeds (`8 KiB`).
+pub const MAX_PRE_AUTH_FRAME_LEN: usize = 8 * 1024;
+
+/// Maximum decompressed MsgPack payload length allowed before `Login` succeeds (`16 KiB`).
+pub const MAX_PRE_AUTH_DECOMPRESSED_LEN: usize = 16 * 1024;
+
+/// Maximum Zstd decompression window log (`2^21 = 2 MiB`) to bound per-stream decoder memory.
+pub const ZSTD_WINDOW_LOG_MAX: u32 = 21;
+
 /// Default Zstd compression level balancing sub-millisecond latency and high compression ratio.
 pub const ZSTD_COMPRESS_LEVEL: i32 = 3;
 
-const CLIENT_HELLO_PAYLOAD_LEN: usize = 32;
-const SERVER_CHALLENGE_PAYLOAD_LEN: usize = 64;
+/// ClientHello unencrypted payload size (`32-byte X25519 ephemeral pubkey`).
+pub const CLIENT_HELLO_PAYLOAD_LEN: usize = 32;
 
+/// Authenticated ServerHello / ServerChallenge payload size:
+/// `32 server_ephemeral_pub + 32 server_nonce + 32 server_identity_pub + 64 Ed25519 transcript_sig`.
+pub const SERVER_HELLO_PAYLOAD_LEN: usize = 160;
+
+const HANDSHAKE_SIG_DOMAIN: &[u8] = b"PRNH-v1-handshake-sig";
 const C2S_DIRECTION_TAG: &[u8] = b"PRNH-v1-client-to-server";
 const S2C_DIRECTION_TAG: &[u8] = b"PRNH-v1-server-to-client";
 
@@ -50,6 +66,15 @@ pub enum WireError {
 
     #[error("invalid handshake packet: {0}")]
     InvalidHandshakePacket(String),
+
+    #[error("Ed25519 server handshake signature verification failed")]
+    InvalidServerSignature,
+
+    #[error("server identity pin mismatch: expected {expected}, got {actual}")]
+    ServerIdentityMismatch { expected: String, actual: String },
+
+    #[error("invalid Ed25519 identity key or fingerprint: {0}")]
+    InvalidIdentityKey(String),
 
     #[error("frame length {len} exceeds maximum allowed {max} bytes")]
     FrameTooLarge { len: usize, max: usize },
@@ -82,6 +107,203 @@ pub enum WireError {
     DeserializeFailed(String),
 }
 
+/// Persistent Ed25519 server identity keypair used to authenticate `PRNH` handshakes.
+///
+/// Custom `Debug` emits ONLY the public SHA-256 fingerprint and never prints the private seed.
+#[derive(Clone)]
+pub struct ServerIdentityKeypair {
+    signing_key: SigningKey,
+}
+
+impl std::fmt::Debug for ServerIdentityKeypair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerIdentityKeypair")
+            .field("fingerprint", &self.fingerprint_hex())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ServerIdentityKeypair {
+    /// Generates a fresh CSPRNG Ed25519 server identity keypair.
+    pub fn generate() -> Self {
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        Self::from_seed_bytes(seed)
+    }
+
+    /// Reconstructs the Ed25519 keypair deterministically from its 32-byte private seed.
+    pub fn from_seed_bytes(seed: [u8; 32]) -> Self {
+        Self {
+            signing_key: SigningKey::from_bytes(&seed),
+        }
+    }
+
+    /// Reconstructs the Ed25519 keypair from a 64-character hexadecimal seed string.
+    pub fn from_seed_hex(hex_str: &str) -> Result<Self, WireError> {
+        let bytes = parse_hex_32(hex_str)?;
+        Ok(Self::from_seed_bytes(bytes))
+    }
+
+    /// Returns the raw 32-byte private seed for encrypted/restricted persistence (`kv_meta`).
+    pub fn to_seed_bytes(&self) -> [u8; 32] {
+        self.signing_key.to_bytes()
+    }
+
+    /// Returns the 64-character lowercase hexadecimal private seed for restricted persistence.
+    pub fn to_seed_hex(&self) -> String {
+        encode_hex(&self.signing_key.to_bytes())
+    }
+
+    /// Returns a reference to the underlying `ed25519_dalek::SigningKey`.
+    pub fn signing_key(&self) -> &SigningKey {
+        &self.signing_key
+    }
+
+    /// Returns the public Ed25519 `VerifyingKey`.
+    pub fn verifying_key(&self) -> VerifyingKey {
+        self.signing_key.verifying_key()
+    }
+
+    /// Returns the 32-byte public Ed25519 verifying key bytes.
+    pub fn public_key_bytes(&self) -> [u8; 32] {
+        self.signing_key.verifying_key().to_bytes()
+    }
+
+    /// Returns the lowercase 64-character SHA-256 hex fingerprint of the public identity key.
+    pub fn fingerprint_hex(&self) -> String {
+        server_fingerprint_hex(&self.public_key_bytes())
+    }
+}
+
+/// Computes the canonical lowercase 64-character SHA-256 hex fingerprint of an Ed25519 public key.
+pub fn server_fingerprint_hex(server_identity_pub: &[u8; 32]) -> String {
+    let digest: [u8; 32] = Sha256::digest(server_identity_pub).into();
+    encode_hex(&digest)
+}
+
+/// Normalizes and validates a user-supplied SHA-256 server fingerprint string
+/// (accepts optional `sha256:` prefix, colons, dashes, or whitespace; returns 64 lowercase hex chars).
+pub fn normalize_fingerprint_hex(raw: &str) -> Result<String, WireError> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))
+        .unwrap_or(trimmed);
+    let cleaned: String = stripped
+        .chars()
+        .filter(|c| !matches!(c, ':' | '-' | ' ' | '\t' | '\r' | '\n'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if cleaned.len() != 64 || !cleaned.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(WireError::InvalidIdentityKey(
+            "fingerprint must be 64 hexadecimal SHA-256 characters".to_string(),
+        ));
+    }
+    Ok(cleaned)
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+fn parse_hex_32(hex_str: &str) -> Result<[u8; 32], WireError> {
+    let trimmed = hex_str.trim();
+    if trimmed.len() != 64 {
+        return Err(WireError::InvalidIdentityKey(format!(
+            "expected 64 hex chars, got {}",
+            trimmed.len()
+        )));
+    }
+    let bytes = trimmed.as_bytes();
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = hex_nibble(bytes[i * 2])?;
+        let lo = hex_nibble(bytes[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Result<u8, WireError> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(WireError::InvalidIdentityKey(
+            "non-hex character in key material".to_string(),
+        )),
+    }
+}
+
+fn build_handshake_sig_transcript(
+    client_ephemeral_pub: &[u8; 32],
+    server_ephemeral_pub: &[u8; 32],
+    server_nonce: &[u8; 32],
+    server_identity_pub: &[u8; 32],
+) -> Vec<u8> {
+    let mut transcript = Vec::with_capacity(HANDSHAKE_SIG_DOMAIN.len() + 32 * 4);
+    transcript.extend_from_slice(HANDSHAKE_SIG_DOMAIN);
+    transcript.extend_from_slice(client_ephemeral_pub);
+    transcript.extend_from_slice(server_ephemeral_pub);
+    transcript.extend_from_slice(server_nonce);
+    transcript.extend_from_slice(server_identity_pub);
+    transcript
+}
+
+mod serde_bytes_64 {
+    use serde::{de::Error as DeError, Deserializer, Serializer};
+
+    pub fn serialize<S>(bytes: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 64], D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let vec: Vec<u8> = serde_bytes_vec(deserializer)?;
+        vec.try_into()
+            .map_err(|v: Vec<u8>| D::Error::invalid_length(v.len(), &"64 bytes"))
+    }
+
+    fn serde_bytes_vec<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct BytesVisitor;
+        impl<'de> serde::de::Visitor<'de> for BytesVisitor {
+            type Value = Vec<u8>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a 64-byte signature array")
+            }
+            fn visit_bytes<E: DeError>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(v.to_vec())
+            }
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut out = Vec::with_capacity(64);
+                while let Some(b) = seq.next_element::<u8>()? {
+                    out.push(b);
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_any(BytesVisitor)
+    }
+}
+
 /// Unencrypted pre-session handshake packet discriminator (`1 byte`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -104,7 +326,7 @@ impl HandshakePacketKind {
     pub fn expected_payload_len(self) -> usize {
         match self {
             Self::ClientHello => CLIENT_HELLO_PAYLOAD_LEN,
-            Self::ServerChallenge => SERVER_CHALLENGE_PAYLOAD_LEN,
+            Self::ServerChallenge => SERVER_HELLO_PAYLOAD_LEN,
         }
     }
 }
@@ -118,8 +340,14 @@ pub enum HandshakePacket {
     ServerChallenge {
         server_pubkey: [u8; 32],
         server_nonce: [u8; 32],
+        server_identity_pub: [u8; 32],
+        #[serde(with = "serde_bytes_64")]
+        transcript_sig: [u8; 64],
     },
 }
+
+/// Type alias matching the authenticated server hello handshake packet nomenclature.
+pub type HandshakeServerHello = HandshakePacket;
 
 /// Directional traffic tag embedded in both key derivation and deterministic 12-byte nonces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -182,9 +410,11 @@ pub enum AuthErrorCode {
 }
 
 /// Encrypted client-to-server protocol envelope.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+///
+/// Custom `Debug` redacts `Login.password` so raw credentials cannot leak into logs.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub enum ClientEnvelope {
-    /// Argon2id credential login sent immediately after X25519 handshake completes.
+    /// Argon2id credential login sent immediately after authenticated X25519 handshake completes.
     Login {
         username: String,
         password: String,
@@ -228,6 +458,72 @@ pub enum ClientEnvelope {
     Ping {
         client_ts_ms: i64,
     },
+}
+
+impl std::fmt::Debug for ClientEnvelope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Login {
+                username,
+                device_name,
+                ..
+            } => f
+                .debug_struct("Login")
+                .field("username", username)
+                .field("password", &"[REDACTED]")
+                .field("device_name", device_name)
+                .finish(),
+            Self::SubscribeRadar {
+                filter_st,
+                velocity_window_secs,
+            } => f
+                .debug_struct("SubscribeRadar")
+                .field("filter_st", filter_st)
+                .field("velocity_window_secs", velocity_window_secs)
+                .finish(),
+            Self::UnsubscribeRadar => f.write_str("UnsubscribeRadar"),
+            Self::QueryStockInspector { req_id, code } => f
+                .debug_struct("QueryStockInspector")
+                .field("req_id", req_id)
+                .field("code", code)
+                .finish(),
+            Self::QueryTimeMachineDays { req_id } => f
+                .debug_struct("QueryTimeMachineDays")
+                .field("req_id", req_id)
+                .finish(),
+            Self::QueryTimeMachineFrame {
+                req_id,
+                trading_date,
+                time_hhmmss,
+                ts_ms,
+            } => f
+                .debug_struct("QueryTimeMachineFrame")
+                .field("req_id", req_id)
+                .field("trading_date", trading_date)
+                .field("time_hhmmss", time_hhmmss)
+                .field("ts_ms", ts_ms)
+                .finish(),
+            Self::UploadStaticDict {
+                req_id,
+                sync_date,
+                entries,
+            } => f
+                .debug_struct("UploadStaticDict")
+                .field("req_id", req_id)
+                .field("sync_date", sync_date)
+                .field("entries_len", &entries.len())
+                .finish(),
+            Self::AdminRpc { req_id, command } => f
+                .debug_struct("AdminRpc")
+                .field("req_id", req_id)
+                .field("command", command)
+                .finish(),
+            Self::Ping { client_ts_ms } => f
+                .debug_struct("Ping")
+                .field("client_ts_ms", client_ts_ms)
+                .finish(),
+        }
+    }
 }
 
 /// Encrypted server-to-client protocol envelope.
@@ -307,6 +603,7 @@ fn derive_directional_key(
     client_pub: &[u8; 32],
     server_pub: &[u8; 32],
     server_nonce: &[u8; 32],
+    server_identity_pub: &[u8; 32],
     direction_tag: &[u8],
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
@@ -314,6 +611,7 @@ fn derive_directional_key(
     hasher.update(client_pub);
     hasher.update(server_pub);
     hasher.update(server_nonce);
+    hasher.update(server_identity_pub);
     hasher.update(direction_tag);
     hasher.finalize().into()
 }
@@ -383,12 +681,23 @@ impl DirectionalCipher {
         self.decode_payload(seq, &frame[4..4 + ciphertext_len])
     }
 
-    /// Decrypts, Zstd-decompresses (bounded by `MAX_DECOMPRESSED_LEN`), and MsgPack-deserializes
-    /// an already length-delimited `ciphertext` slice.
+    /// Decrypts, Zstd-decompresses (bounded by `MAX_DECOMPRESSED_LEN` and `window_log_max(21)`),
+    /// and MsgPack-deserializes an already length-delimited `ciphertext` slice.
     pub fn decode_payload<T: DeserializeOwned>(
         &self,
         seq: u64,
         ciphertext: &[u8],
+    ) -> Result<T, WireError> {
+        self.decode_payload_bounded(seq, ciphertext, MAX_DECOMPRESSED_LEN)
+    }
+
+    /// Decrypts, Zstd-decompresses with an explicit `max_decompressed` byte cap and `window_log_max(21)`
+    /// (`2 MiB` max Zstd window), and MsgPack-deserializes an already length-delimited `ciphertext` slice.
+    pub fn decode_payload_bounded<T: DeserializeOwned>(
+        &self,
+        seq: u64,
+        ciphertext: &[u8],
+        max_decompressed: usize,
     ) -> Result<T, WireError> {
         if ciphertext.is_empty() {
             return Err(WireError::EmptyFrame);
@@ -400,6 +709,7 @@ impl DirectionalCipher {
             });
         }
 
+        let effective_max = max_decompressed.min(MAX_DECOMPRESSED_LEN);
         let nonce_bytes = build_directional_nonce(self.direction, seq);
         let nonce = Nonce::from_slice(&nonce_bytes);
         let compressed = self
@@ -407,17 +717,21 @@ impl DirectionalCipher {
             .decrypt(nonce, ciphertext)
             .map_err(|_| WireError::DecryptFailed)?;
 
-        let decoder = zstd::stream::Decoder::new(Cursor::new(&compressed))
+        let mut decoder = zstd::stream::Decoder::new(Cursor::new(&compressed))
             .map_err(|e| WireError::DecompressFailed(e.to_string()))?;
+        decoder
+            .window_log_max(ZSTD_WINDOW_LOG_MAX)
+            .map_err(|e| WireError::DecompressFailed(e.to_string()))?;
+
         let mut decompressed = Vec::new();
         decoder
-            .take((MAX_DECOMPRESSED_LEN + 1) as u64)
+            .take((effective_max as u64).saturating_add(1))
             .read_to_end(&mut decompressed)
             .map_err(|e| WireError::DecompressFailed(e.to_string()))?;
-        if decompressed.len() > MAX_DECOMPRESSED_LEN {
+        if decompressed.len() > effective_max {
             return Err(WireError::FrameTooLarge {
                 len: decompressed.len(),
-                max: MAX_DECOMPRESSED_LEN,
+                max: effective_max,
             });
         }
 
@@ -428,19 +742,22 @@ impl DirectionalCipher {
 
 impl SessionCipherPair {
     /// Derives distinct 32-byte ChaCha20-Poly1305 keys for Client->Server and Server->Client
-    /// directions via SHA-256 over `shared_secret + client_pub + server_pub + server_nonce + direction_tag`.
+    /// directions via SHA-256 over
+    /// `shared_secret || client_pub || server_pub || server_nonce || server_identity_pub || direction_tag`.
     pub fn derive_for_role(
         role: SessionRole,
         shared_secret: &[u8; 32],
         client_pub: &[u8; 32],
         server_pub: &[u8; 32],
         server_nonce: &[u8; 32],
+        server_identity_pub: &[u8; 32],
     ) -> Self {
         let c2s_key = derive_directional_key(
             shared_secret,
             client_pub,
             server_pub,
             server_nonce,
+            server_identity_pub,
             C2S_DIRECTION_TAG,
         );
         let s2c_key = derive_directional_key(
@@ -448,6 +765,7 @@ impl SessionCipherPair {
             client_pub,
             server_pub,
             server_nonce,
+            server_identity_pub,
             S2C_DIRECTION_TAG,
         );
 
@@ -472,6 +790,7 @@ impl SessionCipherPair {
         client_pub: &[u8; 32],
         server_pub: &[u8; 32],
         server_nonce: &[u8; 32],
+        server_identity_pub: &[u8; 32],
     ) -> Result<Self, WireError> {
         let shared = local_secret.diffie_hellman(peer_public);
         if !shared.was_contributory() {
@@ -483,6 +802,7 @@ impl SessionCipherPair {
             client_pub,
             server_pub,
             server_nonce,
+            server_identity_pub,
         ))
     }
 
@@ -515,38 +835,100 @@ impl ClientHandshake {
         )
     }
 
-    /// Consumes the ephemeral client secret upon receiving `ServerChallenge` and derives the
-    /// forward-secret `SessionCipherPair`.
-    pub fn complete(self, challenge: &HandshakePacket) -> Result<SessionCipherPair, WireError> {
+    /// Consumes the ephemeral client secret upon receiving an authenticated `ServerChallenge`:
+    /// 1. Enforces optional `expected_server_pub` pin BEFORE deriving session keys.
+    /// 2. Strictly verifies the Ed25519 transcript signature BEFORE deriving session keys.
+    /// 3. Derives the forward-secret `SessionCipherPair` bound to `server_identity_pub`
+    ///    and returns `(SessionCipherPair, server_identity_pub)`.
+    pub fn complete(
+        self,
+        challenge: &HandshakePacket,
+        expected_server_pub: Option<&[u8; 32]>,
+    ) -> Result<(SessionCipherPair, [u8; 32]), WireError> {
         match challenge {
             HandshakePacket::ServerChallenge {
                 server_pubkey,
                 server_nonce,
+                server_identity_pub,
+                transcript_sig,
             } => {
+                if let Some(pin) = expected_server_pub {
+                    if pin != server_identity_pub {
+                        return Err(WireError::ServerIdentityMismatch {
+                            expected: server_fingerprint_hex(pin),
+                            actual: server_fingerprint_hex(server_identity_pub),
+                        });
+                    }
+                }
+
+                let verifying_key = VerifyingKey::from_bytes(server_identity_pub)
+                    .map_err(|_| WireError::InvalidServerSignature)?;
+                let signature = Signature::from_bytes(transcript_sig);
+                let transcript = build_handshake_sig_transcript(
+                    &self.client_pubkey,
+                    server_pubkey,
+                    server_nonce,
+                    server_identity_pub,
+                );
+                verifying_key
+                    .verify_strict(&transcript, &signature)
+                    .map_err(|_| WireError::InvalidServerSignature)?;
+
                 let peer_public = PublicKey::from(*server_pubkey);
                 let shared = self.secret.diffie_hellman(&peer_public);
                 if !shared.was_contributory() {
                     return Err(WireError::WeakSharedSecret);
                 }
-                Ok(SessionCipherPair::derive_for_role(
+
+                let cipher = SessionCipherPair::derive_for_role(
                     SessionRole::Client,
                     shared.as_bytes(),
                     &self.client_pubkey,
                     server_pubkey,
                     server_nonce,
-                ))
+                    server_identity_pub,
+                );
+                Ok((cipher, *server_identity_pub))
             }
             HandshakePacket::ClientHello { .. } => Err(WireError::InvalidHandshakePacket(
                 "expected ServerChallenge, got ClientHello".to_string(),
             )),
         }
     }
+
+    /// Completes the handshake while enforcing an optional SHA-256 hex server fingerprint pin
+    /// (supports TOFU or operator-pinned fingerprints) and verifying the Ed25519 signature first.
+    pub fn complete_with_fingerprint(
+        self,
+        challenge: &HandshakePacket,
+        expected_fingerprint_hex: Option<&str>,
+    ) -> Result<(SessionCipherPair, [u8; 32]), WireError> {
+        let expected_norm = match expected_fingerprint_hex.map(str::trim).filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(normalize_fingerprint_hex(raw)?),
+            None => None,
+        };
+        if let (Some(expected_fp), HandshakePacket::ServerChallenge { server_identity_pub, .. }) =
+            (expected_norm.as_deref(), challenge)
+        {
+            let actual_fp = server_fingerprint_hex(server_identity_pub);
+            if actual_fp != expected_fp {
+                return Err(WireError::ServerIdentityMismatch {
+                    expected: expected_fp.to_string(),
+                    actual: actual_fp,
+                });
+            }
+        }
+        self.complete(challenge, None)
+    }
 }
 
 impl ServerHandshake {
     /// Processes `ClientHello`, generates a fresh ephemeral server X25519 keypair and 32-byte
-    /// CSPRNG challenge nonce, and returns `(ServerChallenge, SessionCipherPair)`.
+    /// CSPRNG challenge nonce, signs the complete handshake transcript with the server's
+    /// persistent Ed25519 `identity` key, and returns `(ServerChallenge, SessionCipherPair)`.
     pub fn respond(
+        identity: &SigningKey,
         hello: &HandshakePacket,
     ) -> Result<(HandshakePacket, SessionCipherPair), WireError> {
         match hello {
@@ -562,16 +944,28 @@ impl ServerHandshake {
                     return Err(WireError::WeakSharedSecret);
                 }
 
+                let server_identity_pub = identity.verifying_key().to_bytes();
+                let transcript = build_handshake_sig_transcript(
+                    client_pubkey,
+                    &server_pubkey,
+                    &server_nonce,
+                    &server_identity_pub,
+                );
+                let transcript_sig = identity.sign(&transcript).to_bytes();
+
                 let cipher = SessionCipherPair::derive_for_role(
                     SessionRole::Server,
                     shared.as_bytes(),
                     client_pubkey,
                     &server_pubkey,
                     &server_nonce,
+                    &server_identity_pub,
                 );
                 let challenge = HandshakePacket::ServerChallenge {
                     server_pubkey,
                     server_nonce,
+                    server_identity_pub,
+                    transcript_sig,
                 };
                 Ok((challenge, cipher))
             }
@@ -598,14 +992,18 @@ pub fn encode_handshake_packet(pkt: &HandshakePacket) -> Vec<u8> {
         HandshakePacket::ServerChallenge {
             server_pubkey,
             server_nonce,
+            server_identity_pub,
+            transcript_sig,
         } => {
-            let mut out = Vec::with_capacity(HANDSHAKE_HEADER_LEN + SERVER_CHALLENGE_PAYLOAD_LEN);
+            let mut out = Vec::with_capacity(HANDSHAKE_HEADER_LEN + SERVER_HELLO_PAYLOAD_LEN);
             out.extend_from_slice(&PRNH_MAGIC);
             out.push(PROTOCOL_VERSION);
             out.push(HandshakePacketKind::ServerChallenge as u8);
-            out.extend_from_slice(&(SERVER_CHALLENGE_PAYLOAD_LEN as u16).to_be_bytes());
+            out.extend_from_slice(&(SERVER_HELLO_PAYLOAD_LEN as u16).to_be_bytes());
             out.extend_from_slice(server_pubkey);
             out.extend_from_slice(server_nonce);
+            out.extend_from_slice(server_identity_pub);
+            out.extend_from_slice(transcript_sig);
             out
         }
     }
@@ -659,11 +1057,17 @@ pub fn decode_handshake_payload(
         HandshakePacketKind::ServerChallenge => {
             let mut server_pubkey = [0u8; 32];
             let mut server_nonce = [0u8; 32];
+            let mut server_identity_pub = [0u8; 32];
+            let mut transcript_sig = [0u8; 64];
             server_pubkey.copy_from_slice(&payload[..32]);
             server_nonce.copy_from_slice(&payload[32..64]);
+            server_identity_pub.copy_from_slice(&payload[64..96]);
+            transcript_sig.copy_from_slice(&payload[96..160]);
             Ok(HandshakePacket::ServerChallenge {
                 server_pubkey,
                 server_nonce,
+                server_identity_pub,
+                transcript_sig,
             })
         }
     }
@@ -682,20 +1086,27 @@ pub fn decode_handshake_packet(bytes: &[u8]) -> Result<HandshakePacket, WireErro
     decode_handshake_payload(kind, &bytes[HANDSHAKE_HEADER_LEN..total_len])
 }
 
-/// Validates a 4-byte big-endian encrypted frame length header before allocating buffers.
+/// Validates a 4-byte big-endian encrypted frame length header against `max_len` before allocating buffers.
 #[inline]
-pub fn decode_frame_len(len_bytes: [u8; 4]) -> Result<usize, WireError> {
+pub fn decode_frame_len_bounded(len_bytes: [u8; 4], max_len: usize) -> Result<usize, WireError> {
     let len = u32::from_be_bytes(len_bytes) as usize;
     if len == 0 {
         return Err(WireError::EmptyFrame);
     }
-    if len > MAX_FRAME_LEN {
+    let effective_max = max_len.min(MAX_FRAME_LEN);
+    if len > effective_max {
         return Err(WireError::FrameTooLarge {
             len,
-            max: MAX_FRAME_LEN,
+            max: effective_max,
         });
     }
     Ok(len)
+}
+
+/// Validates a 4-byte big-endian encrypted frame length header against `MAX_FRAME_LEN` before allocating buffers.
+#[inline]
+pub fn decode_frame_len(len_bytes: [u8; 4]) -> Result<usize, WireError> {
+    decode_frame_len_bounded(len_bytes, MAX_FRAME_LEN)
 }
 
 /// Serializes `msg` with MsgPack, compresses with Zstd level 3, encrypts with directional
@@ -729,12 +1140,15 @@ pub fn decode_encrypted_payload<T: DeserializeOwned>(
     cipher.rx.decode_payload(seq, ciphertext)
 }
 
-/// Establishes a fresh ephemeral X25519 `(client_cipher, server_cipher)` pair.
+/// Establishes a fresh authenticated ephemeral X25519 + Ed25519 `(client_cipher, server_cipher)` pair.
 pub fn establish_ephemeral_cipher_pair() -> Result<(SessionCipherPair, SessionCipherPair), WireError>
 {
+    let identity = ServerIdentityKeypair::generate();
+    let expected_pub = identity.public_key_bytes();
     let (client_hs, hello) = ClientHandshake::new();
-    let (challenge, server_cipher) = ServerHandshake::respond(&hello)?;
-    let client_cipher = client_hs.complete(&challenge)?;
+    let (challenge, server_cipher) = ServerHandshake::respond(identity.signing_key(), &hello)?;
+    let (client_cipher, verified_pub) = client_hs.complete(&challenge, Some(&expected_pub))?;
+    debug_assert_eq!(verified_pub, expected_pub);
     Ok((client_cipher, server_cipher))
 }
 
@@ -987,29 +1401,42 @@ mod tests {
 
     #[test]
     fn unencrypted_handshake_packet_roundtrip_and_version_validation() {
+        let server_id = ServerIdentityKeypair::generate();
+        let expected_pub = server_id.public_key_bytes();
+
         let (client_hs, hello) = ClientHandshake::new();
         let hello_wire = encode_handshake_packet(&hello);
         assert_eq!(&hello_wire[..4], &PRNH_MAGIC);
         assert_eq!(hello_wire[4], PROTOCOL_VERSION);
         assert_eq!(hello_wire[5], HandshakePacketKind::ClientHello as u8);
         assert_eq!(u16::from_be_bytes([hello_wire[6], hello_wire[7]]), 32);
-        assert_eq!(hello_wire.len(), HANDSHAKE_HEADER_LEN + 32);
+        assert_eq!(hello_wire.len(), HANDSHAKE_HEADER_LEN + CLIENT_HELLO_PAYLOAD_LEN);
 
         let decoded_hello = decode_handshake_packet(&hello_wire).unwrap();
         assert_eq!(hello, decoded_hello);
 
-        let (challenge, _server_cipher) = ServerHandshake::respond(&decoded_hello).unwrap();
+        let (challenge, _server_cipher) =
+            ServerHandshake::respond(server_id.signing_key(), &decoded_hello).unwrap();
         let challenge_wire = encode_handshake_packet(&challenge);
         assert_eq!(&challenge_wire[..4], &PRNH_MAGIC);
         assert_eq!(challenge_wire[4], PROTOCOL_VERSION);
         assert_eq!(challenge_wire[5], HandshakePacketKind::ServerChallenge as u8);
-        assert_eq!(u16::from_be_bytes([challenge_wire[6], challenge_wire[7]]), 64);
-        assert_eq!(challenge_wire.len(), HANDSHAKE_HEADER_LEN + 64);
+        assert_eq!(
+            u16::from_be_bytes([challenge_wire[6], challenge_wire[7]]),
+            SERVER_HELLO_PAYLOAD_LEN as u16
+        );
+        assert_eq!(
+            challenge_wire.len(),
+            HANDSHAKE_HEADER_LEN + SERVER_HELLO_PAYLOAD_LEN
+        );
 
         let decoded_challenge = decode_handshake_packet(&challenge_wire).unwrap();
         assert_eq!(challenge, decoded_challenge);
 
-        let _client_cipher = client_hs.complete(&decoded_challenge).unwrap();
+        let (_client_cipher, verified_pub) = client_hs
+            .complete(&decoded_challenge, Some(&expected_pub))
+            .unwrap();
+        assert_eq!(verified_pub, expected_pub);
 
         // Corrupt protocol version -> UnsupportedVersion
         let mut bad_ver = hello_wire.clone();
@@ -1029,12 +1456,113 @@ mod tests {
     }
 
     #[test]
+    fn ed25519_handshake_rejects_mitm_tamper_and_wrong_pin() {
+        let legit_server = ServerIdentityKeypair::generate();
+        let attacker_server = ServerIdentityKeypair::generate();
+
+        // Seed persistence roundtrip & Debug redaction
+        let seed_hex = legit_server.to_seed_hex();
+        let restored = ServerIdentityKeypair::from_seed_hex(&seed_hex).unwrap();
+        assert_eq!(restored.public_key_bytes(), legit_server.public_key_bytes());
+        assert_eq!(restored.fingerprint_hex(), legit_server.fingerprint_hex());
+        let dbg_str = format!("{restored:?}");
+        assert!(dbg_str.contains(&restored.fingerprint_hex()));
+        assert!(!dbg_str.contains(&seed_hex));
+
+        // 1. MITM tampers with server ephemeral pubkey -> InvalidServerSignature
+        let (client_hs, hello) = ClientHandshake::new();
+        let (mut challenge, _) =
+            ServerHandshake::respond(legit_server.signing_key(), &hello).unwrap();
+        if let HandshakePacket::ServerChallenge {
+            ref mut server_pubkey,
+            ..
+        } = challenge
+        {
+            server_pubkey[0] ^= 0xFF;
+        }
+        let err = client_hs
+            .complete(&challenge, Some(&legit_server.public_key_bytes()))
+            .unwrap_err();
+        assert!(matches!(err, WireError::InvalidServerSignature));
+
+        // 2. MITM tampers with transcript signature -> InvalidServerSignature
+        let (client_hs2, hello2) = ClientHandshake::new();
+        let (mut challenge2, _) =
+            ServerHandshake::respond(legit_server.signing_key(), &hello2).unwrap();
+        if let HandshakePacket::ServerChallenge {
+            ref mut transcript_sig,
+            ..
+        } = challenge2
+        {
+            transcript_sig[17] ^= 0x01;
+        }
+        let err2 = client_hs2.complete(&challenge2, None).unwrap_err();
+        assert!(matches!(err2, WireError::InvalidServerSignature));
+
+        // 3. Attacker signs with different Ed25519 identity while client pins legit server -> ServerIdentityMismatch
+        let (client_hs3, hello3) = ClientHandshake::new();
+        let (attacker_challenge, _) =
+            ServerHandshake::respond(attacker_server.signing_key(), &hello3).unwrap();
+        let err3 = client_hs3
+            .complete(&attacker_challenge, Some(&legit_server.public_key_bytes()))
+            .unwrap_err();
+        assert!(matches!(err3, WireError::ServerIdentityMismatch { .. }));
+
+        // 4. Fingerprint pin normalization & mismatch check
+        let (client_hs4, hello4) = ClientHandshake::new();
+        let (attacker_challenge2, _) =
+            ServerHandshake::respond(attacker_server.signing_key(), &hello4).unwrap();
+        let formatted_legit_fp = format!("sha256:{}", legit_server.fingerprint_hex().to_uppercase());
+        let err4 = client_hs4
+            .complete_with_fingerprint(&attacker_challenge2, Some(&formatted_legit_fp))
+            .unwrap_err();
+        assert!(matches!(err4, WireError::ServerIdentityMismatch { .. }));
+    }
+
+    #[test]
+    fn client_envelope_debug_redacts_login_password_and_pre_auth_decode_enforces_cap() {
+        let login = ClientEnvelope::Login {
+            username: "admin".to_string(),
+            password: "SUPER_SECRET_LOGIN_PASSWORD_99".to_string(),
+            device_name: "MacBook-Pro".to_string(),
+        };
+        let dbg = format!("{login:?}");
+        assert!(dbg.contains("admin"));
+        assert!(dbg.contains("MacBook-Pro"));
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("SUPER_SECRET_LOGIN_PASSWORD_99"));
+
+        // Verify decode_payload_bounded enforces max_decompressed even when ciphertext is small
+        let (client_cipher, server_cipher) = establish_ephemeral_cipher_pair().unwrap();
+        let huge_compressible = ClientEnvelope::Login {
+            username: "admin".to_string(),
+            password: "A".repeat(MAX_PRE_AUTH_DECOMPRESSED_LEN + 2048),
+            device_name: "Mac".to_string(),
+        };
+        let frame = encode_encrypted_frame(&client_cipher, 1, &huge_compressible).unwrap();
+        // Ciphertext is tiny due to Zstd compression, but decompressed exceeds 16 KiB!
+        assert!(frame.len() < MAX_PRE_AUTH_FRAME_LEN);
+        let err = server_cipher
+            .rx()
+            .decode_payload_bounded::<ClientEnvelope>(1, &frame[4..], MAX_PRE_AUTH_DECOMPRESSED_LEN)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            WireError::FrameTooLarge {
+                max: MAX_PRE_AUTH_DECOMPRESSED_LEN,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn rejects_low_order_x25519_public_key() {
+        let server_id = ServerIdentityKeypair::generate();
         // All-zero X25519 public key yields non-contributory shared secret
         let malicious_hello = HandshakePacket::ClientHello {
             client_pubkey: [0u8; 32],
         };
-        let err = ServerHandshake::respond(&malicious_hello).unwrap_err();
+        let err = ServerHandshake::respond(server_id.signing_key(), &malicious_hello).unwrap_err();
         assert!(matches!(err, WireError::WeakSharedSecret));
 
         let client_secret = StaticSecret::random_from_rng(OsRng);
@@ -1047,6 +1575,7 @@ mod tests {
             &client_pub,
             &[0u8; 32],
             &[7u8; 32],
+            &server_id.public_key_bytes(),
         )
         .unwrap_err();
         assert!(matches!(static_err, WireError::WeakSharedSecret));

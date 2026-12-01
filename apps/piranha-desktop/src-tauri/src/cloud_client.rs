@@ -10,9 +10,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use piranha_proto::{
     decode_frame_len, decode_handshake_header, decode_handshake_payload, encode_handshake_packet,
-    AdminCommand, AdminResponse, AuthErrorCode, ClientEnvelope, ClientHandshake, DirectionalCipher,
-    EngineSourceBadge, HandshakePacketKind, RadarFrame, ReplayDaySummary, ServerEnvelope,
-    StaticStockDictEntry, StockInspectorDetail, WireError, HANDSHAKE_HEADER_LEN,
+    normalize_fingerprint_hex, server_fingerprint_hex, AdminCommand, AdminResponse, AuthErrorCode,
+    ClientEnvelope, ClientHandshake, DirectionalCipher, EngineSourceBadge, HandshakePacketKind,
+    RadarFrame, ReplayDaySummary, ServerEnvelope, StaticStockDictEntry, StockInspectorDetail,
+    WireError, HANDSHAKE_HEADER_LEN,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -51,6 +52,10 @@ pub struct CloudConnectionConfig {
     pub username: String,
     pub password: String,
     pub device_name: String,
+    /// Optional expected SHA-256 hex fingerprint of the server's Ed25519 identity key.
+    /// When `None`, `EngineSourceRouter` enforces Trust-On-First-Use (TOFU) pinning in SQLite.
+    #[serde(default)]
+    pub expected_server_fingerprint: Option<String>,
 }
 
 impl std::fmt::Debug for CloudConnectionConfig {
@@ -60,6 +65,10 @@ impl std::fmt::Debug for CloudConnectionConfig {
             .field("username", &self.username)
             .field("password", &"[REDACTED]")
             .field("device_name", &self.device_name)
+            .field(
+                "expected_server_fingerprint",
+                &self.expected_server_fingerprint,
+            )
             .finish()
     }
 }
@@ -84,13 +93,15 @@ impl Default for CloudClientOptions {
     }
 }
 
-/// Authenticated cloud session metadata returned in `ServerEnvelope::AuthOk`.
+/// Authenticated cloud session metadata returned in `ServerEnvelope::AuthOk`
+/// together with the verified Ed25519 server SHA-256 fingerprint.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CloudSessionInfo {
     pub addr: String,
     pub session_id: String,
     pub server_version: String,
     pub node_name: String,
+    pub server_fingerprint: String,
 }
 
 /// Typed error enum for `CloudClient` connection, authentication, framing, and RPC calls.
@@ -229,6 +240,19 @@ impl CloudClient {
             config.device_name.trim().to_string()
         };
 
+        let expected_fp = match config
+            .expected_server_fingerprint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(
+                normalize_fingerprint_hex(raw)
+                    .map_err(|e| CloudClientError::InvalidConfig(e.to_string()))?,
+            ),
+            None => None,
+        };
+
         // 1. Raw TCP connect + TCP_NODELAY
         let mut stream = tokio::time::timeout(options.connect_timeout, TcpStream::connect(&addr))
             .await
@@ -242,45 +266,47 @@ impl CloudClient {
             })?;
         let _ = stream.set_nodelay(true);
 
-        // 2. Unencrypted "PRNH" X25519 ephemeral handshake (`ClientHello` -> `ServerChallenge`)
-        let session_cipher = tokio::time::timeout(options.handshake_timeout, async {
-            let (client_hs, hello) = ClientHandshake::new();
-            let hello_bytes = encode_handshake_packet(&hello);
-            stream
-                .write_all(&hello_bytes)
-                .await
-                .map_err(|e| CloudClientError::HandshakeFailed(e.to_string()))?;
-            stream
-                .flush()
-                .await
-                .map_err(|e| CloudClientError::HandshakeFailed(e.to_string()))?;
+        // 2. Authenticated "PRNH" X25519 + Ed25519 ephemeral handshake (`ClientHello` -> `ServerChallenge`)
+        let (session_cipher, server_identity_pub) =
+            tokio::time::timeout(options.handshake_timeout, async {
+                let (client_hs, hello) = ClientHandshake::new();
+                let hello_bytes = encode_handshake_packet(&hello);
+                stream
+                    .write_all(&hello_bytes)
+                    .await
+                    .map_err(|e| CloudClientError::HandshakeFailed(e.to_string()))?;
+                stream
+                    .flush()
+                    .await
+                    .map_err(|e| CloudClientError::HandshakeFailed(e.to_string()))?;
 
-            let mut header8 = [0u8; HANDSHAKE_HEADER_LEN];
-            stream
-                .read_exact(&mut header8)
-                .await
-                .map_err(|e| CloudClientError::HandshakeFailed(e.to_string()))?;
-            let (kind, payload_len) = decode_handshake_header(&header8)
-                .map_err(|e| CloudClientError::HandshakeFailed(e.to_string()))?;
-            if kind != HandshakePacketKind::ServerChallenge {
-                return Err(CloudClientError::HandshakeFailed(format!(
-                    "expected ServerChallenge, got {kind:?}"
-                )));
-            }
-            let mut payload = vec![0u8; payload_len];
-            stream
-                .read_exact(&mut payload)
-                .await
-                .map_err(|e| CloudClientError::HandshakeFailed(e.to_string()))?;
-            let challenge = decode_handshake_payload(kind, &payload)
-                .map_err(|e| CloudClientError::HandshakeFailed(e.to_string()))?;
-            client_hs
-                .complete(&challenge)
-                .map_err(|e| CloudClientError::HandshakeFailed(e.to_string()))
-        })
-        .await
-        .map_err(|_| CloudClientError::HandshakeFailed("握手超时".to_string()))??;
+                let mut header8 = [0u8; HANDSHAKE_HEADER_LEN];
+                stream
+                    .read_exact(&mut header8)
+                    .await
+                    .map_err(|e| CloudClientError::HandshakeFailed(e.to_string()))?;
+                let (kind, payload_len) = decode_handshake_header(&header8)
+                    .map_err(|e| CloudClientError::HandshakeFailed(e.to_string()))?;
+                if kind != HandshakePacketKind::ServerChallenge {
+                    return Err(CloudClientError::HandshakeFailed(format!(
+                        "expected ServerChallenge, got {kind:?}"
+                    )));
+                }
+                let mut payload = vec![0u8; payload_len];
+                stream
+                    .read_exact(&mut payload)
+                    .await
+                    .map_err(|e| CloudClientError::HandshakeFailed(e.to_string()))?;
+                let challenge = decode_handshake_payload(kind, &payload)
+                    .map_err(|e| CloudClientError::HandshakeFailed(e.to_string()))?;
+                client_hs
+                    .complete_with_fingerprint(&challenge, expected_fp.as_deref())
+                    .map_err(|e| CloudClientError::HandshakeFailed(e.to_string()))
+            })
+            .await
+            .map_err(|_| CloudClientError::HandshakeFailed("握手超时".to_string()))??;
 
+        let verified_fingerprint = server_fingerprint_hex(&server_identity_pub);
         let (tx_cipher, rx_cipher) = session_cipher.split();
         let (mut reader, mut writer) = stream.into_split();
         let mut tx_seq: u64 = 1;
@@ -314,6 +340,7 @@ impl CloudClient {
                 session_id,
                 server_version,
                 node_name,
+                server_fingerprint: verified_fingerprint,
             },
             ServerEnvelope::AuthErr { code, message } => {
                 let _ = writer.shutdown().await;
@@ -839,6 +866,7 @@ mod tests {
             username: "admin".to_string(),
             password: "SuperSecretPassword123!".to_string(),
             device_name: "MacBook-Pro".to_string(),
+            expected_server_fingerprint: None,
         };
         let rendered = format!("{cfg:?}");
         assert!(rendered.contains("127.0.0.1:39527"));

@@ -2,7 +2,7 @@
 //! intraday limit-up (`涨停池`) and broken-board (`炸板池`) parsers, `+` dark-theme
 //! reason extractor, `"2连板"` / `"4天3板"` board-height parser, and dual-source merger.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use reqwest::header::{HeaderMap, HeaderValue, COOKIE, REFERER, USER_AGENT};
@@ -14,6 +14,10 @@ use crate::dictionary::{normalize_stock_code, split_plus_reasons};
 use crate::providers::{
     read_bounded_utf8, HTTP_CONNECT_TIMEOUT, MAX_HTTP_RESPONSE_BYTES, ProviderError,
 };
+
+const MAX_REASONS_PER_STOCK: usize = 64;
+const MAX_REASON_CHARS: usize = 128;
+const MAX_POOL_ROWS_PER_RESP: usize = 2_000;
 
 const BROWSER_UA: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -120,11 +124,15 @@ fn value_as_u64(val: Option<&Value>) -> Option<u64> {
 
 fn extract_reasons_vec(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
+    let mut seen = HashSet::new();
     for part in split_plus_reasons(raw) {
         for sub in part.split([';', '；', '、']) {
-            let cleaned = sub.trim();
-            if !cleaned.is_empty() && !out.iter().any(|existing| existing == cleaned) {
-                out.push(cleaned.to_string());
+            if out.len() >= MAX_REASONS_PER_STOCK {
+                return out;
+            }
+            let cleaned: String = sub.trim().chars().take(MAX_REASON_CHARS).collect();
+            if !cleaned.is_empty() && seen.insert(cleaned.clone()) {
+                out.push(cleaned);
             }
         }
     }
@@ -167,8 +175,8 @@ fn parse_ths_pool_internal(
         return Ok(Vec::new());
     };
 
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
+    let mut out = Vec::with_capacity(items.len().min(MAX_POOL_ROWS_PER_RESP));
+    for item in items.iter().take(MAX_POOL_ROWS_PER_RESP) {
         let Some(raw_code) = item.get("code").and_then(Value::as_str) else {
             continue;
         };
@@ -263,8 +271,8 @@ fn parse_eastmoney_pool_internal(
         return Ok(Vec::new());
     };
 
-    let mut out = Vec::with_capacity(pool.len());
-    for item in pool {
+    let mut out = Vec::with_capacity(pool.len().min(MAX_POOL_ROWS_PER_RESP));
+    for item in pool.iter().take(MAX_POOL_ROWS_PER_RESP) {
         let Some(raw_code) = item.get("c").and_then(Value::as_str) else {
             continue;
         };
@@ -340,12 +348,20 @@ pub fn merge_single_pool_meta(
     preferred.ever_touched_limit_up =
         preferred.ever_touched_limit_up || fallback.ever_touched_limit_up;
 
-    for r in &fallback.reasons {
-        let trimmed = r.trim();
-        if !trimmed.is_empty() && !preferred.reasons.iter().any(|x| x == trimmed) {
-            preferred.reasons.push(trimmed.to_string());
+    let mut seen: HashSet<String> = HashSet::with_capacity(
+        (preferred.reasons.len() + fallback.reasons.len()).min(MAX_REASONS_PER_STOCK),
+    );
+    let mut normalized = Vec::with_capacity(preferred.reasons.len().min(MAX_REASONS_PER_STOCK));
+    for r in preferred.reasons.into_iter().chain(fallback.reasons.iter().cloned()) {
+        if normalized.len() >= MAX_REASONS_PER_STOCK {
+            break;
+        }
+        let cleaned: String = r.trim().chars().take(MAX_REASON_CHARS).collect();
+        if !cleaned.is_empty() && seen.insert(cleaned.clone()) {
+            normalized.push(cleaned);
         }
     }
+    preferred.reasons = normalized;
     preferred
 }
 

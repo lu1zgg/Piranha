@@ -12,10 +12,12 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use piranha_core::{shanghai_ts_ms, CoreEngineRuntime};
 use piranha_proto::{
-    decode_frame_len, decode_handshake_header, decode_handshake_payload, encode_handshake_packet,
-    verify_magic_prefix, AdminCommand, AdminResponse, AuthErrorCode, ClientEnvelope,
-    DirectionalCipher, EngineSourceBadge, HandshakePacketKind, RadarFrame, ServerEnvelope,
-    ServerHandshake, SessionClientInfo, WireError, HANDSHAKE_HEADER_LEN,
+    decode_frame_len_bounded, decode_handshake_header, decode_handshake_payload,
+    encode_handshake_packet, verify_magic_prefix, AdminCommand, AdminResponse, AuthErrorCode,
+    ClientEnvelope, DirectionalCipher, EngineSourceBadge, HandshakePacketKind, RadarFrame,
+    ServerEnvelope, ServerHandshake, ServerIdentityKeypair, SessionClientInfo, WireError,
+    HANDSHAKE_HEADER_LEN, MAX_DECOMPRESSED_LEN, MAX_FRAME_LEN, MAX_PRE_AUTH_DECOMPRESSED_LEN,
+    MAX_PRE_AUTH_FRAME_LEN,
 };
 use rand_core::{OsRng, RngCore};
 use sysinfo::{CpuRefreshKind, Disks, MemoryRefreshKind, RefreshKind, System};
@@ -26,7 +28,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, watch, Semaphore};
 use tokio::task::JoinHandle;
 
-use crate::auth::{AuthFailure, AuthManager};
+use crate::auth::{load_or_init_server_identity, AuthFailure, AuthManager};
 
 /// Default TCP bind address for `piranha-server` on the Volcengine Guangzhou VPS.
 pub const DEFAULT_BIND_ADDR: &str = "0.0.0.0:39527";
@@ -45,6 +47,21 @@ pub const DEFAULT_LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default idle read timeout on authenticated sessions (`120s`).
 pub const DEFAULT_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Maximum concurrent unauthenticated connections permitted from a single source IP (`H2`).
+pub const MAX_PRE_AUTH_PER_IP: usize = 4;
+
+/// Global in-flight ciphertext byte budget acquired prior to allocating frame buffers (`64 MiB`, `H2`).
+pub const MAX_INFLIGHT_CIPHERTEXT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum concurrent blocking `Argon2id` verification/hashing operations (`H3`).
+pub const MAX_CONCURRENT_AUTH_WORK: usize = 4;
+
+/// Maximum wait time to acquire an `Argon2id` worker permit before rejecting as overloaded (`1500ms`).
+const AUTH_WORK_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+/// Maximum wait time to acquire ciphertext buffer budget permits (`5s`).
+const CIPHERTEXT_BUDGET_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Per-frame socket write timeout to prevent half-open dead peers from stalling writer tasks (`10s`).
 const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -67,6 +84,9 @@ pub enum ServerError {
 
     #[error("读取本地监听地址失败: {0}")]
     LocalAddrFailed(#[source] std::io::Error),
+
+    #[error("服务端 Ed25519 身份密钥初始化失败: {0}")]
+    IdentityInitFailed(String),
 }
 
 /// Configuration for `PiranhaTcpServer`.
@@ -129,6 +149,7 @@ struct ActiveSessionEntry {
     device_name: String,
     remote_ip: String,
     connected_at_ms: i64,
+    credential_generation: u64,
     latency_ms: Arc<AtomicU32>,
     kick_tx: watch::Sender<bool>,
 }
@@ -224,11 +245,69 @@ struct SharedServerContext {
     config: ServerConfig,
     runtime: CoreEngineRuntime,
     auth: Arc<AuthManager>,
+    identity: Arc<ServerIdentityKeypair>,
     sessions: RwLock<HashMap<String, ActiveSessionEntry>>,
     telemetry: Mutex<HostTelemetrySampler>,
     started_at: Instant,
     session_seq: AtomicU64,
     conn_limiter: Arc<Semaphore>,
+    pre_auth_per_ip: Mutex<HashMap<IpAddr, usize>>,
+    ciphertext_budget: Arc<Semaphore>,
+    auth_work_limiter: Arc<Semaphore>,
+}
+
+struct PreAuthIpGuard {
+    ctx: Arc<SharedServerContext>,
+    ip: IpAddr,
+    released: bool,
+}
+
+impl PreAuthIpGuard {
+    fn try_acquire(ctx: Arc<SharedServerContext>, ip: IpAddr) -> Option<Self> {
+        let mut map = match ctx.pre_auth_per_ip.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let count = map.entry(ip).or_insert(0);
+        if *count >= MAX_PRE_AUTH_PER_IP {
+            return None;
+        }
+        *count += 1;
+        drop(map);
+        Some(Self {
+            ctx,
+            ip,
+            released: false,
+        })
+    }
+
+    fn release(mut self) {
+        self.decrement();
+    }
+
+    fn decrement(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let mut map = match self.ctx.pre_auth_per_ip.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(count) = map.get_mut(&self.ip) {
+            if *count <= 1 {
+                map.remove(&self.ip);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+impl Drop for PreAuthIpGuard {
+    fn drop(&mut self) {
+        self.decrement();
+    }
 }
 
 impl SharedServerContext {
@@ -283,11 +362,24 @@ pub struct PiranhaTcpServer {
 }
 
 impl PiranhaTcpServer {
-    /// Binds the TCP listener and spawns the asynchronous `PRNH` accept loop.
+    /// Binds the TCP listener, loads or persists the server's Ed25519 identity keypair in
+    /// `runtime.storage()`, and spawns the asynchronous `PRNH` accept loop.
     pub async fn bind(
         config: ServerConfig,
         runtime: CoreEngineRuntime,
         auth: Arc<AuthManager>,
+    ) -> Result<Self, ServerError> {
+        let identity = load_or_init_server_identity(runtime.storage())
+            .map_err(|e| ServerError::IdentityInitFailed(e.to_string()))?;
+        Self::bind_with_identity(config, runtime, auth, Arc::new(identity)).await
+    }
+
+    /// Binds the TCP listener with an explicit Ed25519 `ServerIdentityKeypair`.
+    pub async fn bind_with_identity(
+        config: ServerConfig,
+        runtime: CoreEngineRuntime,
+        auth: Arc<AuthManager>,
+        identity: Arc<ServerIdentityKeypair>,
     ) -> Result<Self, ServerError> {
         let listener = TcpListener::bind(&config.bind_addr)
             .await
@@ -304,11 +396,15 @@ impl PiranhaTcpServer {
             config,
             runtime,
             auth,
+            identity,
             sessions: RwLock::new(HashMap::new()),
             telemetry: Mutex::new(HostTelemetrySampler::new()),
             started_at: Instant::now(),
             session_seq: AtomicU64::new(0),
             conn_limiter: Arc::new(Semaphore::new(max_conns)),
+            pre_auth_per_ip: Mutex::new(HashMap::new()),
+            ciphertext_budget: Arc::new(Semaphore::new(MAX_INFLIGHT_CIPHERTEXT_BYTES)),
+            auth_work_limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_AUTH_WORK)),
         });
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -357,6 +453,16 @@ impl PiranhaTcpServer {
     /// Returns the bound `SocketAddr` (useful when binding `127.0.0.1:0` in ephemeral tests).
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Returns the public SHA-256 hex fingerprint of the server's persistent Ed25519 identity key.
+    pub fn server_fingerprint(&self) -> String {
+        self.ctx.identity.fingerprint_hex()
+    }
+
+    /// Returns the 32-byte public Ed25519 verifying key of the server.
+    pub fn server_identity_pub(&self) -> [u8; 32] {
+        self.ctx.identity.public_key_bytes()
     }
 
     /// Returns the number of currently authenticated active client sessions.
@@ -421,6 +527,18 @@ async fn handle_connection(
 ) {
     let peer_ip = canonical_socket_ip(peer_addr.ip());
 
+    // H3 Early Banned-IP Gate: silently drop already-banned IPs BEFORE spending any X25519/Argon2 CPU.
+    if ctx.auth.is_ip_banned(peer_ip, now_epoch_ms()).is_some() {
+        drop(stream);
+        return;
+    }
+
+    // H2 Per-IP Pre-Auth Concurrency Gate: cap unauthenticated connections per IP at MAX_PRE_AUTH_PER_IP.
+    let Some(pre_auth_guard) = PreAuthIpGuard::try_acquire(ctx.clone(), peer_ip) else {
+        drop(stream);
+        return;
+    };
+
     // Phase 1: Zero-HTTP / Zero-WebUI Anti-Probe Gate (3000ms timeout, 0 response bytes on failure).
     let mut magic4 = [0u8; 4];
     let magic_read = tokio::select! {
@@ -447,7 +565,13 @@ async fn handle_connection(
         return;
     }
 
-    // Phase 2: Ephemeral X25519 Handshake (`ClientHello` -> `ServerChallenge`, 5s timeout).
+    // Re-check banned IP after magic gate in case a ban took effect concurrently.
+    if ctx.auth.is_ip_banned(peer_ip, now_epoch_ms()).is_some() {
+        silent_zero_byte_close(stream).await;
+        return;
+    }
+
+    // Phase 2: Authenticated Ephemeral X25519 + Ed25519 Handshake (`ClientHello` -> `ServerChallenge`, 5s timeout).
     let handshake_res = tokio::time::timeout(ctx.config.handshake_timeout, async {
         let mut header8 = [0u8; HANDSHAKE_HEADER_LEN];
         header8[..4].copy_from_slice(&magic4);
@@ -459,7 +583,8 @@ async fn handle_connection(
         let mut payload = vec![0u8; payload_len];
         stream.read_exact(&mut payload).await?;
         let hello = decode_handshake_payload(kind, &payload)?;
-        let (challenge, session_cipher) = ServerHandshake::respond(&hello)?;
+        let (challenge, session_cipher) =
+            ServerHandshake::respond(ctx.identity.signing_key(), &hello)?;
         let challenge_bytes = encode_handshake_packet(&challenge);
         stream.write_all(&challenge_bytes).await?;
         stream.flush().await?;
@@ -484,10 +609,17 @@ async fn handle_connection(
     let mut rx_seq: u64 = 1;
     let mut tx_seq: u64 = 1;
 
-    // Phase 3: Mandatory First-Frame Argon2id Login Gate.
+    // Phase 3: Mandatory First-Frame Argon2id Login Gate (H2 strict 8 KiB ciphertext / 16 KiB inflated cap).
     let first_frame = match tokio::time::timeout(
         ctx.config.login_timeout,
-        read_encrypted_envelope(&mut reader, &rx_cipher, &mut rx_seq),
+        read_encrypted_envelope_bounded(
+            &mut reader,
+            &rx_cipher,
+            &mut rx_seq,
+            MAX_PRE_AUTH_FRAME_LEN,
+            MAX_PRE_AUTH_DECOMPRESSED_LEN,
+            &ctx.ciphertext_budget,
+        ),
     )
     .await
     {
@@ -519,8 +651,50 @@ async fn handle_connection(
         }
     };
 
+    // H3: Gate Argon2id verification behind bounded Semaphore (4 permits, 1500ms timeout) and run in spawn_blocking!
+    let auth_permit = match tokio::time::timeout(
+        AUTH_WORK_ACQUIRE_TIMEOUT,
+        ctx.auth_work_limiter.clone().acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(_)) | Err(_) => {
+            let err_env = ServerEnvelope::AuthErr {
+                code: AuthErrorCode::Unauthorized,
+                message: "服务端鉴权队列繁忙，请稍后重试".to_string(),
+            };
+            let _ = write_encrypted_envelope(&mut writer, &tx_cipher, &mut tx_seq, &err_env).await;
+            let _ = writer.shutdown().await;
+            return;
+        }
+    };
+
     let now_ms = now_epoch_ms();
-    if let Err(failure) = ctx.auth.verify_login(peer_ip, &username, &password, now_ms) {
+    let auth_clone = ctx.auth.clone();
+    let user_for_verify = username.clone();
+    let verify_join = tokio::task::spawn_blocking(move || {
+        let _permit = auth_permit;
+        let res = auth_clone.verify_login(peer_ip, &user_for_verify, &password, now_ms);
+        drop(password);
+        res
+    })
+    .await;
+
+    let verify_result = match verify_join {
+        Ok(res) => res,
+        Err(_) => {
+            let err_env = ServerEnvelope::AuthErr {
+                code: AuthErrorCode::Unauthorized,
+                message: "鉴权工作线程异常，请重试".to_string(),
+            };
+            let _ = write_encrypted_envelope(&mut writer, &tx_cipher, &mut tx_seq, &err_env).await;
+            let _ = writer.shutdown().await;
+            return;
+        }
+    };
+
+    if let Err(failure) = verify_result {
         let (code, msg) = match failure {
             AuthFailure::IpTemporarilyBanned { remaining_secs } => {
                 ctx.runtime.log_audit(
@@ -551,9 +725,11 @@ async fn handle_connection(
         let _ = writer.shutdown().await;
         return;
     }
-    // Explicitly drop raw password immediately after Argon2id verification completes.
-    drop(password);
 
+    // Login succeeded -> release pre-auth per-IP slot immediately!
+    pre_auth_guard.release();
+
+    let cred_gen = ctx.auth.credential_generation();
     let session_id = ctx.next_session_id();
     let clean_user = sanitize_display_label(&username, 64, "admin");
     let clean_device = sanitize_display_label(&device_name, 64, "Piranha-Desktop");
@@ -571,6 +747,7 @@ async fn handle_connection(
                 device_name: clean_device.clone(),
                 remote_ip: peer_ip.to_string(),
                 connected_at_ms: now_ms,
+                credential_generation: cred_gen,
                 latency_ms: latency_ms.clone(),
                 kick_tx,
             },
@@ -624,6 +801,7 @@ async fn handle_connection(
         rx_seq,
         session_id.clone(),
         clean_device.clone(),
+        cred_gen,
         ctx.clone(),
         reply_tx,
         sub_tx,
@@ -661,6 +839,7 @@ async fn run_session_writer(
     node_name: String,
 ) {
     let mut sub_state = *sub_rx.borrow_and_update();
+    let mut kick_rx_open = true;
 
     loop {
         if *kick_rx.borrow() {
@@ -678,14 +857,19 @@ async fn run_session_writer(
         tokio::select! {
             biased;
 
-            changed = kick_rx.changed() => {
-                if changed.is_err() || *kick_rx.borrow() {
+            changed = kick_rx.changed(), if kick_rx_open => {
+                if *kick_rx.borrow() {
                     let kicked_msg = ServerEnvelope::AuthErr {
                         code: AuthErrorCode::SessionKicked,
                         message: "当前会话已被管理员强制断开".to_string(),
                     };
                     let _ = write_encrypted_envelope(&mut writer, &tx_cipher, &mut tx_seq, &kicked_msg).await;
                     break;
+                }
+                if changed.is_err() {
+                    // Sender dropped without setting `true` (e.g. graceful self-revocation after
+                    // ChangePassword); stop polling kick_rx and allow queued replies to drain cleanly.
+                    kick_rx_open = false;
                 }
             }
             changed = server_shutdown_rx.changed() => {
@@ -748,6 +932,7 @@ async fn run_session_reader(
     mut rx_seq: u64,
     session_id: String,
     device_name: String,
+    session_cred_gen: u64,
     ctx: Arc<SharedServerContext>,
     reply_tx: mpsc::Sender<ServerEnvelope>,
     sub_tx: watch::Sender<RadarSubscription>,
@@ -757,6 +942,10 @@ async fn run_session_reader(
     mut close_rx: watch::Receiver<bool>,
     latency_ms: Arc<AtomicU32>,
 ) {
+    // M7: Gate concurrent ExportReplayDay RPCs to 1 in-flight per session.
+    let export_limiter = Arc::new(Semaphore::new(1));
+    let mut graceful_drain_on_exit = false;
+
     loop {
         if *kick_rx.borrow() || *server_shutdown_rx.borrow() || *close_rx.borrow() {
             break;
@@ -768,7 +957,14 @@ async fn run_session_reader(
             _ = close_rx.changed() => break,
             res = tokio::time::timeout(
                 ctx.config.idle_read_timeout,
-                read_encrypted_envelope(&mut reader, &rx_cipher, &mut rx_seq),
+                read_encrypted_envelope_bounded(
+                    &mut reader,
+                    &rx_cipher,
+                    &mut rx_seq,
+                    MAX_FRAME_LEN,
+                    MAX_DECOMPRESSED_LEN,
+                    &ctx.ciphertext_budget,
+                ),
             ) => res,
         };
 
@@ -777,6 +973,7 @@ async fn run_session_reader(
             Ok(Err(_)) | Err(_) => break,
         };
 
+        let mut revoke_self_after_reply = false;
         let maybe_reply = match envelope {
             ClientEnvelope::SubscribeRadar {
                 filter_st,
@@ -825,26 +1022,37 @@ async fn run_session_reader(
                 req_id,
                 sync_date,
                 entries,
-            } => match ctx.runtime.import_static_dict_entries(&sync_date, &entries) {
-                Ok(count) => {
-                    ctx.runtime.log_audit(
-                        "INFO",
-                        format!(
-                            "客户端 `{device_name}` ({session_id}) 上传静态基因字典：验收 {count} 只标的"
-                        ),
-                    );
+            } => {
+                if !is_session_authorized(&ctx, &session_id, session_cred_gen) {
+                    revoke_self_after_reply = true;
                     Some(ServerEnvelope::StaticDictUploadReply {
                         req_id,
-                        accepted_count: count as u32,
-                        message: format!("静态基因字典上传生效，共验收 {count} 只标的"),
+                        accepted_count: 0,
+                        message: "当前会话已失效或已被吊销，请重新登录".to_string(),
                     })
+                } else {
+                    match ctx.runtime.import_static_dict_entries(&sync_date, &entries) {
+                        Ok(count) => {
+                            ctx.runtime.log_audit(
+                                "INFO",
+                                format!(
+                                    "客户端 `{device_name}` ({session_id}) 上传静态基因字典：验收 {count} 只标的"
+                                ),
+                            );
+                            Some(ServerEnvelope::StaticDictUploadReply {
+                                req_id,
+                                accepted_count: count as u32,
+                                message: format!("静态基因字典上传生效，共验收 {count} 只标的"),
+                            })
+                        }
+                        Err(err) => Some(ServerEnvelope::StaticDictUploadReply {
+                            req_id,
+                            accepted_count: 0,
+                            message: format!("静态基因字典上传失败: {err}"),
+                        }),
+                    }
                 }
-                Err(err) => Some(ServerEnvelope::StaticDictUploadReply {
-                    req_id,
-                    accepted_count: 0,
-                    message: format!("静态基因字典上传失败: {err}"),
-                }),
-            },
+            }
             ClientEnvelope::Ping { client_ts_ms } => {
                 let server_ts_ms = now_epoch_ms();
                 if server_ts_ms >= client_ts_ms && (server_ts_ms - client_ts_ms) <= 60_000 {
@@ -857,7 +1065,15 @@ async fn run_session_reader(
                 })
             }
             ClientEnvelope::AdminRpc { req_id, command } => {
-                let response = execute_server_admin_rpc(&ctx, &session_id, command).await;
+                let (response, kick_self) = execute_server_admin_rpc(
+                    &ctx,
+                    &session_id,
+                    session_cred_gen,
+                    &export_limiter,
+                    command,
+                )
+                .await;
+                revoke_self_after_reply = kick_self;
                 Some(ServerEnvelope::AdminReply { req_id, response })
             }
             ClientEnvelope::Login { .. } => Some(ServerEnvelope::AuthErr {
@@ -871,23 +1087,64 @@ async fn run_session_reader(
                 break;
             }
         }
+
+        if revoke_self_after_reply {
+            let _ = reply_tx
+                .send(ServerEnvelope::AuthErr {
+                    code: AuthErrorCode::SessionKicked,
+                    message: "凭据代际已变更，当前旧会话已强制吊销，请使用新凭据重新登录"
+                        .to_string(),
+                })
+                .await;
+            graceful_drain_on_exit = true;
+            break;
+        }
     }
 
-    let _ = close_tx.send(true);
+    drop(reply_tx);
+    if !graceful_drain_on_exit {
+        let _ = close_tx.send(true);
+    }
+}
+
+fn is_session_authorized(
+    ctx: &SharedServerContext,
+    session_id: &str,
+    session_cred_gen: u64,
+) -> bool {
+    let active_gen = ctx.auth.credential_generation();
+    if session_cred_gen != active_gen {
+        return false;
+    }
+    ctx.read_sessions()
+        .get(session_id)
+        .is_some_and(|entry| entry.credential_generation == active_gen)
 }
 
 async fn execute_server_admin_rpc(
     ctx: &SharedServerContext,
     caller_session_id: &str,
+    caller_cred_gen: u64,
+    export_limiter: &Arc<Semaphore>,
     command: AdminCommand,
-) -> AdminResponse {
+) -> (AdminResponse, bool) {
+    // M2: Re-verify session registration & non-revoked credential generation before executing AdminRpc!
+    if !is_session_authorized(ctx, caller_session_id, caller_cred_gen) {
+        return (
+            AdminResponse::Err {
+                message: "当前会话已失效或已被吊销，请重新登录".to_string(),
+            },
+            true,
+        );
+    }
+
     match command {
         AdminCommand::GetOverview => {
             let sessions = ctx.snapshot_sessions();
             let (cpu_usage_pct, mem_used_mb, mem_total_mb, disk_free_gb) =
                 ctx.lock_telemetry().sample();
             let uptime_secs = ctx.started_at.elapsed().as_secs();
-            match ctx
+            let resp = match ctx
                 .runtime
                 .execute_admin_command(AdminCommand::GetOverview, sessions)
                 .await
@@ -901,11 +1158,12 @@ async fn execute_server_admin_rpc(
                     AdminResponse::Overview(ov)
                 }
                 other => other,
-            }
+            };
+            (resp, false)
         }
         AdminCommand::KickSession { session_id } => {
             let removed = ctx.write_sessions().remove(&session_id);
-            match removed {
+            let resp = match removed {
                 Some(target) => {
                     let _ = target.kick_tx.send(true);
                     ctx.runtime.log_audit(
@@ -925,39 +1183,109 @@ async fn execute_server_admin_rpc(
                 None => AdminResponse::Err {
                     message: format!("未找到在线会话 `{session_id}`"),
                 },
-            }
+            };
+            (resp, false)
         }
         AdminCommand::ChangePassword {
             new_username,
             old_password,
             new_password,
         } => {
-            let res = ctx
-                .auth
-                .change_credentials(new_username, &old_password, &new_password);
-            drop(old_password);
-            drop(new_password);
+            // H3: Gate Argon2id password change behind bounded Semaphore + spawn_blocking!
+            let auth_permit = match tokio::time::timeout(
+                AUTH_WORK_ACQUIRE_TIMEOUT,
+                ctx.auth_work_limiter.clone().acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(_)) | Err(_) => {
+                    return (
+                        AdminResponse::Err {
+                            message: "服务端鉴权队列繁忙，请稍后重试".to_string(),
+                        },
+                        false,
+                    );
+                }
+            };
+
+            let auth_clone = ctx.auth.clone();
+            let change_join = tokio::task::spawn_blocking(move || {
+                let _permit = auth_permit;
+                let res =
+                    auth_clone.change_credentials(new_username, &old_password, &new_password);
+                drop(old_password);
+                drop(new_password);
+                res
+            })
+            .await;
+
+            let res = match change_join {
+                Ok(r) => r,
+                Err(_) => {
+                    return (
+                        AdminResponse::Err {
+                            message: "鉴权工作线程异常，改密失败".to_string(),
+                        },
+                        false,
+                    );
+                }
+            };
+
             match res {
                 Ok(()) => {
+                    let new_gen = ctx.auth.credential_generation();
                     let active_admin = ctx.auth.admin_username();
+
+                    // M2: Immediately revoke ALL active sessions from older credential generations!
+                    let revoked_others: Vec<watch::Sender<bool>> = {
+                        let mut sessions = ctx.write_sessions();
+                        let stale_ids: Vec<String> = sessions
+                            .iter()
+                            .filter(|(_, entry)| entry.credential_generation < new_gen)
+                            .map(|(id, _)| id.clone())
+                            .collect();
+                        let mut kicks = Vec::with_capacity(stale_ids.len());
+                        for stale_id in stale_ids {
+                            if let Some(entry) = sessions.remove(&stale_id) {
+                                if stale_id != caller_session_id {
+                                    kicks.push(entry.kick_tx);
+                                }
+                            }
+                        }
+                        kicks
+                    };
+                    let kicked_other_count = revoked_others.len();
+                    for kick in revoked_others {
+                        let _ = kick.send(true);
+                    }
+
                     ctx.runtime.log_audit(
                         "INFO",
                         format!(
-                            "会话 `{caller_session_id}` 已更新管理员凭据（当前账号 `{active_admin}`，Argon2id 已持久化）"
+                            "会话 `{caller_session_id}` 已更新管理员凭据（账号 `{active_admin}`，代际={new_gen}，已吊销 {kicked_other_count} 个其他旧会话）"
                         ),
                     );
-                    AdminResponse::Ok {
-                        message: format!("管理员凭据已更新生效（当前账号: {active_admin}）"),
-                    }
+                    (
+                        AdminResponse::Ok {
+                            message: format!(
+                                "管理员凭据已更新生效（当前账号: {active_admin}），所有旧会话已吊销，请重新登录"
+                            ),
+                        },
+                        true,
+                    )
                 }
                 Err(err) => {
                     ctx.runtime.log_audit(
                         "WARN",
                         format!("会话 `{caller_session_id}` 修改管理员凭据被拒绝: {err}"),
                     );
-                    AdminResponse::Err {
-                        message: err.to_string(),
-                    }
+                    (
+                        AdminResponse::Err {
+                            message: err.to_string(),
+                        },
+                        false,
+                    )
                 }
             }
         }
@@ -967,32 +1295,80 @@ async fn execute_server_admin_rpc(
                 "INFO",
                 format!("会话 `{caller_session_id}` 已清空 IP 封禁列表（释放 {cleared} 条记录）"),
             );
-            AdminResponse::Ok {
-                message: format!("已清空 IP 临时封禁与失败记录（共清理 {cleared} 条）"),
-            }
+            (
+                AdminResponse::Ok {
+                    message: format!("已清空 IP 临时封禁与失败记录（共清理 {cleared} 条）"),
+                },
+                false,
+            )
+        }
+        AdminCommand::ExportReplayDay { trading_date } => {
+            // M7: Serialize export RPCs to 1 in-flight per session and offload bounded Zstd stream.
+            let Ok(export_permit) = export_limiter.clone().try_acquire_owned() else {
+                return (
+                    AdminResponse::Err {
+                        message: "当前会话已有正在进行的录像导出任务，请稍候重试".to_string(),
+                    },
+                    false,
+                );
+            };
+            let storage = ctx.runtime.storage().clone();
+            let date_for_task = trading_date.clone();
+            let export_join = tokio::task::spawn_blocking(move || {
+                let _permit = export_permit;
+                storage.export_replay_day_zstd(&date_for_task)
+            })
+            .await;
+            let resp = match export_join {
+                Ok(Ok(zstd_blob)) => AdminResponse::ReplayExportPayload {
+                    trading_date,
+                    zstd_blob,
+                },
+                Ok(Err(e)) => AdminResponse::Err {
+                    message: e.to_string(),
+                },
+                Err(_) => AdminResponse::Err {
+                    message: "录像导出工作线程异常".to_string(),
+                },
+            };
+            (resp, false)
         }
         engine_cmd => {
             let sessions = ctx.snapshot_sessions();
-            ctx.runtime.execute_admin_command(engine_cmd, sessions).await
+            let resp = ctx.runtime.execute_admin_command(engine_cmd, sessions).await;
+            (resp, false)
         }
     }
 }
 
-async fn read_encrypted_envelope(
+async fn read_encrypted_envelope_bounded(
     reader: &mut OwnedReadHalf,
     rx_cipher: &DirectionalCipher,
     rx_seq: &mut u64,
+    max_frame_len: usize,
+    max_decompressed_len: usize,
+    ciphertext_budget: &Arc<Semaphore>,
 ) -> Result<ClientEnvelope, SessionWireError> {
     let mut len_bytes = [0u8; 4];
     reader.read_exact(&mut len_bytes).await?;
-    let frame_len = decode_frame_len(len_bytes)?;
+    let frame_len = decode_frame_len_bounded(len_bytes, max_frame_len)?;
+    let permit_count = u32::try_from(frame_len).map_err(|_| SessionWireError::Wire)?;
+    // H2: Acquire global in-flight ciphertext byte budget BEFORE allocating frame buffer!
+    let _budget_permit = tokio::time::timeout(
+        CIPHERTEXT_BUDGET_TIMEOUT,
+        ciphertext_budget.acquire_many(permit_count),
+    )
+    .await
+    .map_err(|_| SessionWireError::Io)?
+    .map_err(|_| SessionWireError::Io)?;
+
     let mut ciphertext = vec![0u8; frame_len];
     reader.read_exact(&mut ciphertext).await?;
     let seq = *rx_seq;
     *rx_seq = rx_seq
         .checked_add(1)
         .ok_or(SessionWireError::SeqOverflow)?;
-    let env = rx_cipher.decode_payload(seq, &ciphertext)?;
+    let env = rx_cipher.decode_payload_bounded(seq, &ciphertext, max_decompressed_len)?;
     Ok(env)
 }
 
