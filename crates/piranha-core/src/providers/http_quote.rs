@@ -11,7 +11,9 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::dictionary::{classify_board, normalize_stock_code};
-use crate::providers::ProviderError;
+use crate::providers::{
+    read_bounded_bytes, HTTP_CONNECT_TIMEOUT, MAX_HTTP_RESPONSE_BYTES, ProviderError,
+};
 
 /// Default number of stock symbols requested per HTTP batch URL.
 pub const HTTP_QUOTE_CHUNK_SIZE: usize = 500;
@@ -326,12 +328,13 @@ impl Default for HttpQuoteClient {
 }
 
 impl HttpQuoteClient {
-    /// Creates a new `HttpQuoteClient` with connection pooling and gzip decompression enabled.
+    /// Creates a new `HttpQuoteClient` with connection pooling, `1500ms` connect timeout, and gzip enabled.
     pub fn new(request_timeout: Duration) -> Self {
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static(BROWSER_UA));
         let client = reqwest::Client::builder()
             .default_headers(headers)
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
             .pool_max_idle_per_host(12)
             .timeout(request_timeout)
             .build()
@@ -355,7 +358,7 @@ impl HttpQuoteClient {
             .send()
             .await?
             .error_for_status()?;
-        let bytes = resp.bytes().await?;
+        let bytes = read_bounded_bytes(resp, MAX_HTTP_RESPONSE_BYTES).await?;
         if bytes.len() < 16 {
             return Err(ProviderError::UpstreamRejected {
                 provider: "tencent_http",
@@ -376,7 +379,7 @@ impl HttpQuoteClient {
             .send()
             .await?
             .error_for_status()?;
-        let bytes = resp.bytes().await?;
+        let bytes = read_bounded_bytes(resp, MAX_HTTP_RESPONSE_BYTES).await?;
         if bytes.len() < 16 {
             return Err(ProviderError::UpstreamRejected {
                 provider: "sina_http",
@@ -423,7 +426,7 @@ impl HttpQuoteClient {
                     .send()
                     .await?
                     .error_for_status()?;
-                let bytes = resp.bytes().await?;
+                let bytes = read_bounded_bytes(resp, MAX_HTTP_RESPONSE_BYTES).await?;
                 Ok::<Vec<(StockTickSnapshot, Option<f32>)>, ProviderError>(
                     parse_tencent_quote_bytes(&bytes, ts_ms),
                 )
@@ -486,7 +489,7 @@ impl HttpQuoteClient {
                     .send()
                     .await?
                     .error_for_status()?;
-                let bytes = resp.bytes().await?;
+                let bytes = read_bounded_bytes(resp, MAX_HTTP_RESPONSE_BYTES).await?;
                 Ok::<Vec<StockTickSnapshot>, ProviderError>(parse_sina_quote_bytes(&bytes, ts_ms))
             });
         }

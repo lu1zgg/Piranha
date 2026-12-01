@@ -11,7 +11,9 @@ use serde_json::Value;
 use crate::aggregator::IntradayPoolMeta;
 use crate::calendar::format_shanghai_time;
 use crate::dictionary::{normalize_stock_code, split_plus_reasons};
-use crate::providers::ProviderError;
+use crate::providers::{
+    read_bounded_utf8, HTTP_CONNECT_TIMEOUT, MAX_HTTP_RESPONSE_BYTES, ProviderError,
+};
 
 const BROWSER_UA: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -317,17 +319,21 @@ pub fn parse_eastmoney_zb_pool_json(json_str: &str) -> Result<Vec<IntradayPoolMe
 }
 
 /// Merges two `IntradayPoolMeta` records for the same stock, preserving granular `+` reasons
-/// from `preferred` (typically THS) while backfilling seal times, board counts, and industry tags
-/// from `fallback` (typically Eastmoney).
+/// from `preferred` (typically THS) while keeping earliest `first_seal_time`, latest `last_seal_time`,
+/// maximum `open_count` / `continuous_boards`, and deduplicated `fallback` reasons.
 pub fn merge_single_pool_meta(
     mut preferred: IntradayPoolMeta,
     fallback: &IntradayPoolMeta,
 ) -> IntradayPoolMeta {
     preferred.continuous_boards = preferred.continuous_boards.max(fallback.continuous_boards);
-    if preferred.first_seal_time.is_empty() {
+    if preferred.first_seal_time.is_empty()
+        || (!fallback.first_seal_time.is_empty() && fallback.first_seal_time < preferred.first_seal_time)
+    {
         preferred.first_seal_time = fallback.first_seal_time.clone();
     }
-    if preferred.last_seal_time.is_empty() {
+    if preferred.last_seal_time.is_empty()
+        || (!fallback.last_seal_time.is_empty() && fallback.last_seal_time > preferred.last_seal_time)
+    {
         preferred.last_seal_time = fallback.last_seal_time.clone();
     }
     preferred.open_count = preferred.open_count.max(fallback.open_count);
@@ -379,12 +385,13 @@ impl Default for LimitPoolClient {
 }
 
 impl LimitPoolClient {
-    /// Creates a new `LimitPoolClient` with the specified request timeout.
+    /// Creates a new `LimitPoolClient` with `1500ms` connect timeout and the specified request timeout.
     pub fn new(request_timeout: Duration) -> Self {
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static(BROWSER_UA));
         let client = reqwest::Client::builder()
             .default_headers(headers)
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
             .pool_max_idle_per_host(8)
             .timeout(request_timeout)
             .build()
@@ -409,7 +416,8 @@ impl LimitPoolClient {
         if let Some(cookie) = ths_cookie.filter(|c| !c.trim().is_empty()) {
             req = req.header(COOKIE, cookie.trim());
         }
-        let text = req.send().await?.error_for_status()?.text().await?;
+        let resp = req.send().await?.error_for_status()?;
+        let text = read_bounded_utf8(resp, MAX_HTTP_RESPONSE_BYTES).await?;
         let _ = parse_ths_limit_up_json(&text)?;
         Ok(started.elapsed().as_millis().max(1).min(u128::from(u32::MAX)) as u32)
     }
@@ -420,16 +428,15 @@ impl LimitPoolClient {
         let url = format!(
             "https://push2ex.eastmoney.com/getTopicZTPool?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt&Pageindex=0&pagesize=5&sort=fbt:asc&date={date_yyyymmdd}"
         );
-        let text = self
+        let resp = self
             .client
             .get(&url)
             .header(REFERER, "https://quote.eastmoney.com/")
             .timeout(self.request_timeout)
             .send()
             .await?
-            .error_for_status()?
-            .text()
-            .await?;
+            .error_for_status()?;
+        let text = read_bounded_utf8(resp, MAX_HTTP_RESPONSE_BYTES).await?;
         let _ = parse_eastmoney_zt_pool_json(&text)?;
         Ok(started.elapsed().as_millis().max(1).min(u128::from(u32::MAX)) as u32)
     }
@@ -460,13 +467,14 @@ impl LimitPoolClient {
         };
 
         let (zt_res, zb_res) = tokio::join!(build_req(&zt_url).send(), build_req(&zb_url).send());
-        let zt_text = zt_res?.error_for_status()?.text().await?;
+        let zt_resp = zt_res?.error_for_status()?;
+        let zt_text = read_bounded_utf8(zt_resp, MAX_HTTP_RESPONSE_BYTES).await?;
         let zt_items = parse_ths_limit_up_json(&zt_text)?;
 
         let mut zb_items = Vec::new();
         if let Ok(resp) = zb_res {
             if let Ok(ok_resp) = resp.error_for_status() {
-                if let Ok(zb_text) = ok_resp.text().await {
+                if let Ok(zb_text) = read_bounded_utf8(ok_resp, MAX_HTTP_RESPONSE_BYTES).await {
                     if let Ok(parsed) = parse_ths_open_limit_json(&zb_text) {
                         zb_items = parsed;
                     }
@@ -503,13 +511,14 @@ impl LimitPoolClient {
             .send();
 
         let (zt_res, zb_res) = tokio::join!(zt_fut, zb_fut);
-        let zt_text = zt_res?.error_for_status()?.text().await?;
+        let zt_resp = zt_res?.error_for_status()?;
+        let zt_text = read_bounded_utf8(zt_resp, MAX_HTTP_RESPONSE_BYTES).await?;
         let zt_items = parse_eastmoney_zt_pool_json(&zt_text)?;
 
         let mut zb_items = Vec::new();
         if let Ok(resp) = zb_res {
             if let Ok(ok_resp) = resp.error_for_status() {
-                if let Ok(zb_text) = ok_resp.text().await {
+                if let Ok(zb_text) = read_bounded_utf8(ok_resp, MAX_HTTP_RESPONSE_BYTES).await {
                     if let Ok(parsed) = parse_eastmoney_zb_pool_json(&zb_text) {
                         zb_items = parsed;
                     }

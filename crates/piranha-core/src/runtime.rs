@@ -17,7 +17,7 @@ use crate::aggregator::{IntradayPoolMeta, MarketAggregator};
 use crate::calendar::{format_shanghai_date, format_shanghai_time, TradingCalendar};
 use crate::dictionary::{normalize_stock_code, StockDictionary};
 use crate::gene_memory::{DailyStockHistoryRecord, GeneMemoryEngine, MAX_GENE_MEMORY_DAYS};
-use crate::providers::{builtin_seed_dictionary, ProviderCoordinator};
+use crate::providers::{builtin_seed_dictionary, merge_single_pool_meta, ProviderCoordinator};
 use crate::ring_buffer::{SealAlertConfig, TickRingBuffer};
 use crate::storage::{CoreStorage, StorageError};
 
@@ -43,6 +43,7 @@ struct EngineState {
     recent_logs: VecDeque<AuditLogEntry>,
     last_archived_sec: i64,
     last_postmarket_date: String,
+    pool_trading_date: String,
 }
 
 /// Shared asynchronous quant engine runtime orchestrating providers, ring buffers,
@@ -144,6 +145,7 @@ impl CoreEngineRuntime {
                 recent_alerts: VecDeque::with_capacity(MAX_RECENT_ALERTS),
                 recent_telegraphs: VecDeque::with_capacity(MAX_RECENT_TELEGRAPHS),
                 recent_logs, last_archived_sec: i64::MIN, last_postmarket_date: String::new(),
+                pool_trading_date: String::new(),
             })),
             frame_tx,
             latest_tx: Arc::new(latest_tx),
@@ -208,6 +210,17 @@ impl CoreEngineRuntime {
     ) -> RadarFrame {
         let (frame, should_archive) = {
             let mut guard = self.write_state();
+            let current_date = format_shanghai_date(now_ts_ms);
+            if !guard.pool_trading_date.is_empty() && current_date > guard.pool_trading_date {
+                let stale_codes: Vec<String> = guard.pool_meta.keys().cloned().collect();
+                for c in stale_codes {
+                    guard.dict.bind_intraday_reasons_plus(&c, "");
+                }
+                guard.pool_meta.clear();
+            }
+            if guard.pool_trading_date.is_empty() || current_date > guard.pool_trading_date {
+                guard.pool_trading_date = current_date;
+            }
 
             if let Some(caps) = float_caps_yi {
                 for (code, &cap_yi) in caps {
@@ -222,8 +235,19 @@ impl CoreEngineRuntime {
                     let norm = normalize_stock_code(&raw_code).to_string();
                     if !norm.is_empty() {
                         meta.code = norm.clone();
-                        if !meta.reasons.is_empty() { guard.dict.bind_intraday_reasons_plus(&norm, &meta.reasons.join("+")); }
-                        guard.pool_meta.insert(norm, meta);
+                        let merged = if let Some(existing) = guard.pool_meta.remove(&norm) {
+                            if meta.reasons.len() > existing.reasons.len() {
+                                merge_single_pool_meta(meta, &existing)
+                            } else {
+                                merge_single_pool_meta(existing, &meta)
+                            }
+                        } else {
+                            meta
+                        };
+                        if !merged.reasons.is_empty() {
+                            guard.dict.bind_intraday_reasons_plus(&norm, &merged.reasons.join("+"));
+                        }
+                        guard.pool_meta.insert(norm, merged);
                     }
                 }
             }
@@ -322,6 +346,60 @@ impl CoreEngineRuntime {
         let _ = self.ingest_market_batch(&ticks, caps.as_ref(), pool_res.ok(), tele_res.ok(), now_ms);
     }
 
+    /// Executes one scheduled background polling step (`500ms` quotes, `2000ms` pools,
+    /// `3000ms` telegraphs, `08:50` sync, `15:05` archive), honoring `ForceSleep` before any I/O.
+    pub async fn execute_background_tick(&self, tick_counter: u64, now_ms: i64) {
+        let (work_mode, active, need_pre, need_post, ths_cookie) = {
+            let g = self.read_state();
+            (
+                g.work_mode,
+                g.calendar.is_active_at(now_ms, g.work_mode),
+                g.calendar.should_trigger_premarket_sync(now_ms, &g.dict_status.last_sync_date),
+                g.calendar.should_trigger_postmarket_archive(now_ms, &g.last_postmarket_date),
+                g.ths_cookie.clone(),
+            )
+        };
+        if work_mode == EngineWorkMode::ForceSleep {
+            return;
+        }
+        if need_pre {
+            let _ = self.sync_static_dictionary_now(now_ms).await;
+        }
+        if need_post {
+            self.archive_postmarket_daily_history(now_ms);
+        }
+        if !active {
+            return;
+        }
+
+        let (codes, names, _) = self.snapshot_codes_and_names();
+        let do_pools = tick_counter % 4 == 0;
+        let do_teles = tick_counter % 6 == 0 && self.coordinator.is_telegraph_enabled();
+
+        let quote_fut = self.coordinator.fetch_quotes(&codes, Some(&names), now_ms);
+        let pool_fut = async {
+            if do_pools {
+                self.coordinator.fetch_pools(ths_cookie.as_deref(), now_ms).await.ok()
+            } else {
+                None
+            }
+        };
+        let tele_fut = async {
+            if do_teles {
+                self.coordinator.fetch_telegraphs(now_ms).await.ok()
+            } else {
+                None
+            }
+        };
+
+        let (quote_res, pool_opt, tele_opt) = tokio::join!(quote_fut, pool_fut, tele_fut);
+        if let Ok(batch) = quote_res {
+            let _ = self.ingest_market_batch(&batch.ticks, Some(&batch.float_caps_yi), pool_opt, tele_opt, now_ms);
+        } else if pool_opt.is_some() || tele_opt.is_some() {
+            let _ = self.ingest_market_batch(&[], None, pool_opt, tele_opt, now_ms);
+        }
+    }
+
     fn spawn_background_loop(&self) {
         let rt = self.clone();
         let mut shutdown_rx = self.shutdown_tx.subscribe();
@@ -338,34 +416,7 @@ impl CoreEngineRuntime {
                     }
                     _ = ticker.tick() => {
                         tick_counter = tick_counter.wrapping_add(1);
-                        let now_ms = now_epoch_ms();
-                        let (active, need_pre, need_post, ths_cookie) = {
-                            let g = rt.read_state();
-                            (
-                                g.calendar.is_active_at(now_ms, g.work_mode),
-                                g.calendar.should_trigger_premarket_sync(now_ms, &g.dict_status.last_sync_date),
-                                g.calendar.should_trigger_postmarket_archive(now_ms, &g.last_postmarket_date),
-                                g.ths_cookie.clone(),
-                            )
-                        };
-                        if need_pre { let _ = rt.sync_static_dictionary_now(now_ms).await; }
-                        if need_post { rt.archive_postmarket_daily_history(now_ms); }
-                        if !active { continue; }
-
-                        let (codes, names, _) = rt.snapshot_codes_and_names();
-                        let quote_res = rt.coordinator.fetch_quotes(&codes, Some(&names), now_ms).await;
-                        let pool_opt = if tick_counter % 4 == 0 {
-                            rt.coordinator.fetch_pools(ths_cookie.as_deref(), now_ms).await.ok()
-                        } else { None };
-                        let tele_opt = if tick_counter % 6 == 0 && rt.coordinator.is_telegraph_enabled() {
-                            rt.coordinator.fetch_telegraphs(now_ms).await.ok()
-                        } else { None };
-
-                        if let Ok(batch) = quote_res {
-                            let _ = rt.ingest_market_batch(&batch.ticks, Some(&batch.float_caps_yi), pool_opt, tele_opt, now_ms);
-                        } else if pool_opt.is_some() || tele_opt.is_some() {
-                            let _ = rt.ingest_market_batch(&[], None, pool_opt, tele_opt, now_ms);
-                        }
+                        rt.execute_background_tick(tick_counter, now_epoch_ms()).await;
                     }
                 }
             }
@@ -510,6 +561,7 @@ impl CoreEngineRuntime {
                     let mut guard = self.write_state();
                     for buf in guard.buffers.values_mut() { buf.reset_for_trading_day(buf.prev_close_cents(), buf.prev_was_weak()); }
                     guard.pool_meta.clear();
+                    guard.pool_trading_date.clear();
                     guard.recent_alerts.clear();
                     guard.aggregator = MarketAggregator::new();
                     push_audit_log(&mut guard.recent_logs, now_ms, "INFO", "已执行引擎软重启并重置内存环形缓冲区".into());
@@ -661,5 +713,114 @@ mod tests {
         }
         assert!(matches!(runtime.execute_admin_command(AdminCommand::DeleteReplayDay { trading_date: "2026-11-30".into() }, vec![]).await, AdminResponse::Ok { .. }));
         assert!(matches!(runtime.execute_admin_command(AdminCommand::SoftRestartEngine, vec![]).await, AdminResponse::Ok { .. }));
+    }
+
+    #[tokio::test]
+    async fn pool_plus_reasons_survive_eastmoney_failover_and_force_sleep_blocks_premarket_sync() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingBackend {
+            static_calls: AtomicUsize,
+            quote_calls: AtomicUsize,
+        }
+        impl ProviderBackend for CountingBackend {
+            fn probe_tdx_node<'a>(&'a self, _a: &'a str, _t: Duration) -> BoxFuture<'a, Result<u32, ProviderError>> { Box::pin(async { Ok(10) }) }
+            fn probe_provider<'a>(&'a self, _p: &'a str, _d: &'a str, _c: Option<&'a str>) -> BoxFuture<'a, Result<u32, ProviderError>> { Box::pin(async { Ok(15) }) }
+            fn fetch_static_dict<'a>(&'a self, _c: Option<&'a str>) -> BoxFuture<'a, Result<Vec<StaticStockDictEntry>, ProviderError>> {
+                self.static_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(builtin_seed_dictionary()) })
+            }
+            fn fetch_quotes<'a>(&'a self, pid: &'a str, _a: &'a str, _c: &'a [String], _n: Option<&'a HashMap<String, String>>, ts_ms: i64) -> BoxFuture<'a, Result<QuoteBatchResult, ProviderError>> {
+                self.quote_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    let mut book = FiveLevelBook::default();
+                    book.bid_prices_cents[0] = 1910;
+                    book.bid_vols_lots[0] = 50_000;
+                    Ok(QuoteBatchResult {
+                        provider_id: pid.into(),
+                        ticks: vec![StockTickSnapshot {
+                            code: "002189".into(), name: "中光学".into(), board: BoardType::Main10, is_st: false,
+                            ts_ms, prev_close_cents: 1736, open_cents: 1780, high_cents: 1910, low_cents: 1775,
+                            last_cents: 1910, volume_lots: 90_000, turnover_yuan: 170_000_000.0, vwap_cents: 1888, book,
+                        }],
+                        float_caps_yi: HashMap::new(),
+                    })
+                })
+            }
+            fn fetch_pools<'a>(&'a self, _p: &'a str, _d: &'a str, _c: Option<&'a str>) -> BoxFuture<'a, Result<HashMap<String, IntradayPoolMeta>, ProviderError>> {
+                Box::pin(async { Ok(HashMap::new()) })
+            }
+            fn fetch_telegraphs<'a>(&'a self, _p: &'a str) -> BoxFuture<'a, Result<Vec<TelegraphItem>, ProviderError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+        }
+
+        let backend = Arc::new(CountingBackend {
+            static_calls: AtomicUsize::new(0),
+            quote_calls: AtomicUsize::new(0),
+        });
+        let storage = Arc::new(CoreStorage::open_in_memory().unwrap());
+        let coord = Arc::new(ProviderCoordinator::with_backend(backend.clone(), Duration::from_millis(500)));
+        let runtime = CoreEngineRuntime::initialize_from_storage(storage, coord, EngineSourceBadge::LocalStandalone).unwrap();
+
+        // 1. ForceSleep suppresses 08:50 static sync AND live 10:00 quote polling
+        runtime
+            .execute_admin_command(AdminCommand::SetEngineWorkMode { mode: EngineWorkMode::ForceSleep }, vec![])
+            .await;
+        let ts_0855 = shanghai_ts_ms(2026, 11, 30, 8, 55, 0, 0).unwrap();
+        let ts_1000 = shanghai_ts_ms(2026, 11, 30, 10, 0, 0, 0).unwrap();
+        runtime.execute_background_tick(12, ts_0855).await;
+        runtime.execute_background_tick(12, ts_1000).await;
+        assert_eq!(backend.static_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.quote_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Switching back to Auto triggers catch-up static sync + quote sweep concurrently
+        runtime
+            .execute_admin_command(AdminCommand::SetEngineWorkMode { mode: EngineWorkMode::Auto }, vec![])
+            .await;
+        runtime.execute_background_tick(12, ts_1000).await;
+        assert_eq!(backend.static_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.quote_calls.load(Ordering::SeqCst), 1);
+
+        // 3. THS `+` dark-theme sub-reasons survive subsequent Eastmoney coarse `hybk` update on same day
+        let ths_pool = HashMap::from([(
+            "002189".into(),
+            IntradayPoolMeta {
+                code: "002189".into(),
+                continuous_boards: 2,
+                first_seal_time: "09:30:08".into(),
+                last_seal_time: "09:30:08".into(),
+                open_count: 0,
+                reasons: vec!["兵装重组".into(), "汽车光电".into(), "智能眼镜".into(), "央企".into()],
+                ever_touched_limit_up: true,
+            },
+        )]);
+        let _ = runtime.ingest_market_batch(&[], None, Some(ths_pool), None, ts_1000 + 1_000);
+
+        let em_failover_pool = HashMap::from([(
+            "002189".into(),
+            IntradayPoolMeta {
+                code: "002189".into(),
+                continuous_boards: 2,
+                first_seal_time: "09:30:08".into(),
+                last_seal_time: "10:02:15".into(),
+                open_count: 1,
+                reasons: vec!["光学光电子".into()],
+                ever_touched_limit_up: true,
+            },
+        )]);
+        let frame_after = runtime.ingest_market_batch(&[], None, Some(em_failover_pool), None, ts_1000 + 3_000);
+        let card = frame_after.limit_up_cards.iter().find(|c| c.code == "002189").unwrap();
+        assert_eq!(card.reasons[0], "兵装重组");
+        assert!(card.reasons.contains(&"汽车光电".to_string()));
+        assert!(card.reasons.contains(&"智能眼镜".to_string()));
+        assert!(card.reasons.contains(&"光学光电子".to_string()));
+        assert_eq!((card.open_count, card.last_seal_time.as_str()), (1, "10:02:15"));
+
+        // 4. Next trading day rollover clears yesterday's intraday pool_meta cleanly
+        let ts_next_day = shanghai_ts_ms(2026, 12, 1, 9, 31, 0, 0).unwrap();
+        let _ = runtime.ingest_market_batch(&[], None, None, None, ts_next_day);
+        let detail_next = runtime.inspect_stock("002189").unwrap();
+        assert!(!detail_next.reasons.contains(&"光学光电子".to_string()));
     }
 }

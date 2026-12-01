@@ -10,7 +10,9 @@ use reqwest::header::{HeaderMap, HeaderValue, REFERER, USER_AGENT};
 use serde_json::Value;
 
 use crate::calendar::format_shanghai_time;
-use crate::providers::ProviderError;
+use crate::providers::{
+    read_bounded_utf8, HTTP_CONNECT_TIMEOUT, MAX_HTTP_RESPONSE_BYTES, ProviderError,
+};
 
 const BROWSER_UA: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -272,12 +274,13 @@ impl Default for TelegraphClient {
 }
 
 impl TelegraphClient {
-    /// Creates a new `TelegraphClient` with the specified request timeout.
+    /// Creates a new `TelegraphClient` with `1500ms` connect timeout and the specified request timeout.
     pub fn new(request_timeout: Duration) -> Self {
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static(BROWSER_UA));
         let client = reqwest::Client::builder()
             .default_headers(headers)
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
             .pool_max_idle_per_host(4)
             .timeout(request_timeout)
             .build()
@@ -308,16 +311,15 @@ impl TelegraphClient {
         let url = format!(
             "https://www.cls.cn/nodeapi/telegraphList?app=CailianpressWeb&os=web&rn={count}&sv=8.4.6"
         );
-        let text = self
+        let resp = self
             .client
             .get(&url)
             .header(REFERER, "https://www.cls.cn/telegraph")
             .timeout(self.request_timeout)
             .send()
             .await?
-            .error_for_status()?
-            .text()
-            .await?;
+            .error_for_status()?;
+        let text = read_bounded_utf8(resp, MAX_HTTP_RESPONSE_BYTES).await?;
         parse_cls_telegraph_json(&text)
     }
 
@@ -330,16 +332,15 @@ impl TelegraphClient {
         let url = format!(
             "https://np-weblist.eastmoney.com/comm/web/getFastNewsList?client=web&biz=web_724&fastColumn=102&pageSize={size}&sortEnd="
         );
-        let text = self
+        let resp = self
             .client
             .get(&url)
             .header(REFERER, "https://kuaixun.eastmoney.com/")
             .timeout(self.request_timeout)
             .send()
             .await?
-            .error_for_status()?
-            .text()
-            .await?;
+            .error_for_status()?;
+        let text = read_bounded_utf8(resp, MAX_HTTP_RESPONSE_BYTES).await?;
         parse_eastmoney_fastnews_json(&text)
     }
 }

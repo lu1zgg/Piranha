@@ -4,18 +4,24 @@
 
 use std::collections::HashMap;
 use std::io::Read;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use flate2::read::ZlibDecoder;
 use piranha_proto::{FiveLevelBook, StockTickSnapshot};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::task::JoinSet;
 
 use crate::dictionary::{classify_board, normalize_stock_code};
 use crate::providers::ProviderError;
 
 /// Maximum number of stocks requested per TDX `0x053E` packet.
 pub const TDX_MAX_BATCH_SIZE: usize = 80;
+
+/// Maximum persistent TCP connections striped concurrently per active TDX node.
+pub const TDX_POOL_CONCURRENCY: usize = 4;
 
 /// TDX response frame 4-byte little-endian magic (`0x0074CBB1`).
 pub const TDX_RESPONSE_MAGIC: [u8; 4] = [0xB1, 0xCB, 0x74, 0x00];
@@ -28,6 +34,13 @@ pub const TDX_HELLO_PACKET: [u8; 13] = [
 /// Secondary 13-byte TDX session setup packet (`0x000D` step 2).
 pub const TDX_SETUP_PACKET_2: [u8; 13] = [
     0x0c, 0x02, 0x18, 0x94, 0x00, 0x01, 0x03, 0x00, 0x03, 0x00, 0x0d, 0x00, 0x02,
+];
+
+/// Standard 42-byte TDX `SetupCmd3` (`0x0FDB` step 3) required by strict broker gateways before `0x053E`.
+pub const TDX_SETUP_PACKET_3: [u8; 42] = [
+    0x0c, 0x03, 0x18, 0x99, 0x00, 0x01, 0x20, 0x00, 0x20, 0x00, 0xdb, 0x0f, 0xd5, 0xd0, 0xc9,
+    0xcc, 0xd6, 0xa4, 0xc8, 0xaf, 0x00, 0x00, 0x00, 0x8f, 0xc2, 0x25, 0x40, 0x13, 0x00, 0x00,
+    0xd5, 0x00, 0xc9, 0xcc, 0xbd, 0xf0, 0xd7, 0xea, 0x00, 0x00, 0x00, 0x02,
 ];
 
 /// Public Tongdaxin Level-1 broker server endpoint specification.
@@ -432,27 +445,79 @@ pub async fn measure_node_latency(addr: &str, timeout: Duration) -> Result<u32, 
         })?
 }
 
-/// Stateless/short-burst or pooled TDX `:7709` quote client supporting batch `0x053E` snapshots.
+async fn connect_and_init_tdx_stream(addr: &str) -> Result<TcpStream, ProviderError> {
+    let mut stream = TcpStream::connect(addr).await?;
+    let _ = stream.set_nodelay(true);
+    stream.write_all(&TDX_HELLO_PACKET).await?;
+    let _ = read_tdx_response_frame(&mut stream).await?;
+    stream.write_all(&TDX_SETUP_PACKET_2).await?;
+    let _ = read_tdx_response_frame(&mut stream).await?;
+    stream.write_all(&TDX_SETUP_PACKET_3).await?;
+    let _ = read_tdx_response_frame(&mut stream).await?;
+    Ok(stream)
+}
+
+async fn send_053e_and_read(stream: &mut TcpStream, req: &[u8]) -> Result<Vec<u8>, ProviderError> {
+    stream.write_all(req).await?;
+    read_tdx_response_frame(stream).await
+}
+
+#[derive(Debug, Default)]
+struct NodeConnPool {
+    addr: String,
+    idle: Vec<TcpStream>,
+}
+
+/// Pooled TDX `:7709` quote client maintaining up to `4` persistent initialized `TcpStream`s
+/// per active broker node and striping `80`-stock `0x053E` chunks in parallel.
 #[derive(Debug, Clone)]
 pub struct TdxQuoteClient {
     request_timeout: Duration,
+    pool: Arc<AsyncMutex<NodeConnPool>>,
 }
 
 impl Default for TdxQuoteClient {
     fn default() -> Self {
-        Self {
-            request_timeout: Duration::from_millis(2_500),
-        }
+        Self::new(Duration::from_millis(2_500))
     }
 }
 
 impl TdxQuoteClient {
-    /// Creates a `TdxQuoteClient` with the specified per-operation timeout.
+    /// Creates a `TdxQuoteClient` with the specified per-operation timeout and 4-socket pool.
     pub fn new(request_timeout: Duration) -> Self {
-        Self { request_timeout }
+        Self {
+            request_timeout,
+            pool: Arc::new(AsyncMutex::new(NodeConnPool::default())),
+        }
     }
 
-    /// Fetches `0x053E` 5-level snapshots across `codes` (chunked by 80) from `addr`.
+    async fn checkout_streams(&self, addr: &str, count: usize) -> Vec<Option<TcpStream>> {
+        let mut guard = self.pool.lock().await;
+        if guard.addr != addr {
+            guard.idle.clear();
+            guard.addr = addr.to_string();
+        }
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(guard.idle.pop());
+        }
+        out
+    }
+
+    async fn checkin_streams(&self, addr: &str, streams: Vec<TcpStream>) {
+        let mut guard = self.pool.lock().await;
+        if guard.addr != addr {
+            guard.idle.clear();
+            guard.addr = addr.to_string();
+        }
+        for s in streams {
+            if guard.idle.len() < TDX_POOL_CONCURRENCY {
+                guard.idle.push(s);
+            }
+        }
+    }
+
+    /// Fetches `0x053E` 5-level snapshots across `codes` (striped across up to `4` persistent sockets).
     pub async fn fetch_quotes_from_node(
         &self,
         addr: &str,
@@ -463,23 +528,104 @@ impl TdxQuoteClient {
         if codes.is_empty() {
             return Ok(Vec::new());
         }
+        let chunks: Vec<Vec<String>> = codes
+            .chunks(TDX_MAX_BATCH_SIZE)
+            .map(|c| c.to_vec())
+            .collect();
+        let worker_count = chunks.len().min(TDX_POOL_CONCURRENCY).max(1);
         let timeout_ms = self.request_timeout.as_millis() as u64;
+        let shared_names = name_map.cloned().map(Arc::new);
+
         let work = async {
-            let mut stream = TcpStream::connect(addr).await?;
-            let _ = stream.set_nodelay(true);
+            let mut checked_out = self.checkout_streams(addr, worker_count).await;
+            let mut striped: Vec<Vec<(usize, Vec<String>)>> =
+                (0..worker_count).map(|_| Vec::new()).collect();
+            for (chunk_idx, chunk_codes) in chunks.into_iter().enumerate() {
+                striped[chunk_idx % worker_count].push((chunk_idx, chunk_codes));
+            }
 
-            stream.write_all(&TDX_HELLO_PACKET).await?;
-            let _ = read_tdx_response_frame(&mut stream).await?;
-            stream.write_all(&TDX_SETUP_PACKET_2).await?;
-            let _ = read_tdx_response_frame(&mut stream).await?;
+            let mut join_set = JoinSet::new();
+            for worker_batches in striped {
+                let maybe_stream = checked_out.pop().flatten();
+                let addr_owned = addr.to_string();
+                let names_arc = shared_names.clone();
 
+                join_set.spawn(async move {
+                    let mut was_reused = maybe_stream.is_some();
+                    let mut stream = match maybe_stream {
+                        Some(s) => s,
+                        None => connect_and_init_tdx_stream(&addr_owned).await?,
+                    };
+                    let mut chunk_outputs = Vec::with_capacity(worker_batches.len());
+                    for (c_idx, c_codes) in worker_batches {
+                        let req = build_tdx_053e_request(&c_codes, (c_idx as u32).saturating_add(4))?;
+                        let body = match send_053e_and_read(&mut stream, &req).await {
+                            Ok(b) => {
+                                was_reused = false;
+                                b
+                            }
+                            Err(_) if was_reused => {
+                                was_reused = false;
+                                stream = connect_and_init_tdx_stream(&addr_owned).await?;
+                                send_053e_and_read(&mut stream, &req).await?
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        let parsed = parse_tdx_053e_quotes_with_names(
+                            &body,
+                            ts_ms,
+                            names_arc.as_deref(),
+                        )?;
+                        chunk_outputs.push((c_idx, parsed));
+                    }
+                    Ok::<(TcpStream, Vec<(usize, Vec<StockTickSnapshot>)>), ProviderError>((
+                        stream,
+                        chunk_outputs,
+                    ))
+                });
+            }
+
+            let mut healthy_streams = Vec::with_capacity(worker_count);
+            let mut all_chunks = Vec::new();
+            let mut first_err: Option<ProviderError> = None;
+
+            while let Some(joined) = join_set.join_next().await {
+                match joined {
+                    Ok(Ok((stream, mut vecs))) => {
+                        healthy_streams.push(stream);
+                        all_chunks.append(&mut vecs);
+                    }
+                    Ok(Err(e)) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                    Err(join_err) => {
+                        if first_err.is_none() {
+                            first_err = Some(ProviderError::Protocol {
+                                provider: "tdx_tcp",
+                                reason: format!("TDX worker join error: {join_err}"),
+                            });
+                        }
+                    }
+                }
+            }
+
+            self.checkin_streams(addr, healthy_streams).await;
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+
+            all_chunks.sort_unstable_by_key(|(idx, _)| *idx);
             let mut out = Vec::with_capacity(codes.len());
-            for (idx, chunk) in codes.chunks(TDX_MAX_BATCH_SIZE).enumerate() {
-                let req = build_tdx_053e_request(chunk, (idx as u32).saturating_add(3))?;
-                stream.write_all(&req).await?;
-                let body = read_tdx_response_frame(&mut stream).await?;
-                let mut parsed = parse_tdx_053e_quotes_with_names(&body, ts_ms, name_map)?;
-                out.append(&mut parsed);
+            for (_, mut batch) in all_chunks {
+                out.append(&mut batch);
+            }
+            if out.is_empty() {
+                return Err(ProviderError::UpstreamRejected {
+                    provider: "tdx_tcp",
+                    reason: format!("TDX node `{addr}` returned 0 quotes for {} codes", codes.len()),
+                });
             }
             Ok::<Vec<StockTickSnapshot>, ProviderError>(out)
         };
@@ -634,5 +780,103 @@ mod tests {
             .await
             .unwrap();
         assert!(latency >= 1);
+    }
+
+    #[tokio::test]
+    async fn setup_cmd3_persistent_pool_striping_and_empty_053e_guard_work() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let accepted_conns = Arc::new(AtomicUsize::new(0));
+        let return_empty_quotes = Arc::new(AtomicBool::new(false));
+
+        let conns_clone = Arc::clone(&accepted_conns);
+        let empty_clone = Arc::clone(&return_empty_quotes);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                conns_clone.fetch_add(1, Ordering::SeqCst);
+                let empty_flag = Arc::clone(&empty_clone);
+                tokio::spawn(async move {
+                    let ok_ack = {
+                        let mut r = Vec::from(TDX_RESPONSE_MAGIC);
+                        r.extend_from_slice(&[0x0c, 0x02, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 0xAA, 0x55]);
+                        r
+                    };
+                    // Must receive all 3 setup packets: Hello, Setup2, SetupCmd3 (0x0FDB)
+                    let mut p1 = [0u8; 13];
+                    sock.read_exact(&mut p1).await.unwrap();
+                    assert_eq!(p1, TDX_HELLO_PACKET);
+                    sock.write_all(&ok_ack).await.unwrap();
+
+                    let mut p2 = [0u8; 13];
+                    sock.read_exact(&mut p2).await.unwrap();
+                    assert_eq!(p2, TDX_SETUP_PACKET_2);
+                    sock.write_all(&ok_ack).await.unwrap();
+
+                    let mut p3 = [0u8; 42];
+                    sock.read_exact(&mut p3).await.unwrap();
+                    assert_eq!(p3, TDX_SETUP_PACKET_3);
+                    sock.write_all(&ok_ack).await.unwrap();
+
+                    // Loop serving 0x053E requests on the persistent connection
+                    loop {
+                        let mut hdr = [0u8; 10];
+                        if sock.read_exact(&mut hdr).await.is_err() {
+                            break;
+                        }
+                        let body_len = usize::from(u16::from_le_bytes([hdr[6], hdr[7]]));
+                        let mut req_body = vec![0u8; body_len];
+                        sock.read_exact(&mut req_body).await.unwrap();
+                        assert_eq!(&req_body[0..2], &[0x3e, 0x05]);
+                        let req_cnt = usize::from(u16::from_le_bytes([req_body[10], req_body[11]]));
+
+                        let mut payload = vec![0x00, 0x00];
+                        if empty_flag.load(Ordering::SeqCst) {
+                            payload.extend_from_slice(&0u16.to_le_bytes());
+                        } else {
+                            payload.extend_from_slice(&(req_cnt as u16).to_le_bytes());
+                            for i in 0..req_cnt {
+                                let off = 12 + i * 7;
+                                let mkt = req_body[off];
+                                let mut c6 = [0u8; 6];
+                                c6.copy_from_slice(&req_body[off + 1..off + 7]);
+                                append_mock_tdx_stock(
+                                    &mut payload, mkt, &c6, [1910, -174, -130, 0, -135, 10_000],
+                                    0x4B80_0000, [(0, 5_000); 5], true,
+                                );
+                            }
+                        }
+                        let mut frame = Vec::from(TDX_RESPONSE_MAGIC);
+                        frame.extend_from_slice(&[0x0c, 0x01, 0, 0, 0, 0, 0, 0]);
+                        let plen = payload.len() as u16;
+                        frame.extend_from_slice(&plen.to_le_bytes());
+                        frame.extend_from_slice(&plen.to_le_bytes());
+                        frame.extend_from_slice(&payload);
+                        sock.write_all(&frame).await.unwrap();
+                    }
+                });
+            }
+        });
+
+        let client = TdxQuoteClient::new(Duration::from_millis(2_000));
+        // 340 codes = 5 chunks of 80 -> striped across 4 pooled connections!
+        let codes: Vec<String> = (1..=340).map(|n| format!("{n:06}")).collect();
+        let snap1 = client.fetch_quotes_from_node(&addr, &codes, None, 1_732_932_303_000).await.unwrap();
+        assert_eq!(snap1.len(), 340);
+        assert_eq!(snap1[0].code, "000001");
+        assert_eq!(snap1[339].code, "000340");
+        assert_eq!(accepted_conns.load(Ordering::SeqCst), 4);
+
+        // Second sweep reuses the 4 persistent sockets (0 new handshakes!)
+        let snap2 = client.fetch_quotes_from_node(&addr, &codes, None, 1_732_932_303_500).await.unwrap();
+        assert_eq!(snap2.len(), 340);
+        assert_eq!(accepted_conns.load(Ordering::SeqCst), 4);
+
+        // Empty 0x053E payload triggers UpstreamRejected so ProviderCoordinator fails over
+        return_empty_quotes.store(true, Ordering::SeqCst);
+        let err = client.fetch_quotes_from_node(&addr, &codes[..10], None, 1_732_932_304_000).await.unwrap_err();
+        assert!(matches!(err, ProviderError::UpstreamRejected { provider: "tdx_tcp", .. }));
     }
 }

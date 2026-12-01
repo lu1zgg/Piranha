@@ -2,6 +2,7 @@
 //! concept enrichment) and built-in ~42-stock representative A-share seed dictionary.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::time::{Duration, Instant};
 
 use piranha_proto::{BoardType, StaticStockDictEntry};
@@ -9,7 +10,18 @@ use reqwest::header::{HeaderMap, HeaderValue, COOKIE, REFERER, USER_AGENT};
 use serde_json::Value;
 
 use crate::dictionary::{classify_board, normalize_stock_code};
-use crate::providers::ProviderError;
+use crate::providers::{
+    read_bounded_bytes, read_bounded_utf8, HTTP_CONNECT_TIMEOUT, MAX_HTTP_RESPONSE_BYTES,
+    ProviderError,
+};
+
+/// Eastmoney `clist/get` caps `data.diff` at 100 rows per page regardless of larger `pz`.
+pub const EASTMONEY_CLIST_PAGE_SIZE: usize = 100;
+
+/// Maximum pagination bound (`80 * 100 = 8,000` equities) for full A-share sweeps.
+pub const EASTMONEY_CLIST_MAX_PAGES: usize = 80;
+
+const EASTMONEY_CLIST_UT: &str = "bd1d9ddb04089700cf9c27f6f7426281";
 
 const BROWSER_UA: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -170,9 +182,10 @@ fn value_as_f64(val: Option<&Value>) -> Option<f64> {
     }
 }
 
-/// Parses an Eastmoney `clist/get` JSON page (`f12`=code, `f14`=name, `f21`=float_mkt_cap_yuan,
-/// `f100`=industry, `f102`=region, `f103`=concepts) into `StaticStockDictEntry` items.
-pub fn parse_eastmoney_clist_json(json_str: &str) -> Result<Vec<StaticStockDictEntry>, ProviderError> {
+/// Parses an Eastmoney `clist/get` JSON page, returning `(entries, raw_diff_len, total_opt)`.
+pub fn parse_eastmoney_clist_page(
+    json_str: &str,
+) -> Result<(Vec<StaticStockDictEntry>, usize, Option<usize>), ProviderError> {
     let root: Value = serde_json::from_str(json_str)?;
     let Some(data) = root.get("data") else {
         return Err(ProviderError::UpstreamRejected {
@@ -181,20 +194,26 @@ pub fn parse_eastmoney_clist_json(json_str: &str) -> Result<Vec<StaticStockDictE
         });
     };
     if data.is_null() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0, None));
     }
 
+    let total_opt = data
+        .get("total")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok())))
+        .map(|n| n as usize);
+
     let Some(diff) = data.get("diff") else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0, total_opt));
     };
 
     let rows: Vec<&Value> = match diff {
         Value::Array(arr) => arr.iter().collect(),
         Value::Object(map) => map.values().collect(),
-        _ => return Ok(Vec::new()),
+        _ => return Ok((Vec::new(), 0, total_opt)),
     };
+    let raw_diff_len = rows.len();
 
-    let mut out = Vec::with_capacity(rows.len());
+    let mut out = Vec::with_capacity(raw_diff_len);
     for item in rows {
         let Some(raw_code) = item.get("f12").and_then(Value::as_str) else {
             continue;
@@ -259,7 +278,34 @@ pub fn parse_eastmoney_clist_json(json_str: &str) -> Result<Vec<StaticStockDictE
         });
     }
 
-    Ok(out)
+    Ok((out, raw_diff_len, total_opt))
+}
+
+/// Parses an Eastmoney `clist/get` JSON page into `StaticStockDictEntry` items.
+pub fn parse_eastmoney_clist_json(json_str: &str) -> Result<Vec<StaticStockDictEntry>, ProviderError> {
+    parse_eastmoney_clist_page(json_str).map(|(entries, _, _)| entries)
+}
+
+/// Paginates `clist/get` pages (`pz = 100`), stopping ONLY when `raw_diff_len == 0`
+/// or `total_opt.is_some_and(|tot| page * 100 >= tot)`.
+pub async fn paginate_eastmoney_clist<F, Fut>(
+    max_pages: usize,
+    mut fetch_page: F,
+) -> Result<Vec<StaticStockDictEntry>, ProviderError>
+where
+    F: FnMut(usize, usize) -> Fut,
+    Fut: Future<Output = Result<String, ProviderError>>,
+{
+    let mut collected: Vec<StaticStockDictEntry> = Vec::with_capacity(5_600);
+    for page in 1..=max_pages.max(1) {
+        let text = fetch_page(page, EASTMONEY_CLIST_PAGE_SIZE).await?;
+        let (batch, raw_diff_len, total_opt) = parse_eastmoney_clist_page(&text)?;
+        collected.extend(batch);
+        if raw_diff_len == 0 || total_opt.is_some_and(|tot| page * EASTMONEY_CLIST_PAGE_SIZE >= tot) {
+            break;
+        }
+    }
+    Ok(collected)
 }
 
 /// Merges fresh upstream `StaticStockDictEntry` rows with `builtin_seed_dictionary()` enrichments
@@ -322,36 +368,35 @@ impl Default for StaticSyncClient {
 }
 
 impl StaticSyncClient {
-    /// Creates a `StaticSyncClient` with the specified per-page HTTP timeout.
+    /// Creates a `StaticSyncClient` with bounded connect (`1500ms`) and per-page timeouts.
     pub fn new(request_timeout: Duration) -> Self {
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static(BROWSER_UA));
         let client = reqwest::Client::builder()
             .default_headers(headers)
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
             .pool_max_idle_per_host(6)
             .timeout(request_timeout)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        Self {
-            client,
-            request_timeout,
-        }
+        Self { client, request_timeout }
     }
 
     /// Probes round-trip latency to Eastmoney `clist/get`.
     pub async fn measure_eastmoney_static_latency(&self) -> Result<u32, ProviderError> {
         let started = Instant::now();
-        let url = "https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=5&po=1&np=1&fltt=2&invt=2&fid=f3&fs=m:0+t:6,m:1+t:2&fields=f12,f14,f21,f100,f102,f103";
-        let text = self
+        let url = format!(
+            "https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=5&po=1&np=1&ut={EASTMONEY_CLIST_UT}&fltt=2&invt=2&fid=f3&fs=m:0+t:6,m:1+t:2&fields=f12,f14,f21,f100,f102,f103"
+        );
+        let resp = self
             .client
-            .get(url)
+            .get(&url)
             .header(REFERER, "https://quote.eastmoney.com/")
             .timeout(self.request_timeout)
             .send()
             .await?
-            .error_for_status()?
-            .text()
-            .await?;
+            .error_for_status()?;
+        let text = read_bounded_utf8(resp, MAX_HTTP_RESPONSE_BYTES).await?;
         let parsed = parse_eastmoney_clist_json(&text)?;
         if parsed.is_empty() {
             return Err(ProviderError::UpstreamRejected {
@@ -363,10 +408,7 @@ impl StaticSyncClient {
     }
 
     /// Probes optional Tonghuashun concept board endpoint (`q.10jqka.com.cn/gn/`).
-    pub async fn measure_ths_static_latency(
-        &self,
-        ths_cookie: Option<&str>,
-    ) -> Result<u32, ProviderError> {
+    pub async fn measure_ths_static_latency(&self, ths_cookie: Option<&str>) -> Result<u32, ProviderError> {
         let started = Instant::now();
         let mut req = self
             .client
@@ -377,7 +419,7 @@ impl StaticSyncClient {
             req = req.header(COOKIE, cookie.trim());
         }
         let resp = req.send().await?.error_for_status()?;
-        let bytes = resp.bytes().await?;
+        let bytes = read_bounded_bytes(resp, MAX_HTTP_RESPONSE_BYTES).await?;
         if bytes.len() < 64 {
             return Err(ProviderError::UpstreamRejected {
                 provider: "ths_static",
@@ -387,36 +429,30 @@ impl StaticSyncClient {
         Ok(started.elapsed().as_millis().max(1).min(u128::from(u32::MAX)) as u32)
     }
 
-    /// Synchronizes full-market A-share static dictionary across paginated Eastmoney `clist/get`
-    /// plus optional THS concept validation and built-in seed enrichment.
+    /// Synchronizes full-market A-share static dictionary across paginated Eastmoney `clist/get` (`pz=100`, up to 80 pages).
     pub async fn sync_full_market_static_dict(
         &self,
         ths_cookie: Option<&str>,
     ) -> Result<Vec<StaticStockDictEntry>, ProviderError> {
-        let page_size = 500usize;
-        let max_pages = 15usize;
-        let mut collected: Vec<StaticStockDictEntry> = Vec::with_capacity(5_600);
-
-        for page in 1..=max_pages {
-            let url = format!(
-                "https://push2.eastmoney.com/api/qt/clist/get?pn={page}&pz={page_size}&po=1&np=1&fltt=2&invt=2&fid=f12&fs=m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048&fields=f12,f14,f21,f100,f102,f103"
-            );
-            let resp = self
-                .client
-                .get(&url)
-                .header(REFERER, "https://quote.eastmoney.com/")
-                .timeout(self.request_timeout)
-                .send()
-                .await?
-                .error_for_status()?;
-            let text = resp.text().await?;
-            let batch = parse_eastmoney_clist_json(&text)?;
-            let batch_len = batch.len();
-            collected.extend(batch);
-            if batch_len < page_size / 2 {
-                break;
+        let client = self.client.clone();
+        let timeout = self.request_timeout;
+        let collected = paginate_eastmoney_clist(EASTMONEY_CLIST_MAX_PAGES, move |page, page_size| {
+            let client = client.clone();
+            async move {
+                let url = format!(
+                    "https://push2.eastmoney.com/api/qt/clist/get?pn={page}&pz={page_size}&po=1&np=1&ut={EASTMONEY_CLIST_UT}&fltt=2&invt=2&fid=f12&fs=m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048&fields=f12,f14,f21,f100,f102,f103"
+                );
+                let resp = client
+                    .get(&url)
+                    .header(REFERER, "https://quote.eastmoney.com/")
+                    .timeout(timeout)
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                read_bounded_utf8(resp, MAX_HTTP_RESPONSE_BYTES).await
             }
-        }
+        })
+        .await?;
 
         if collected.is_empty() {
             return Err(ProviderError::UpstreamRejected {
@@ -425,11 +461,9 @@ impl StaticSyncClient {
             });
         }
 
-        // Best-effort THS cookie warm-up check if configured
         if let Some(cookie) = ths_cookie.filter(|c| !c.trim().is_empty()) {
             let _ = self.measure_ths_static_latency(Some(cookie)).await;
         }
-
         Ok(merge_with_seed_dictionary(collected))
     }
 }
@@ -503,5 +537,34 @@ mod tests {
         assert_eq!(zhong.city, "南阳");
         assert!(zhong.concepts.contains(&"汽车光电".to_string()));
         assert!(zhong.concepts.contains(&"混合现实".to_string()));
+    }
+
+    #[tokio::test]
+    async fn clist_pagination_advances_across_multiple_100_row_pages_until_total() {
+        let total = 235usize;
+        let mut requested_pages = Vec::new();
+        let all = paginate_eastmoney_clist(EASTMONEY_CLIST_MAX_PAGES, |page, pz| {
+            requested_pages.push((page, pz));
+            async move {
+                let start = (page - 1) * 100;
+                let count = total.saturating_sub(start).min(100);
+                let mut rows = Vec::with_capacity(count);
+                for idx in 0..count {
+                    let num = start + idx + 1;
+                    rows.push(format!(
+                        r#"{{"f12":"{:06}","f14":"测试股{num}","f21":2500000000.0,"f100":"半导体","f102":"江苏板块","f103":"国产芯片"}}"#,
+                        num
+                    ));
+                }
+                Ok(format!(r#"{{"rc":0,"data":{{"total":{total},"diff":[{}]}}}}"#, rows.join(",")))
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(requested_pages, vec![(1, 100), (2, 100), (3, 100)]);
+        assert_eq!(all.len(), 235);
+        assert_eq!(all.first().unwrap().code, "000001");
+        assert_eq!(all.last().unwrap().code, "000235");
     }
 }
