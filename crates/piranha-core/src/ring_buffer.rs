@@ -124,6 +124,7 @@ impl SealAlertConfig {
 pub struct SealAlertFsm {
     pub in_seal_episode: bool,
     pub episode_peak_seal_yuan: f64,
+    pub floor_alert_fired: bool,
     pub last_alert_ts_ms: Option<i64>,
     pub broke_since_last_alert: bool,
     pub first_seal_ts_ms: Option<i64>,
@@ -358,17 +359,23 @@ impl TickRingBuffer {
         }
 
         let ms_of_day = shanghai_ms_of_day(slot.ts_ms);
-        let in_opening_auction_window = ms_of_day
-            .map(|m| (CALL_AUCTION_OPEN_MS..MORNING_OPEN_MS).contains(&m))
-            .unwrap_or(false);
-
-        if explicit_auction.is_some() || in_opening_auction_window {
-            self.update_call_auction(&slot, ms_of_day.unwrap_or(0), explicit_auction);
-        }
-
         let in_pre_match_auction = ms_of_day
             .map(|m| (CALL_AUCTION_OPEN_MS..CALL_AUCTION_MATCH_MS).contains(&m))
             .unwrap_or(false);
+        let in_match_pause = ms_of_day
+            .map(|m| (CALL_AUCTION_MATCH_MS..MORNING_OPEN_MS).contains(&m))
+            .unwrap_or(false);
+        let is_virtual_crossed_frame = slot.bid1_cents == slot.ask1_cents && slot.bid1_cents > 0;
+
+        if explicit_auction.is_some()
+            || in_pre_match_auction
+            || (in_match_pause && is_virtual_crossed_frame)
+        {
+            self.update_call_auction(&slot, ms_of_day.unwrap_or(0), explicit_auction);
+        } else if in_match_pause {
+            self.update_post_match_pause_auction(&slot, ms_of_day.unwrap_or(CALL_AUCTION_MATCH_MS));
+        }
+
         if in_pre_match_auction {
             return None;
         }
@@ -783,6 +790,56 @@ impl TickRingBuffer {
         }
     }
 
+    fn update_post_match_pause_auction(&mut self, slot: &CompactTickSlot, ms_of_day: i64) {
+        if self.auction_tracker.has_observation {
+            if self.auction_tracker.matched_yuan == 0.0
+                && slot.volume_lots > 0
+                && self.auction_tracker.match_price_cents > 0
+            {
+                self.auction_tracker.matched_yuan =
+                    f64::from(self.auction_tracker.match_price_cents) * (slot.volume_lots as f64);
+            }
+            return;
+        }
+
+        let match_price = if self.open_cents > 0 {
+            self.open_cents
+        } else {
+            slot.last_cents
+        };
+        if match_price == 0 {
+            return;
+        }
+
+        let matched_lots = slot.volume_lots;
+        let unmatched_bid_lots = if slot.bid1_cents == match_price {
+            slot.bid1_lots
+        } else {
+            0
+        };
+        let unmatched_ask_lots = if slot.ask1_cents == match_price {
+            slot.ask1_lots
+        } else {
+            0
+        };
+
+        let price_f64 = f64::from(match_price);
+        let matched_yuan = price_f64 * (matched_lots as f64);
+        let unmatched_bid_yuan = price_f64 * (unmatched_bid_lots as f64);
+        let unmatched_ask_yuan = price_f64 * (unmatched_ask_lots as f64);
+
+        let tr = &mut self.auction_tracker;
+        tr.has_observation = true;
+        tr.last_ts_ms = slot.ts_ms;
+        tr.last_ms_of_day = ms_of_day;
+        tr.match_price_cents = match_price;
+        tr.matched_yuan = matched_yuan;
+        tr.unmatched_bid_yuan = unmatched_bid_yuan;
+        tr.unmatched_ask_yuan = unmatched_ask_yuan;
+        tr.post_0920_first_unmatched_bid_yuan = Some(unmatched_bid_yuan);
+        tr.retention_after_0920_pct = if unmatched_bid_yuan > 0.0 { 100.0 } else { 0.0 };
+    }
+
     fn compute_3s_seal_change(&self, curr_ts_ms: i64, curr_seal_yuan: f64) -> (f32, f64) {
         let mut saw_prev_sealed = false;
         let mut anchor_seal = curr_seal_yuan;
@@ -827,6 +884,7 @@ impl TickRingBuffer {
             if self.seal_fsm.in_seal_episode {
                 self.seal_fsm.in_seal_episode = false;
                 self.seal_fsm.episode_peak_seal_yuan = 0.0;
+                self.seal_fsm.floor_alert_fired = false;
                 self.seal_fsm.open_count = self.seal_fsm.open_count.saturating_add(1);
                 if self.seal_fsm.last_alert_ts_ms.is_some() {
                     self.seal_fsm.broke_since_last_alert = true;
@@ -847,6 +905,10 @@ impl TickRingBuffer {
             self.seal_fsm.episode_peak_seal_yuan = seal_amount_yuan;
         }
 
+        if seal_amount_yuan >= self.seal_cfg.seal_min_safe_yuan {
+            self.seal_fsm.floor_alert_fired = false;
+        }
+
         // If stock previously broke board and re-sealed strongly above 3000万, clear debounce cooldown
         if self.seal_fsm.broke_since_last_alert
             && self.seal_fsm.episode_peak_seal_yuan >= SEAL_EPISODE_PEAK_MIN_YUAN
@@ -864,10 +926,15 @@ impl TickRingBuffer {
         let drop_threshold_pct = self.seal_cfg.normalized_drop_pct();
 
         let triggered_by_3s = withdraw_3s_pct <= -drop_threshold_pct;
-        let triggered_by_floor = seal_amount_yuan < self.seal_cfg.seal_min_safe_yuan;
+        let below_safe_floor = seal_amount_yuan < self.seal_cfg.seal_min_safe_yuan;
+        let triggered_by_floor = below_safe_floor && !self.seal_fsm.floor_alert_fired;
 
         if !triggered_by_3s && !triggered_by_floor {
             return None;
+        }
+
+        if below_safe_floor {
+            self.seal_fsm.floor_alert_fired = true;
         }
 
         let cooldown_elapsed = self
@@ -918,8 +985,11 @@ impl TickRingBuffer {
 
 #[inline]
 fn is_slot_sealed(slot: &CompactTickSlot, limit_up_cents: Option<u32>) -> bool {
-    limit_up_cents.is_some()
-        && limit_up_cents == Some(slot.last_cents)
+    let Some(limit_up) = limit_up_cents else {
+        return false;
+    };
+    slot.last_cents == limit_up
+        && (slot.bid1_cents == limit_up || slot.bid1_cents == 0)
         && slot.ask1_lots == 0
         && slot.bid1_lots > 0
 }
@@ -1579,5 +1649,280 @@ mod tests {
         ));
         let d2_auction = buf.call_auction_row().unwrap();
         assert_eq!(d2_auction.signal_tag, "竞价抢筹");
+    }
+
+    #[test]
+    fn post_match_0925_uncrossed_book_preserves_rush_and_weak_to_strong_signals() {
+        let t = |h, m, s| shanghai_ts_ms(2026, 12, 1, h, m, s, 0).unwrap();
+
+        // 1. "竞价抢筹" at 09:24:55 must survive 09:25:05 uncrossed continuous book (bid1 < ask1)
+        let mut rush_buf =
+            TickRingBuffer::new("002189", "中光学", BoardType::Main10, false, 1736, 50.1);
+        rush_buf.push_tick(&make_tick(
+            "002189",
+            "中光学",
+            BoardType::Main10,
+            t(9, 19, 55),
+            1736,
+            1880,
+            1880,
+            0.0,
+            FiveLevelBook {
+                bid_prices_cents: [1880, 0, 0, 0, 0],
+                bid_vols_lots: [5_000, 9_000, 0, 0, 0],
+                ask_prices_cents: [1880, 0, 0, 0, 0],
+                ask_vols_lots: [5_000, 0, 0, 0, 0],
+            },
+        ));
+        rush_buf.push_tick(&make_tick(
+            "002189",
+            "中光学",
+            BoardType::Main10,
+            t(9, 24, 55),
+            1736,
+            1890,
+            1890,
+            0.0,
+            FiveLevelBook {
+                bid_prices_cents: [1890, 0, 0, 0, 0],
+                bid_vols_lots: [6_500, 12_000, 0, 0, 0], // unmatched bid = 22.68M, ask = 0
+                ask_prices_cents: [1890, 0, 0, 0, 0],
+                ask_vols_lots: [6_500, 0, 0, 0, 0],
+            },
+        ));
+        assert_eq!(rush_buf.call_auction_row().unwrap().signal_tag, "竞价抢筹");
+
+        // At 09:25:05 Level-1 switches to uncrossed continuous book (bid1 = 1889 < ask1 = 1891, ask2 > 0)
+        rush_buf.push_tick(&make_tick(
+            "002189",
+            "中光学",
+            BoardType::Main10,
+            t(9, 25, 5),
+            1736,
+            1890,
+            1890,
+            12_285_000.0,
+            FiveLevelBook {
+                bid_prices_cents: [1889, 1888, 1887, 0, 0],
+                bid_vols_lots: [1_200, 800, 500, 0, 0],
+                ask_prices_cents: [1891, 1892, 1893, 0, 0],
+                ask_vols_lots: [900, 3_500, 2_000, 0, 0],
+            },
+        ));
+        let rush_after_0925 = rush_buf.call_auction_row().unwrap();
+        assert_eq!(rush_after_0925.signal_tag, "竞价抢筹");
+        assert_eq!(rush_after_0925.match_price_cents, 1890);
+        assert_eq!(rush_after_0925.unmatched_bid_yuan, 1890.0 * 12_000.0);
+        assert_eq!(rush_after_0925.unmatched_ask_yuan, 0.0);
+
+        // 2. "弱转强" at 09:24:50 (one-sided pre-match bid with matched_yuan == 0) survives 09:25:05
+        //    uncrossed continuous book and backfills matched_yuan from slot.volume_lots!
+        let mut wts_buf =
+            TickRingBuffer::new("600150", "中国船舶", BoardType::Main10, false, 1000, 120.0);
+        wts_buf.set_prev_was_weak(true);
+        wts_buf.push_tick(&make_tick(
+            "600150",
+            "中国船舶",
+            BoardType::Main10,
+            t(9, 24, 50),
+            1000,
+            1045,
+            1045,
+            0.0,
+            FiveLevelBook {
+                bid_prices_cents: [1045, 0, 0, 0, 0],
+                bid_vols_lots: [5_000, 0, 0, 0, 0], // one-sided bid -> matched_yuan = 0, unmatched_bid = 5.225M
+                ask_prices_cents: [0, 0, 0, 0, 0],
+                ask_vols_lots: [0, 0, 0, 0, 0],
+            },
+        ));
+        assert_eq!(wts_buf.call_auction_row().unwrap().signal_tag, "弱转强");
+        assert_eq!(wts_buf.call_auction_row().unwrap().matched_yuan, 0.0);
+
+        let mut post_match_tick = make_tick(
+            "600150",
+            "中国船舶",
+            BoardType::Main10,
+            t(9, 25, 5),
+            1000,
+            1045,
+            1045,
+            8_360_000.0,
+            FiveLevelBook {
+                bid_prices_cents: [1044, 1043, 0, 0, 0],
+                bid_vols_lots: [1_100, 900, 0, 0, 0],
+                ask_prices_cents: [1046, 1047, 0, 0, 0],
+                ask_vols_lots: [1_400, 1_800, 0, 0, 0],
+            },
+        );
+        post_match_tick.volume_lots = 8_000;
+        wts_buf.push_tick(&post_match_tick);
+        let wts_after_0925 = wts_buf.call_auction_row().unwrap();
+        assert_eq!(wts_after_0925.signal_tag, "弱转强");
+        assert_eq!(wts_after_0925.unmatched_bid_yuan, 1045.0 * 5_000.0);
+        assert_eq!(wts_after_0925.matched_yuan, 1045.0 * 8_000.0);
+
+        // 3. Cold-start at 09:26:00 with no prior 09:15–09:25 ticks uses volume_lots and exact match_price book levels
+        let mut cold_nuke =
+            TickRingBuffer::new("002500", "山西证券", BoardType::Main10, false, 1000, 80.0);
+        let mut cold_tick = make_tick(
+            "002500",
+            "山西证券",
+            BoardType::Main10,
+            t(9, 26, 0),
+            1000,
+            900,
+            900,
+            1_800_000.0,
+            FiveLevelBook {
+                bid_prices_cents: [0, 0, 0, 0, 0],
+                bid_vols_lots: [0, 0, 0, 0, 0],
+                ask_prices_cents: [900, 901, 0, 0, 0],
+                ask_vols_lots: [15_000, 2_000, 0, 0, 0], // 13.5M residual ask at limit_down 900
+            },
+        );
+        cold_tick.volume_lots = 2_000;
+        cold_nuke.push_tick(&cold_tick);
+        let cold_row = cold_nuke.call_auction_row().unwrap();
+        assert_eq!(cold_row.signal_tag, "核按钮");
+        assert_eq!(cold_row.matched_yuan, 900.0 * 2_000.0);
+        assert_eq!(cold_row.unmatched_ask_yuan, 900.0 * 15_000.0);
+    }
+
+    #[test]
+    fn edge_triggered_safe_floor_does_not_refire_stationary_seal_and_rejects_below_limit_bid1() {
+        let mut buf =
+            TickRingBuffer::new("600760", "中航沈飞", BoardType::Main10, false, 1818, 80.0);
+        let base_ts = shanghai_ts_ms(2026, 12, 1, 10, 30, 0, 0).unwrap();
+
+        // 1. Lower-price bid1 (1998 < limit_up 2000) when last_cents == 2000 & ask1_lots == 0 must NOT count as sealed!
+        buf.push_tick(&make_tick(
+            "600760",
+            "中航沈飞",
+            BoardType::Main10,
+            base_ts,
+            1818,
+            1900,
+            2000,
+            80_000_000.0,
+            FiveLevelBook {
+                bid_prices_cents: [1998, 1997, 0, 0, 0],
+                bid_vols_lots: [50_000, 2_000, 0, 0, 0],
+                ask_prices_cents: [0, 0, 0, 0, 0],
+                ask_vols_lots: [0, 0, 0, 0, 0],
+            },
+        ));
+        assert!(
+            !buf.seal_metrics().is_sealed,
+            "bid1_cents < limit_up_cents must never be misclassified as a limit-up seal"
+        );
+
+        // 2. Genuine seal at 32M, erodes to 19M (< 20M floor) -> fires once, then stays silent while stationary!
+        let sealed_book = |bid1_lots: u64| FiveLevelBook {
+            bid_prices_cents: [2000, 1999, 0, 0, 0],
+            bid_vols_lots: [bid1_lots, 1_000, 0, 0, 0],
+            ask_prices_cents: [0, 0, 0, 0, 0],
+            ask_vols_lots: [0, 0, 0, 0, 0],
+        };
+
+        assert!(buf
+            .push_tick(&make_tick(
+                "600760",
+                "中航沈飞",
+                BoardType::Main10,
+                base_ts + 1_000,
+                1818,
+                1900,
+                2000,
+                85_000_000.0,
+                sealed_book(16_000), // 32M
+            ))
+            .is_none());
+        assert!(buf
+            .push_tick(&make_tick(
+                "600760",
+                "中航沈飞",
+                BoardType::Main10,
+                base_ts + 5_000,
+                1818,
+                1900,
+                2000,
+                90_000_000.0,
+                sealed_book(12_000), // 24M (-25%)
+            ))
+            .is_none());
+        let first_floor_alert = buf.push_tick(&make_tick(
+            "600760",
+            "中航沈飞",
+            BoardType::Main10,
+            base_ts + 10_000,
+            1818,
+            1900,
+            2000,
+            92_000_000.0,
+            sealed_book(9_500), // 19M (< 20M floor, -20.8% 3s) -> fires once!
+        ));
+        assert!(first_floor_alert.is_some());
+
+        // Stationary 19M seal past 60s, 120s, and 180s cooldown marks MUST NOT re-fire false alerts!
+        for dt_ms in [72_000_i64, 75_000, 135_000, 196_000] {
+            let repeat = buf.push_tick(&make_tick(
+                "600760",
+                "中航沈飞",
+                BoardType::Main10,
+                base_ts + dt_ms,
+                1818,
+                1900,
+                2000,
+                95_000_000.0,
+                sealed_book(9_500), // still 19M
+            ));
+            assert!(
+                repeat.is_none(),
+                "stationary 19M seal must not re-fire floor alert at +{}ms",
+                dt_ms
+            );
+        }
+
+        // Genuine new 3s cliff-drop from 19M -> 9M (-52.6%) at +198s DOES fire via triggered_by_3s!
+        let cliff_alert = buf.push_tick(&make_tick(
+            "600760",
+            "中航沈飞",
+            BoardType::Main10,
+            base_ts + 198_000,
+            1818,
+            1900,
+            2000,
+            96_000_000.0,
+            sealed_book(4_500), // 9M (-52.6% in 2s)
+        ));
+        assert!(cliff_alert.is_some());
+
+        // Recovery >= 20M (24M) re-arms floor_alert_fired so a subsequent slow drop to 18M after cooldown fires again!
+        assert!(buf
+            .push_tick(&make_tick(
+                "600760",
+                "中航沈飞",
+                BoardType::Main10,
+                base_ts + 260_000,
+                1818,
+                1900,
+                2000,
+                100_000_000.0,
+                sealed_book(12_000), // 24M >= 20M re-arms floor
+            ))
+            .is_none());
+        let rearmed_floor_alert = buf.push_tick(&make_tick(
+            "600760",
+            "中航沈飞",
+            BoardType::Main10,
+            base_ts + 265_000,
+            1818,
+            1900,
+            2000,
+            102_000_000.0,
+            sealed_book(9_000), // 18M (< 20M, -25% in 5s) -> fires via re-armed floor!
+        ));
+        assert!(rearmed_floor_alert.is_some());
     }
 }

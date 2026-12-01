@@ -173,13 +173,10 @@ impl TagInterner {
         Ok(id)
     }
 
-    /// Interns a non-empty tag string, saturating to the last slot only if `u16::MAX` were ever reached.
-    pub fn intern_with_filter(&mut self, raw: &str, filter: &StopwordFilter) -> TagId {
-        match self.try_intern_with_filter(raw, filter) {
-            Ok(id) => id,
-            Err(DictionaryError::EmptyTag) => 0,
-            Err(DictionaryError::TagCapacityExceeded { .. }) => u16::MAX - 1,
-        }
+    /// Interns a non-empty tag string, returning `None` if empty or if `u16` capacity is exhausted.
+    #[inline]
+    pub fn intern_with_filter(&mut self, raw: &str, filter: &StopwordFilter) -> Option<TagId> {
+        self.try_intern_with_filter(raw, filter).ok()
     }
 
     /// Looks up the `TagId` of an already-interned string without inserting.
@@ -464,23 +461,28 @@ impl StockDictionary {
 }
 
 /// Normalizes an A-share stock code by stripping optional exchange prefixes/suffixes (`sz002189`, `002189.SZ` -> `002189`).
+///
+/// Validates ASCII prefixes/suffixes via `&[u8]` prior to slicing `&str` so arbitrary multibyte UTF-8
+/// inputs (e.g. `"中光学"` or `"002189中a"`) never panic on non-character boundaries.
 pub fn normalize_stock_code(raw: &str) -> &str {
     let mut s = raw.trim();
-    if s.len() >= 8 {
-        let prefix = &s[..2];
-        if (prefix.eq_ignore_ascii_case("sh")
-            || prefix.eq_ignore_ascii_case("sz")
-            || prefix.eq_ignore_ascii_case("bj"))
-            && s.as_bytes()[2].is_ascii_digit()
+    let bytes = s.as_bytes();
+    if bytes.len() >= 8 {
+        let prefix = &bytes[..2];
+        if (prefix.eq_ignore_ascii_case(b"sh")
+            || prefix.eq_ignore_ascii_case(b"sz")
+            || prefix.eq_ignore_ascii_case(b"bj"))
+            && bytes[2].is_ascii_digit()
         {
             s = &s[2..];
         }
     }
-    if s.len() >= 9 {
-        let tail = &s[s.len() - 3..];
-        if tail.eq_ignore_ascii_case(".sh")
-            || tail.eq_ignore_ascii_case(".sz")
-            || tail.eq_ignore_ascii_case(".bj")
+    let bytes = s.as_bytes();
+    if bytes.len() >= 9 {
+        let tail = &bytes[bytes.len() - 3..];
+        if tail.eq_ignore_ascii_case(b".sh")
+            || tail.eq_ignore_ascii_case(b".sz")
+            || tail.eq_ignore_ascii_case(b".bj")
         {
             s = &s[..s.len() - 3];
         }
@@ -515,7 +517,7 @@ pub fn classify_board(code: &str, name: &str, is_unlimited_new: bool) -> (BoardT
 
 /// Computes `(limit_up_cents, limit_down_cents)` using exact integer-cent half-up rounding:
 /// `limit_up = (prev_close_cents * (100 + pct) + 50) / 100`,
-/// `limit_down = (prev_close_cents * (100 - pct) + 50) / 100`.
+/// `limit_down = (prev_close_cents * (100 - pct) + 50) / 100`, saturating at `u32::MAX`.
 #[inline]
 pub fn calc_limit_prices_cents(prev_close_cents: u32, board: BoardType) -> Option<(u32, u32)> {
     if prev_close_cents == 0 {
@@ -523,20 +525,21 @@ pub fn calc_limit_prices_cents(prev_close_cents: u32, board: BoardType) -> Optio
     }
     let pct = u64::from(board.limit_ratio_pct()?);
     let base = u64::from(prev_close_cents);
-    let limit_up = ((base * (100 + pct) + 50) / 100) as u32;
-    let limit_down = ((base * (100 - pct) + 50) / 100) as u32;
+    let limit_up = ((base * (100 + pct) + 50) / 100).min(u64::from(u32::MAX)) as u32;
+    let limit_down = ((base * (100 - pct) + 50) / 100).min(u64::from(u32::MAX)) as u32;
     Some((limit_up, limit_down))
 }
 
-/// Computes the 2% / 10-tick continuous-auction order price cage `(max_buy_cents, min_sell_cents)`.
+/// Computes the 2% / 10-tick continuous-auction order price cage `(max_buy_cents, min_sell_cents)`,
+/// saturating at `u32::MAX`.
 #[inline]
 pub fn calc_price_cage_cents(ref_cents: u32) -> (u32, u32) {
     if ref_cents == 0 {
         return (0, 0);
     }
     let base = u64::from(ref_cents);
-    let pct_up = ((base * 102 + 50) / 100) as u32;
-    let pct_down = ((base * 98 + 50) / 100) as u32;
+    let pct_up = ((base * 102 + 50) / 100).min(u64::from(u32::MAX)) as u32;
+    let pct_down = ((base * 98 + 50) / 100).min(u64::from(u32::MAX)) as u32;
     let max_buy = pct_up.max(ref_cents.saturating_add(10));
     let min_sell = pct_down.min(ref_cents.saturating_sub(10));
     (max_buy, min_sell)
@@ -833,5 +836,50 @@ mod tests {
         assert!(dict.is_tag_noise(id_jianshe));
         let id_xing = dict.interner().lookup("星").unwrap();
         assert!(dict.is_tag_noise(id_xing));
+    }
+
+    #[test]
+    fn normalize_stock_code_multibyte_utf8_safety_and_interner_u32_saturation() {
+        // Multibyte UTF-8 strings (9+ bytes with non-ASCII char boundaries at index 2 and len-3) must NEVER panic!
+        assert_eq!(normalize_stock_code("中光学"), "中光学");
+        assert_eq!(normalize_stock_code("002189中a"), "002189中a");
+        assert_eq!(normalize_stock_code("sz中光学"), "sz中光学");
+        assert_eq!(normalize_stock_code("中光学.SZ"), "中光学");
+        assert_eq!(normalize_stock_code("SH600518.SH"), "600518");
+
+        let mut dict = StockDictionary::new();
+        dict.upsert_static_entry(StaticStockDictEntry {
+            code: "002189".to_string(),
+            name: "中光学".to_string(),
+            board: BoardType::Main10,
+            is_st: false,
+            industry_l1: "电子".to_string(),
+            industry_l2: "光学光电子".to_string(),
+            industry_l3: "光学元件".to_string(),
+            concepts: vec!["军工".to_string()],
+            province: "河南".to_string(),
+            city: "南阳".to_string(),
+            float_mkt_cap_yi: 50.1,
+        });
+        assert!(dict.get("中光学").is_none());
+        assert!(dict.get("002189中a").is_none());
+        assert!(dict.get("sz002189.SZ").is_some());
+
+        // TagInterner::intern_with_filter returns None on empty/whitespace instead of aliasing TagId(0)
+        let filter = StopwordFilter::default();
+        let mut interner = TagInterner::new();
+        let id0 = interner.intern_with_filter("兵装重组", &filter);
+        assert_eq!(id0, Some(0));
+        assert_eq!(interner.intern_with_filter("", &filter), None);
+        assert_eq!(interner.intern_with_filter("   ", &filter), None);
+
+        // Extreme u32::MAX saturation in calc_limit_prices_cents and calc_price_cage_cents
+        let (up_max, down_max) = calc_limit_prices_cents(u32::MAX, BoardType::Bse30).unwrap();
+        assert_eq!(up_max, u32::MAX);
+        assert!(down_max < u32::MAX && down_max > 0);
+
+        let (cage_buy_max, cage_sell_max) = calc_price_cage_cents(u32::MAX);
+        assert_eq!(cage_buy_max, u32::MAX);
+        assert!(cage_sell_max < u32::MAX && cage_sell_max > 0);
     }
 }
