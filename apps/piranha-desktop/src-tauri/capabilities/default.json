@@ -1,0 +1,17 @@
+{
+  "identifier": "default",
+  "description": "Default workstation and MiniHUD window capabilities for Piranha",
+  "windows": [
+    "main",
+    "mini-hud"
+  ],
+  "permissions": [
+    "core:default",
+    "core:window:allow-set-always-on-top",
+    "core:window:allow-start-dragging",
+    "core:window:allow-close",
+    "core:window:allow-show",
+    "core:window:allow-set-focus",
+    "core:event:default"
+  ]
+}

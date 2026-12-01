@@ -1,0 +1,39 @@
+[workspace]
+
+[package]
+name = "piranha-desktop"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Piranha A-share short-term trading workstation Tauri v2 desktop Rust host"
+
+[lib]
+name = "piranha_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "piranha-desktop"
+path = "src/main.rs"
+
+[dependencies]
+piranha-proto = { path = "../../../crates/piranha-proto" }
+piranha-core = { path = "../../../crates/piranha-core" }
+tauri = { version = "2", features = [] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.42", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
+thiserror = "2.0"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+] }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dev-dependencies]
+piranha-server = { path = "../../../crates/piranha-server" }

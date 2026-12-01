@@ -2,6 +2,7 @@
 **/target/
 **/node_modules/
 **/dist/
+apps/piranha-desktop/src-tauri/gen/schemas/
 .DS_Store
 *.db
 *.db-wal
