@@ -282,12 +282,14 @@ fn parse_tdx_053e_quotes_internal(
         });
     }
 
-    let allowed_set: Option<HashSet<String>> = requested_codes.map(|req| {
+    let allowed_set: Option<HashSet<(u8, String)>> = requested_codes.map(|req| {
         req.iter()
             .map(|c| normalize_stock_code(c).to_string())
             .filter(|c| c.len() == 6 && c.bytes().all(|b| b.is_ascii_digit()))
+            .map(|c| (tdx_market_id(&c), c))
             .collect()
     });
+    let mut seen_symbols: HashSet<(u8, String)> = HashSet::with_capacity(count);
 
     let mut pos: usize = 4;
     let mut out = Vec::with_capacity(count);
@@ -299,7 +301,7 @@ fn parse_tdx_053e_quotes_internal(
                 reason: format!("truncated 0x053E stock header at index {idx}"),
             });
         }
-        let _market = payload[pos];
+        let market = payload[pos];
         let code_slice = &payload[pos + 1..pos + 7];
         if code_slice.len() != 6 || !code_slice.iter().all(u8::is_ascii_digit) {
             return Err(ProviderError::Protocol {
@@ -311,6 +313,16 @@ fn parse_tdx_053e_quotes_internal(
             provider: "tdx_tcp",
             reason: format!("non-ASCII stock code at index {idx}"),
         })?;
+        // R2: Validate TDX market byte matches canonical market ID for this 6-digit symbol!
+        let expected_market = tdx_market_id(code_str);
+        if market != expected_market {
+            return Err(ProviderError::Protocol {
+                provider: "tdx_tcp",
+                reason: format!(
+                    "mismatched TDX market {market} for `{code_str}` (expected {expected_market})"
+                ),
+            });
+        }
         // Skip 2-byte active1 field
         pos += 9;
 
@@ -408,12 +420,20 @@ fn parse_tdx_053e_quotes_internal(
             });
         }
         if let Some(ref allowed) = allowed_set {
-            if !allowed.contains(&clean_code) {
+            if !allowed.contains(&(market, clean_code.clone())) {
                 return Err(ProviderError::Protocol {
                     provider: "tdx_tcp",
-                    reason: format!("unsolicited stock code `{clean_code}` not in requested batch"),
+                    reason: format!(
+                        "unsolicited stock `(market={market}, code={clean_code})` not in requested batch"
+                    ),
                 });
             }
+        }
+        if !seen_symbols.insert((market, clean_code.clone())) {
+            return Err(ProviderError::Protocol {
+                provider: "tdx_tcp",
+                reason: format!("duplicate stock `(market={market}, code={clean_code})` in 0x053E batch"),
+            });
         }
         let name = name_map
             .and_then(|m| m.get(&clean_code))

@@ -116,6 +116,12 @@ pub enum CloudClientError {
     #[error("PRNH X25519 握手失败: {0}")]
     HandshakeFailed(String),
 
+    #[error("未固定服务端 Ed25519 身份指纹（目标 {addr}，探测指纹 sha256:{observed_fingerprint}）：已中止发送登录凭据，请先核验并固定指纹后再登录")]
+    UnpinnedServerIdentity {
+        addr: String,
+        observed_fingerprint: String,
+    },
+
     #[error("云端鉴权被拒绝 ({code:?}): {message}")]
     AuthRejected {
         code: AuthErrorCode,
@@ -171,6 +177,7 @@ struct SharedClientState {
     next_req_id: AtomicU64,
     latency_ms: AtomicU32,
     has_measured_rtt: AtomicBool,
+    last_ping_ts_ms: AtomicI64,
     last_alive_ms: AtomicI64,
     connected: AtomicBool,
     shutdown_tx: watch::Sender<bool>,
@@ -216,9 +223,78 @@ impl CloudClient {
         Self::connect_with_options(config, CloudClientOptions::default()).await
     }
 
-    /// Connects to `piranha-server`, runs the unencrypted `"PRNH"` X25519 handshake,
-    /// authenticates via encrypted `ClientEnvelope::Login`, and spawns dedicated
-    /// reader, writer, and heartbeat tasks.
+    /// Probes the target server's authenticated Ed25519 identity SHA-256 fingerprint via the
+    /// `"PRNH"` X25519 + Ed25519 handshake WITHOUT transmitting any administrator credentials (`N1`).
+    pub async fn probe_server_fingerprint(
+        addr: &str,
+        options: CloudClientOptions,
+    ) -> Result<String, CloudClientError> {
+        let trimmed = addr.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(CloudClientError::InvalidConfig(
+                "云端服务器地址不能为空".to_string(),
+            ));
+        }
+
+        let mut stream =
+            tokio::time::timeout(options.connect_timeout, TcpStream::connect(&trimmed))
+                .await
+                .map_err(|_| CloudClientError::ConnectFailed {
+                    addr: trimmed.clone(),
+                    reason: "TCP 连接超时".to_string(),
+                })?
+                .map_err(|e| CloudClientError::ConnectFailed {
+                    addr: trimmed.clone(),
+                    reason: e.to_string(),
+                })?;
+        let _ = stream.set_nodelay(true);
+
+        let (_, server_identity_pub) =
+            tokio::time::timeout(options.handshake_timeout, async {
+                let (client_hs, hello) = ClientHandshake::new();
+                let hello_bytes = encode_handshake_packet(&hello);
+                stream
+                    .write_all(&hello_bytes)
+                    .await
+                    .map_err(|e| CloudClientError::HandshakeFailed(e.to_string()))?;
+                stream
+                    .flush()
+                    .await
+                    .map_err(|e| CloudClientError::HandshakeFailed(e.to_string()))?;
+
+                let mut header8 = [0u8; HANDSHAKE_HEADER_LEN];
+                stream
+                    .read_exact(&mut header8)
+                    .await
+                    .map_err(|e| CloudClientError::HandshakeFailed(e.to_string()))?;
+                let (kind, payload_len) = decode_handshake_header(&header8)
+                    .map_err(|e| CloudClientError::HandshakeFailed(e.to_string()))?;
+                if kind != HandshakePacketKind::ServerChallenge {
+                    return Err(CloudClientError::HandshakeFailed(format!(
+                        "expected ServerChallenge, got {kind:?}"
+                    )));
+                }
+                let mut payload = vec![0u8; payload_len];
+                stream
+                    .read_exact(&mut payload)
+                    .await
+                    .map_err(|e| CloudClientError::HandshakeFailed(e.to_string()))?;
+                let challenge = decode_handshake_payload(kind, &payload)
+                    .map_err(|e| CloudClientError::HandshakeFailed(e.to_string()))?;
+                client_hs
+                    .complete_with_fingerprint(&challenge, None)
+                    .map_err(|e| CloudClientError::HandshakeFailed(e.to_string()))
+            })
+            .await
+            .map_err(|_| CloudClientError::HandshakeFailed("握手超时".to_string()))??;
+
+        let _ = stream.shutdown().await;
+        Ok(server_fingerprint_hex(&server_identity_pub))
+    }
+
+    /// Connects to `piranha-server`, runs the authenticated `"PRNH"` X25519 + Ed25519 handshake,
+    /// requires a verified pinned server fingerprint BEFORE transmitting `ClientEnvelope::Login`
+    /// (`N1`), and spawns dedicated reader, writer, and heartbeat tasks.
     pub async fn connect_with_options(
         config: CloudConnectionConfig,
         options: CloudClientOptions,
@@ -307,6 +383,17 @@ impl CloudClient {
             .map_err(|_| CloudClientError::HandshakeFailed("握手超时".to_string()))??;
 
         let verified_fingerprint = server_fingerprint_hex(&server_identity_pub);
+        // N1: NEVER transmit Login credentials to an unpinned endpoint! If no expected fingerprint
+        // was explicitly supplied or previously pinned, abort BEFORE sending Login and surface the
+        // observed fingerprint for human / out-of-band approval.
+        if expected_fp.is_none() {
+            let _ = stream.shutdown().await;
+            return Err(CloudClientError::UnpinnedServerIdentity {
+                addr,
+                observed_fingerprint: verified_fingerprint,
+            });
+        }
+
         let (tx_cipher, rx_cipher) = session_cipher.split();
         let (mut reader, mut writer) = stream.into_split();
         let mut tx_seq: u64 = 1;
@@ -355,7 +442,7 @@ impl CloudClient {
         };
 
         let now_ms = now_epoch_ms();
-        let initial_rtt = (now_ms - login_started_ms).clamp(1, 5_000) as u32;
+        let initial_rtt = now_ms.saturating_sub(login_started_ms).clamp(1, 5_000) as u32;
         let (outbound_tx, outbound_rx) = mpsc::channel(OUTBOUND_QUEUE_CAP);
         let (radar_tx, _) = broadcast::channel(RADAR_BROADCAST_CAP);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -370,6 +457,7 @@ impl CloudClient {
             next_req_id: AtomicU64::new(0),
             latency_ms: AtomicU32::new(initial_rtt),
             has_measured_rtt: AtomicBool::new(false),
+            last_ping_ts_ms: AtomicI64::new(0),
             last_alive_ms: AtomicI64::new(now_ms),
             connected: AtomicBool::new(true),
             shutdown_tx,
@@ -685,9 +773,17 @@ async fn run_reader_task(
 
         match envelope {
             ServerEnvelope::Pong { client_ts_ms, .. } => {
-                let rtt = (now_ms - client_ts_ms).clamp(1, 60_000) as u32;
-                state.latency_ms.store(rtt, Ordering::Relaxed);
-                state.has_measured_rtt.store(true, Ordering::Relaxed);
+                // N8: Validate echoed ping timestamp against last sent Ping and use checked_sub!
+                let expected_ping = state.last_ping_ts_ms.load(Ordering::Relaxed);
+                if expected_ping > 0 && client_ts_ms == expected_ping {
+                    if let Some(delta_ms) = now_ms.checked_sub(client_ts_ms) {
+                        if delta_ms >= 0 {
+                            let rtt = delta_ms.clamp(1, 60_000) as u32;
+                            state.latency_ms.store(rtt, Ordering::Relaxed);
+                            state.has_measured_rtt.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
             }
             ServerEnvelope::RadarPush(mut frame) => {
                 if state.has_measured_rtt.load(Ordering::Relaxed) {
@@ -789,8 +885,10 @@ async fn run_heartbeat_task(
                 }
             }
             _ = ticker.tick() => {
+                let ts = now_epoch_ms();
+                state.last_ping_ts_ms.store(ts, Ordering::Relaxed);
                 let ping = ClientEnvelope::Ping {
-                    client_ts_ms: now_epoch_ms(),
+                    client_ts_ms: ts,
                 };
                 if state.outbound_tx.try_send(ping).is_err() && !state.connected.load(Ordering::SeqCst) {
                     break;

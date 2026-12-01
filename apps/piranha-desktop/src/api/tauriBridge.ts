@@ -50,6 +50,14 @@ export async function setRunMode(mode: RunMode): Promise<ConnectionStatusSnapsho
   return mockBackend.setRunMode(mode);
 }
 
+export async function probeServerFingerprint(addr: string): Promise<string> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return invoke<string>('probe_server_fingerprint', { addr });
+  }
+  return 'mock_ed25519_fingerprint_0123456789abcdef0123456789abcdef01234567';
+}
+
 export async function connectCloud(
   config: CloudConnectionConfig,
 ): Promise<ConnectionStatusSnapshot> {

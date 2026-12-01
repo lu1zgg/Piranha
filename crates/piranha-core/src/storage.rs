@@ -37,8 +37,17 @@ pub const MAX_REPLAY_IMPORT_FRAMES: usize = 20_000;
 /// Maximum cumulative inflated inner-frame bytes across a single replay day import (`512 MiB`).
 pub const MAX_REPLAY_IMPORT_INFLATED_BYTES: usize = 512 * 1024 * 1024;
 
-/// Maximum stock entries allowed in a static dictionary Zstd import (`10,000`).
-pub const MAX_STATIC_DICT_IMPORT_STOCKS: usize = 10_000;
+/// Maximum stock entries allowed in a static dictionary import (`6,500`, matching global `MAX_TRACKED_BUFFERS`).
+pub const MAX_STATIC_DICT_IMPORT_STOCKS: usize = 6_500;
+
+/// Maximum decompressed size for static dictionary Zstd blobs (`32 MiB`, `M6`).
+const MAX_STATIC_DICT_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum concepts retained per static stock entry (`M6`).
+const MAX_STATIC_CONCEPTS_PER_ENTRY: usize = 64;
+
+/// Maximum characters retained for static string fields (`M6`).
+const MAX_STATIC_FIELD_CHARS: usize = 128;
 
 /// Maximum compressed output size for `export_replay_day_zstd` (`12 MiB`) so exports fit safely
 /// within the `16 MiB` PRNH wire frame ceiling without exhausting VPS RAM.
@@ -161,29 +170,108 @@ impl CoreStorage {
     }
 
     /// Persists the static stock dictionary in a single atomic transaction and updates sync metadata.
+    ///
+    /// Enforces global stock cardinality (`<= MAX_STATIC_DICT_IMPORT_STOCKS`), 6-digit ASCII stock
+    /// codes, deduplication, and per-entry string/concept budgets before touching SQLite (`R2`/`M6`).
     pub fn save_static_dict(
         &self,
         entries: &[StaticStockDictEntry],
         date: &str,
         time: &str,
     ) -> StorageResult<StaticDictStatus> {
+        if entries.len() > MAX_STATIC_DICT_IMPORT_STOCKS {
+            return Err(StorageError::InvalidArchiveFormat {
+                reason: format!(
+                    "static dict exceeded max stocks ({} > {MAX_STATIC_DICT_IMPORT_STOCKS})",
+                    entries.len()
+                ),
+            });
+        }
+
         let mut encoded_rows: Vec<(String, Vec<u8>)> = Vec::with_capacity(entries.len());
+        let mut seen_codes: HashSet<String> = HashSet::with_capacity(entries.len());
         let mut industries = HashSet::new();
         let mut concepts = HashSet::new();
 
         for entry in entries {
-            let mut normalized = entry.clone();
-            normalized.code = normalize_stock_code(&entry.code).to_string();
-            if normalized.code.is_empty() {
+            let norm_code = normalize_stock_code(&entry.code).to_string();
+            if norm_code.len() != 6 || !norm_code.bytes().all(|b| b.is_ascii_digit()) {
                 continue;
             }
-            if !normalized.industry_l3.trim().is_empty() {
-                industries.insert(normalized.industry_l3.trim().to_string());
+            if !seen_codes.insert(norm_code.clone()) {
+                continue;
             }
-            for c in &normalized.concepts {
-                if !c.trim().is_empty() {
-                    concepts.insert(c.trim().to_string());
+
+            let mut normalized = entry.clone();
+            normalized.code = norm_code;
+            normalized.name = normalized
+                .name
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(64)
+                .collect();
+            normalized.industry_l1 = normalized
+                .industry_l1
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_STATIC_FIELD_CHARS)
+                .collect();
+            normalized.industry_l2 = normalized
+                .industry_l2
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_STATIC_FIELD_CHARS)
+                .collect();
+            normalized.industry_l3 = normalized
+                .industry_l3
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_STATIC_FIELD_CHARS)
+                .collect();
+            normalized.province = normalized
+                .province
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(64)
+                .collect();
+            normalized.city = normalized
+                .city
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(64)
+                .collect();
+            if !normalized.float_mkt_cap_yi.is_finite() || normalized.float_mkt_cap_yi < 0.0 {
+                normalized.float_mkt_cap_yi = 0.0;
+            }
+            let mut clean_concepts = Vec::with_capacity(
+                normalized.concepts.len().min(MAX_STATIC_CONCEPTS_PER_ENTRY),
+            );
+            let mut seen_entry_concepts = HashSet::new();
+            for raw_c in &normalized.concepts {
+                let c: String = raw_c
+                    .trim()
+                    .chars()
+                    .filter(|ch| !ch.is_control())
+                    .take(MAX_STATIC_FIELD_CHARS)
+                    .collect();
+                if !c.is_empty() && seen_entry_concepts.insert(c.clone()) {
+                    concepts.insert(c.clone());
+                    clean_concepts.push(c);
+                    if clean_concepts.len() >= MAX_STATIC_CONCEPTS_PER_ENTRY {
+                        break;
+                    }
                 }
+            }
+            normalized.concepts = clean_concepts;
+
+            if !normalized.industry_l3.is_empty() {
+                industries.insert(normalized.industry_l3.clone());
             }
             let blob = encode_zstd(&normalized, DEFAULT_ZSTD_LEVEL)?;
             encoded_rows.push((normalized.code, blob));
@@ -279,8 +367,8 @@ impl CoreStorage {
         encode_zstd(&entries, DEFAULT_ZSTD_LEVEL)
     }
 
-    /// Imports a Zstd-compressed MsgPack `Vec<StaticStockDictEntry>` blob (capped at `10,000` stocks)
-    /// and updates sync timestamps.
+    /// Imports a Zstd-compressed MsgPack `Vec<StaticStockDictEntry>` blob (capped at `6,500` stocks
+    /// and `32 MiB` inflated payload) and updates sync timestamps (`R2`/`M6`).
     pub fn import_static_dict_zstd(
         &self,
         zstd_blob: &[u8],
@@ -288,7 +376,7 @@ impl CoreStorage {
         time: &str,
     ) -> StorageResult<usize> {
         let entries: Vec<StaticStockDictEntry> =
-            decode_zstd(zstd_blob, MAX_BULK_DECOMPRESSED_BYTES)?;
+            decode_zstd(zstd_blob, MAX_STATIC_DICT_DECOMPRESSED_BYTES)?;
         if entries.len() > MAX_STATIC_DICT_IMPORT_STOCKS {
             return Err(StorageError::InvalidArchiveFormat {
                 reason: format!(
@@ -541,112 +629,108 @@ impl CoreStorage {
             });
         }
 
-        let mut conn = self.lock_conn()?;
-        let tx = conn.transaction()?;
-        let mut imported_count = 0usize;
+        // M6: Stage & validate all decoded frames and verify outer Zstd EOF/checksum OUTSIDE
+        // the live SQLite connection mutex so concurrent market/auth operations never block.
+        let mut staged_rows: Vec<(String, i64, Vec<u8>)> = Vec::new();
         let mut total_inner_inflated_bytes = 0usize;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT OR REPLACE INTO replay_frames (trading_date, ts_ms, frame_zstd) VALUES (?1, ?2, ?3);",
-            )?;
 
-            loop {
-                if reader.limit() == 0 {
-                    return Err(StorageError::DecompressedSizeExceeded {
-                        max_bytes: MAX_BULK_DECOMPRESSED_BYTES,
-                    });
-                }
-
-                let mut tag = [0u8; 1];
-                reader.read_exact(&mut tag)?;
-                if tag[0] == 0 {
-                    break;
-                }
-                if tag[0] != 1 {
-                    return Err(StorageError::InvalidArchiveFormat {
-                        reason: format!("unexpected record tag {}", tag[0]),
-                    });
-                }
-                if imported_count >= MAX_REPLAY_IMPORT_FRAMES {
-                    return Err(StorageError::InvalidArchiveFormat {
-                        reason: format!(
-                            "replay archive exceeded max frames ({MAX_REPLAY_IMPORT_FRAMES})"
-                        ),
-                    });
-                }
-
-                let mut date_len_buf = [0u8; 2];
-                reader.read_exact(&mut date_len_buf)?;
-                let date_len = usize::from(u16::from_le_bytes(date_len_buf));
-                if date_len == 0 || date_len > 32 {
-                    return Err(StorageError::InvalidArchiveFormat {
-                        reason: format!("invalid trading_date length {date_len}"),
-                    });
-                }
-                let mut date_bytes = vec![0u8; date_len];
-                reader.read_exact(&mut date_bytes)?;
-                let trading_date =
-                    std::str::from_utf8(&date_bytes).map_err(|_| StorageError::InvalidArchiveFormat {
-                        reason: "non-utf8 trading_date".to_string(),
-                    })?;
-
-                let mut ts_buf = [0u8; 8];
-                reader.read_exact(&mut ts_buf)?;
-                let ts_ms = i64::from_le_bytes(ts_buf);
-
-                let mut blob_len_buf = [0u8; 4];
-                reader.read_exact(&mut blob_len_buf)?;
-                let blob_len = u32::from_le_bytes(blob_len_buf) as usize;
-                if blob_len == 0 || blob_len > MAX_SINGLE_COMPRESSED_BYTES {
-                    return Err(StorageError::InvalidArchiveFormat {
-                        reason: format!("invalid frame_zstd length {blob_len}"),
-                    });
-                }
-                if (blob_len as u64) > reader.limit() {
-                    return Err(StorageError::DecompressedSizeExceeded {
-                        max_bytes: MAX_BULK_DECOMPRESSED_BYTES,
-                    });
-                }
-
-                let mut frame_zstd = vec![0u8; blob_len];
-                reader.read_exact(&mut frame_zstd)?;
-
-                // Enforce both per-frame cap (`32 MiB`) and cumulative inner-frame inflated cap (`512 MiB`)
-                let remaining_inner = MAX_REPLAY_IMPORT_INFLATED_BYTES
-                    .saturating_sub(total_inner_inflated_bytes);
-                let per_frame_cap = MAX_SINGLE_DECOMPRESSED_BYTES.min(remaining_inner);
-                let (validated, inflated_len): (RadarFrame, usize) =
-                    decode_zstd_with_len(&frame_zstd, per_frame_cap).map_err(|err| match err {
-                        StorageError::DecompressedSizeExceeded { .. }
-                            if remaining_inner < MAX_SINGLE_DECOMPRESSED_BYTES =>
-                        {
-                            StorageError::DecompressedSizeExceeded {
-                                max_bytes: MAX_REPLAY_IMPORT_INFLATED_BYTES,
-                            }
-                        }
-                        other => other,
-                    })?;
-                total_inner_inflated_bytes = total_inner_inflated_bytes.saturating_add(inflated_len);
-                if total_inner_inflated_bytes > MAX_REPLAY_IMPORT_INFLATED_BYTES {
-                    return Err(StorageError::DecompressedSizeExceeded {
-                        max_bytes: MAX_REPLAY_IMPORT_INFLATED_BYTES,
-                    });
-                }
-
-                if validated.trading_date.trim() != trading_date.trim() || validated.ts_ms != ts_ms
-                {
-                    return Err(StorageError::InvalidArchiveFormat {
-                        reason: "frame header metadata mismatch".to_string(),
-                    });
-                }
-                drop(validated);
-
-                stmt.execute(params![trading_date.trim(), ts_ms, frame_zstd])?;
-                imported_count += 1;
+        loop {
+            if reader.limit() == 0 {
+                return Err(StorageError::DecompressedSizeExceeded {
+                    max_bytes: MAX_BULK_DECOMPRESSED_BYTES,
+                });
             }
+
+            let mut tag = [0u8; 1];
+            reader.read_exact(&mut tag)?;
+            if tag[0] == 0 {
+                break;
+            }
+            if tag[0] != 1 {
+                return Err(StorageError::InvalidArchiveFormat {
+                    reason: format!("unexpected record tag {}", tag[0]),
+                });
+            }
+            if staged_rows.len() >= MAX_REPLAY_IMPORT_FRAMES {
+                return Err(StorageError::InvalidArchiveFormat {
+                    reason: format!(
+                        "replay archive exceeded max frames ({MAX_REPLAY_IMPORT_FRAMES})"
+                    ),
+                });
+            }
+
+            let mut date_len_buf = [0u8; 2];
+            reader.read_exact(&mut date_len_buf)?;
+            let date_len = usize::from(u16::from_le_bytes(date_len_buf));
+            if date_len == 0 || date_len > 32 {
+                return Err(StorageError::InvalidArchiveFormat {
+                    reason: format!("invalid trading_date length {date_len}"),
+                });
+            }
+            let mut date_bytes = vec![0u8; date_len];
+            reader.read_exact(&mut date_bytes)?;
+            let trading_date = std::str::from_utf8(&date_bytes)
+                .map_err(|_| StorageError::InvalidArchiveFormat {
+                    reason: "non-utf8 trading_date".to_string(),
+                })?
+                .trim()
+                .to_string();
+
+            let mut ts_buf = [0u8; 8];
+            reader.read_exact(&mut ts_buf)?;
+            let ts_ms = i64::from_le_bytes(ts_buf);
+
+            let mut blob_len_buf = [0u8; 4];
+            reader.read_exact(&mut blob_len_buf)?;
+            let blob_len = u32::from_le_bytes(blob_len_buf) as usize;
+            if blob_len == 0 || blob_len > MAX_SINGLE_COMPRESSED_BYTES {
+                return Err(StorageError::InvalidArchiveFormat {
+                    reason: format!("invalid frame_zstd length {blob_len}"),
+                });
+            }
+            if (blob_len as u64) > reader.limit() {
+                return Err(StorageError::DecompressedSizeExceeded {
+                    max_bytes: MAX_BULK_DECOMPRESSED_BYTES,
+                });
+            }
+
+            let mut frame_zstd = vec![0u8; blob_len];
+            reader.read_exact(&mut frame_zstd)?;
+
+            // Enforce both per-frame cap (`32 MiB`) and cumulative inner-frame inflated cap (`512 MiB`)
+            let remaining_inner =
+                MAX_REPLAY_IMPORT_INFLATED_BYTES.saturating_sub(total_inner_inflated_bytes);
+            let per_frame_cap = MAX_SINGLE_DECOMPRESSED_BYTES.min(remaining_inner);
+            let (validated, inflated_len): (RadarFrame, usize) =
+                decode_zstd_with_len(&frame_zstd, per_frame_cap).map_err(|err| match err {
+                    StorageError::DecompressedSizeExceeded { .. }
+                        if remaining_inner < MAX_SINGLE_DECOMPRESSED_BYTES =>
+                    {
+                        StorageError::DecompressedSizeExceeded {
+                            max_bytes: MAX_REPLAY_IMPORT_INFLATED_BYTES,
+                        }
+                    }
+                    other => other,
+                })?;
+            total_inner_inflated_bytes = total_inner_inflated_bytes.saturating_add(inflated_len);
+            if total_inner_inflated_bytes > MAX_REPLAY_IMPORT_INFLATED_BYTES {
+                return Err(StorageError::DecompressedSizeExceeded {
+                    max_bytes: MAX_REPLAY_IMPORT_INFLATED_BYTES,
+                });
+            }
+
+            if validated.trading_date.trim() != trading_date || validated.ts_ms != ts_ms {
+                return Err(StorageError::InvalidArchiveFormat {
+                    reason: "frame header metadata mismatch".to_string(),
+                });
+            }
+            drop(validated);
+
+            staged_rows.push((trading_date, ts_ms, frame_zstd));
         }
 
-        // L4: Verify the outer Zstd stream reaches clean EOF with zero trailing bytes and valid checksum.
+        // L4: Verify the outer Zstd stream reaches clean EOF with zero trailing bytes and valid checksum
+        // BEFORE acquiring the SQLite connection lock.
         let mut outer_decoder = reader.into_inner();
         let mut trailing = [0u8; 1];
         let extra = outer_decoder.read(&mut trailing)?;
@@ -656,6 +740,17 @@ impl CoreStorage {
             });
         }
 
+        let imported_count = staged_rows.len();
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO replay_frames (trading_date, ts_ms, frame_zstd) VALUES (?1, ?2, ?3);",
+            )?;
+            for (trading_date, ts_ms, frame_zstd) in &staged_rows {
+                stmt.execute(params![trading_date, ts_ms, frame_zstd])?;
+            }
+        }
         tx.commit()?;
         Ok(imported_count)
     }

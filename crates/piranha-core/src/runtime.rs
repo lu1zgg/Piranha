@@ -112,7 +112,8 @@ impl CoreEngineRuntime {
         }
 
         let mut dict = StockDictionary::with_strategy(&strategy);
-        for entry in entries {
+        // R2: Enforce global MAX_TRACKED_BUFFERS ceiling across startup dictionary & buffer creation!
+        for entry in entries.into_iter().take(MAX_TRACKED_BUFFERS) {
             dict.upsert_static_entry(entry);
         }
 
@@ -120,8 +121,12 @@ impl CoreEngineRuntime {
         let mut gene_memory = GeneMemoryEngine::from_records(history_records);
         let seal_cfg = SealAlertConfig::from_strategy(&strategy);
 
-        let mut buffers: HashMap<String, TickRingBuffer> = HashMap::with_capacity(dict.len());
+        let mut buffers: HashMap<String, TickRingBuffer> =
+            HashMap::with_capacity(dict.len().min(MAX_TRACKED_BUFFERS));
         for (code, profile) in dict.iter() {
+            if buffers.len() >= MAX_TRACKED_BUFFERS {
+                break;
+            }
             gene_memory.set_stock_board(code, profile.board);
             let mut buf = TickRingBuffer::from_profile(profile);
             buf.update_seal_config(seal_cfg);
@@ -309,8 +314,8 @@ impl CoreEngineRuntime {
                     let _ = guard.dict.set_prev_close_cents(&norm, tick.prev_close_cents);
                 }
                 if !guard.buffers.contains_key(&norm) {
-                    let in_dict = guard.dict.get(&norm).is_some();
-                    if !in_dict && guard.buffers.len() >= MAX_TRACKED_BUFFERS {
+                    // R2: Unconditional global buffer ceiling across ALL tick ingestion paths!
+                    if guard.buffers.len() >= MAX_TRACKED_BUFFERS {
                         continue;
                     }
                     let mut buf = guard.dict.get(&norm).map_or_else(
@@ -365,21 +370,60 @@ impl CoreEngineRuntime {
     fn apply_static_entries(&self, entries: &[StaticStockDictEntry], status: StaticDictStatus, now_ms: i64) {
         let mut guard = self.write_state();
         let seal_cfg = SealAlertConfig::from_strategy(&guard.strategy);
-        for entry in entries.iter().cloned() {
-            let prof = guard.dict.upsert_static_entry(entry).clone();
+        // R2: Replace dictionary atomically, enforce global MAX_TRACKED_BUFFERS ceiling, and prune
+        // obsolete buffers so repeated disjoint static syncs / uploads can NEVER grow RAM unboundedly.
+        let mut fresh_dict = StockDictionary::with_strategy(&guard.strategy);
+        let mut fresh_buffers: HashMap<String, TickRingBuffer> =
+            HashMap::with_capacity(entries.len().min(MAX_TRACKED_BUFFERS));
+
+        for entry in entries.iter().take(MAX_TRACKED_BUFFERS).cloned() {
+            let norm = normalize_stock_code(&entry.code);
+            if norm.len() != 6 || !norm.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if fresh_buffers.len() >= MAX_TRACKED_BUFFERS {
+                break;
+            }
+            let prof = fresh_dict.upsert_static_entry(entry).clone();
             guard.gene_memory.set_stock_board(&prof.code, prof.board);
-            if let Some(buf) = guard.buffers.get_mut(&prof.code) {
-                buf.set_float_mkt_cap_yi(prof.float_mkt_cap_yi);
+            if let Some(mut existing_buf) = guard.buffers.remove(&prof.code) {
+                existing_buf.set_float_mkt_cap_yi(prof.float_mkt_cap_yi);
+                existing_buf.update_seal_config(seal_cfg);
+                fresh_buffers.insert(prof.code.clone(), existing_buf);
             } else {
                 let mut buf = TickRingBuffer::from_profile(&prof);
                 buf.update_seal_config(seal_cfg);
-                buf.set_prev_was_weak(guard.gene_memory.yesterday_cohort().is_prev_was_weak(&prof.code));
-                guard.buffers.insert(prof.code.clone(), buf);
+                buf.set_prev_was_weak(
+                    guard
+                        .gene_memory
+                        .yesterday_cohort()
+                        .is_prev_was_weak(&prof.code),
+                );
+                fresh_buffers.insert(prof.code.clone(), buf);
             }
         }
+
+        // Re-bind intraday reasons for active pool stocks still present in the replaced dictionary.
+        let active_pool_reasons: Vec<(String, String)> = guard
+            .pool_meta
+            .iter()
+            .filter(|(c, m)| fresh_dict.get(c).is_some() && !m.reasons.is_empty())
+            .map(|(c, m)| (c.clone(), m.reasons.join("+")))
+            .collect();
+        for (code, plus_reasons) in active_pool_reasons {
+            fresh_dict.bind_intraday_reasons_plus(&code, &plus_reasons);
+        }
+
+        guard.dict = fresh_dict;
+        guard.buffers = fresh_buffers;
         guard.dict_status = status;
         let dict_len = guard.dict.len();
-        push_audit_log(&mut guard.recent_logs, now_ms, "INFO", format!("静态基因库已更新，当前共 {dict_len} 只标的"));
+        push_audit_log(
+            &mut guard.recent_logs,
+            now_ms,
+            "INFO",
+            format!("静态基因库已更新（覆盖裁剪），当前共 {dict_len} 只标的"),
+        );
     }
 
     fn snapshot_codes_and_names(&self) -> (Vec<String>, HashMap<String, String>, Option<String>) {

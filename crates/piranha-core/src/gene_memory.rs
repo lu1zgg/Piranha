@@ -329,15 +329,50 @@ struct DailyReturnSample {
     index_mult: f64,
 }
 
+/// Clamps untrusted daily benchmark index % change to a finite plausible range `[-50%, +50%]` (`N4`).
+#[inline]
+fn sanitize_index_change_pct(pct: f32) -> f64 {
+    if pct.is_finite() {
+        f64::from(pct).clamp(-50.0, 50.0)
+    } else {
+        0.0
+    }
+}
+
+/// Clamps daily stock/index multiplicative ratios to finite plausible range `[0.01, 20.0]` (`N4`).
+#[inline]
+fn sanitize_daily_mult(raw: f64) -> f64 {
+    if raw.is_finite() && raw > 0.0 {
+        raw.clamp(0.01, 20.0)
+    } else {
+        1.0
+    }
+}
+
+/// Converts an `f64` percentage into a strictly finite clamped `f32` (`[-100_000.0, 100_000.0]`)
+/// so JSON/IPC never serializes `null` for `NaN`/`Infinity` (`N4`).
+#[inline]
+fn clamp_finite_pct_f32(val: f64) -> f32 {
+    if val.is_finite() {
+        val.clamp(-100_000.0, 100_000.0) as f32
+    } else if val.is_sign_positive() {
+        100_000.0
+    } else if val.is_sign_negative() {
+        -100_000.0
+    } else {
+        0.0
+    }
+}
+
 impl DailyReturnSample {
     #[inline]
     fn from_record(rec: &DailyStockHistoryRecord) -> Self {
         let stock_mult = if rec.prev_close_cents > 0 && rec.close_cents > 0 {
-            f64::from(rec.close_cents) / f64::from(rec.prev_close_cents)
+            sanitize_daily_mult(f64::from(rec.close_cents) / f64::from(rec.prev_close_cents))
         } else {
             1.0
         };
-        let index_mult = (1.0 + f64::from(rec.index_change_pct) / 100.0).max(0.01);
+        let index_mult = sanitize_daily_mult(1.0 + sanitize_index_change_pct(rec.index_change_pct) / 100.0);
         Self {
             stock_mult,
             index_mult,
@@ -346,9 +381,14 @@ impl DailyReturnSample {
 
     #[inline]
     fn from_pct(stock_pct: f32, index_pct: f32) -> Self {
+        let safe_stock = if stock_pct.is_finite() {
+            f64::from(stock_pct).clamp(-99.0, 1_900.0)
+        } else {
+            0.0
+        };
         Self {
-            stock_mult: (1.0 + f64::from(stock_pct) / 100.0).max(0.01),
-            index_mult: (1.0 + f64::from(index_pct) / 100.0).max(0.01),
+            stock_mult: sanitize_daily_mult(1.0 + safe_stock / 100.0),
+            index_mult: sanitize_daily_mult(1.0 + sanitize_index_change_pct(index_pct) / 100.0),
         }
     }
 }
@@ -764,13 +804,18 @@ impl RegulatoryHeadroomMetrics {
 
 #[inline]
 fn ceil_price_cents(raw_cents: f64) -> u32 {
-    if !raw_cents.is_finite() || raw_cents <= 1.0 {
+    // N4: Never map `+Infinity` or `NaN` to `1` cent! Treat unreachable/out-of-range trigger
+    // prices as `u32::MAX`, and only map finite `<= 1.0` (or `-Infinity`) to `1` cent.
+    if raw_cents.is_nan() || (raw_cents.is_infinite() && raw_cents.is_sign_positive()) {
+        return u32::MAX;
+    }
+    if raw_cents <= 1.0 {
         return 1;
     }
     // Subtract 1e-9 before ceiling to suppress IEEE-754 representation noise on exact integers
     // (e.g., 2000.0000000000002 -> 2000) while strictly ceiling genuine fractional cents.
     let ceiled = (raw_cents - 1e-9).ceil();
-    if ceiled >= f64::from(u32::MAX) {
+    if !ceiled.is_finite() || ceiled >= f64::from(u32::MAX) {
         u32::MAX
     } else if ceiled <= 1.0 {
         1
@@ -792,7 +837,7 @@ fn eval_cumulative_window(
     today_index_mult: f64,
 ) -> (f64, f64, u32) {
     let prev_f = f64::from(prev_close_cents);
-    let today_stock_mult = f64::from(last_cents) / prev_f;
+    let today_stock_mult = sanitize_daily_mult(f64::from(last_cents) / prev_f);
     let max_hist_days = hist.len().min(max_window_days.saturating_sub(1));
 
     let mut stock_mult_hist = 1.0_f64;
@@ -804,31 +849,48 @@ fn eval_cumulative_window(
     for k in 0..=max_hist_days {
         if k > 0 {
             let s = hist[hist.len() - k];
-            stock_mult_hist *= s.stock_mult;
-            idx_mult_hist *= s.index_mult;
+            let next_stock = stock_mult_hist * sanitize_daily_mult(s.stock_mult);
+            let next_idx = idx_mult_hist * sanitize_daily_mult(s.index_mult);
+            stock_mult_hist = if next_stock.is_finite() {
+                next_stock.clamp(1e-9, 1e12)
+            } else {
+                1e12
+            };
+            idx_mult_hist = if next_idx.is_finite() {
+                next_idx.clamp(1e-9, 1e12)
+            } else {
+                1e12
+            };
         }
         let idx_cum_with_today = idx_mult_hist * today_index_mult - 1.0;
         let dev_pct =
             (stock_mult_hist * today_stock_mult - 1.0) * 100.0 - idx_cum_with_today * 100.0;
-        if dev_pct > worst_dev_pct {
+        if dev_pct.is_finite() && dev_pct > worst_dev_pct {
             worst_dev_pct = dev_pct;
         }
 
         if stock_mult_hist > 1e-9 {
             let numerator = 1.0 + threshold_pct / 100.0 + idx_cum_with_today;
-            let p_trigger = if numerator <= 0.0 {
+            let p_trigger = if !numerator.is_finite() {
+                f64::INFINITY
+            } else if numerator <= 0.0 {
                 1.0
             } else {
                 prev_f * numerator / stock_mult_hist
             };
-            if p_trigger < best_p_trigger {
+            if p_trigger.is_finite() && p_trigger < best_p_trigger {
                 best_p_trigger = p_trigger;
             }
         }
     }
 
+    let safe_worst_dev = if worst_dev_pct.is_finite() {
+        worst_dev_pct.clamp(-100_000.0, 100_000.0)
+    } else {
+        0.0
+    };
     let trigger_cents = ceil_price_cents(best_p_trigger);
-    (worst_dev_pct, best_p_trigger, trigger_cents)
+    (safe_worst_dev, best_p_trigger, trigger_cents)
 }
 
 fn evaluate_regulatory_metrics_from_history(
@@ -872,7 +934,8 @@ fn evaluate_regulatory_metrics_from_history(
         };
     }
 
-    let today_index_mult = (1.0 + f64::from(intraday_index_change_pct) / 100.0).max(0.01);
+    let today_index_mult =
+        sanitize_daily_mult(1.0 + sanitize_index_change_pct(intraday_index_change_pct) / 100.0);
     let hist_29_start = recent_returns.len().saturating_sub(29);
     let hist_29 = &recent_returns[hist_29_start..];
 
@@ -973,16 +1036,16 @@ fn evaluate_regulatory_metrics_from_history(
     };
 
     RegulatoryHeadroomMetrics {
-        dev_10d_pct: dev_10d_pct as f32,
+        dev_10d_pct: clamp_finite_pct_f32(dev_10d_pct),
         threshold_10d_pct: thresholds.severe_10d_pct as f32,
-        dev_30d_pct: dev_30d_pct as f32,
+        dev_30d_pct: clamp_finite_pct_f32(dev_30d_pct),
         threshold_30d_pct: thresholds.severe_30d_pct as f32,
         abnormal_count_10d: live_abnormal_count_10d,
         abnormal_count_limit: thresholds.abnormal_count_limit,
         bottleneck_kind,
         trigger_price_cents,
-        headroom_from_last_pct: headroom_from_last_pct as f32,
-        headroom_from_prev_close_pct: headroom_from_prev_close_pct as f32,
+        headroom_from_last_pct: clamp_finite_pct_f32(headroom_from_last_pct),
+        headroom_from_prev_close_pct: clamp_finite_pct_f32(headroom_from_prev_close_pct),
         triggers_if_limit_up_today,
         risk_level,
     }
@@ -1660,5 +1723,71 @@ mod tests {
         assert_eq!(row.bottleneck_rule, "30日+200%偏离");
         assert!(row.triggers_if_limit_up_today); // 2850 * 1.10 = 3135 >= 3000
         assert_eq!(row.risk_level, RegulatoryRiskLevel::LimitUpTriggers);
+    }
+
+    #[test]
+    fn regulatory_headroom_boundary_inputs_always_produce_finite_outputs() {
+        // N4: NaN, +/-Infinity, zero, and u32::MAX prices across all statutory boards must NEVER
+        // leak non-finite f32 values or map +Infinity trigger prices to 1 cent!
+        assert_eq!(ceil_price_cents(f64::INFINITY), u32::MAX);
+        assert_eq!(ceil_price_cents(f64::NAN), u32::MAX);
+        assert_eq!(ceil_price_cents(f64::NEG_INFINITY), 1);
+        assert_eq!(ceil_price_cents(0.5), 1);
+
+        let mut extreme_records = Vec::new();
+        for idx in 1..=12u32 {
+            let idx_pct = if idx % 3 == 0 {
+                f32::NAN
+            } else if idx % 3 == 1 {
+                f32::INFINITY
+            } else {
+                f32::NEG_INFINITY
+            };
+            extreme_records.push(make_rec(
+                &format!("2026-10-{idx:02}"),
+                "300999",
+                1,
+                1,
+                u32::MAX,
+                idx_pct,
+                true,
+                true,
+                idx as u8,
+                false,
+            ));
+        }
+        let engine = GeneMemoryEngine::from_records(extreme_records);
+        for board in [
+            BoardType::Main10,
+            BoardType::ChiNext20,
+            BoardType::Star20,
+            BoardType::Bse30,
+        ] {
+            for (prev, last, idx_pct) in [
+                (0, 100, 0.0),
+                (100, 0, 0.0),
+                (1, u32::MAX, f32::NAN),
+                (u32::MAX, u32::MAX, f32::INFINITY),
+                (1000, 1100, f32::NEG_INFINITY),
+            ] {
+                let row = engine.evaluate_regulatory_headroom(
+                    "300999",
+                    "极端测试",
+                    board,
+                    false,
+                    prev,
+                    last,
+                    0.0,
+                    1,
+                    idx_pct,
+                    "测试".to_string(),
+                    vec![],
+                );
+                assert!(row.dev_10d_pct.is_finite());
+                assert!(row.dev_30d_pct.is_finite());
+                assert!(row.headroom_from_last_pct.is_finite());
+                assert!(row.headroom_from_prev_close_pct.is_finite());
+            }
+        }
     }
 }

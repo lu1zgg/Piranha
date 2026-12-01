@@ -533,6 +533,7 @@ export function regulatoryRiskLabel(level: RegulatoryRiskLevel): string {
 }
 
 export function formatYuan(yuan: number): string {
+  if (!Number.isFinite(yuan)) return '--';
   const abs = Math.abs(yuan);
   if (abs >= 1e8) {
     return `${(yuan / 1e8).toFixed(2)}亿`;
@@ -544,10 +545,12 @@ export function formatYuan(yuan: number): string {
 }
 
 export function formatPriceCents(cents: number): string {
+  if (!Number.isFinite(cents) || cents <= 0 || cents >= 4_294_967_295) return '--';
   return (cents / 100).toFixed(2);
 }
 
 export function formatSignedPct(pct: number, digits = 2): string {
+  if (!Number.isFinite(pct)) return '--';
   const sign = pct > 0 ? '+' : '';
   return `${sign}${pct.toFixed(digits)}%`;
 }

@@ -124,7 +124,8 @@ pub fn parse_tencent_quote_line(line: &str, ts_ms: i64) -> Option<(StockTickSnap
         return None;
     }
 
-    let fields: Vec<&str> = inner.split('~').collect();
+    // R3: Bound field collection so adversarial lines with millions of `~` cannot allocate huge Vecs.
+    let fields: Vec<&str> = inner.split('~').take(64).collect();
     if fields.len() < 38 {
         return None;
     }
@@ -270,7 +271,8 @@ pub fn parse_sina_quote_line(line: &str, ts_ms: i64) -> Option<StockTickSnapshot
         return None;
     }
 
-    let fields: Vec<&str> = inner.split(',').collect();
+    // R3: Bound field collection so adversarial lines with millions of `,` cannot allocate huge Vecs.
+    let fields: Vec<&str> = inner.split(',').take(40).collect();
     if fields.len() < 30 {
         return None;
     }

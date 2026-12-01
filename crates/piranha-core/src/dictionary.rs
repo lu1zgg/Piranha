@@ -609,13 +609,37 @@ pub fn tokenize_stock_name(name: &str) -> TokenizedStockName {
     }
 }
 
-/// Splits `+`-delimited (or fullwidth `＋`-delimited) limit-up reason strings into clean non-empty sub-reasons.
+/// Hard cap on unique `+`-delimited reasons returned by `split_plus_reasons` (`R3`).
+pub const MAX_SPLIT_REASONS: usize = 64;
+
+/// Maximum byte prefix inspected by `split_plus_reasons` to guarantee bounded linear work (`R3`).
+const MAX_REASON_INPUT_BYTES: usize = 4_096;
+
+/// Maximum delimiter tokens scanned before terminating early (`R3`).
+const MAX_REASON_TOKENS_SCANNED: usize = 512;
+
+/// Splits `+`-delimited (or fullwidth `＋`-delimited) limit-up reason strings into clean non-empty
+/// sub-reasons in strictly bounded `O(N)` time using a `HashSet` at the first stage (`R3`).
 pub fn split_plus_reasons(raw_reason: &str) -> SmallVec<[&str; 8]> {
+    let bounded = if raw_reason.len() > MAX_REASON_INPUT_BYTES {
+        let mut end = MAX_REASON_INPUT_BYTES;
+        while end > 0 && !raw_reason.is_char_boundary(end) {
+            end -= 1;
+        }
+        &raw_reason[..end]
+    } else {
+        raw_reason
+    };
+
     let mut out = SmallVec::new();
-    for seg in raw_reason.split(['+', '＋']) {
+    let mut seen: HashSet<&str> = HashSet::with_capacity(16);
+    for seg in bounded.split(['+', '＋']).take(MAX_REASON_TOKENS_SCANNED) {
         let trimmed = seg.trim();
-        if !trimmed.is_empty() && !out.contains(&trimmed) {
+        if !trimmed.is_empty() && seen.insert(trimmed) {
             out.push(trimmed);
+            if out.len() >= MAX_SPLIT_REASONS {
+                break;
+            }
         }
     }
     out

@@ -1,9 +1,8 @@
 {
   "identifier": "default",
-  "description": "Default workstation and MiniHUD window capabilities for Piranha",
+  "description": "Main workstation window capabilities for Piranha (strictly scoped to main window)",
   "windows": [
-    "main",
-    "mini-hud"
+    "main"
   ],
   "permissions": [
     "core:default",

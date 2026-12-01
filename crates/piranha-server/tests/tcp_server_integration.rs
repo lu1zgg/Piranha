@@ -1014,5 +1014,73 @@ async fn change_password_immediately_kicks_all_prior_generation_sessions() {
         AdminResponse::Overview(_)
     ));
 
+    // N8: Extreme untrusted Ping timestamps (`i64::MIN` and `i64::MAX`) must NOT overflow or panic!
+    for extreme_ts in [i64::MIN, i64::MAX, -1, 0] {
+        fresh
+            .send(&ClientEnvelope::Ping {
+                client_ts_ms: extreme_ts,
+            })
+            .await;
+        let pong = fresh
+            .recv_matching(|e| matches!(e, ServerEnvelope::Pong { client_ts_ms, .. } if *client_ts_ms == extreme_ts))
+            .await;
+        assert!(matches!(
+            pong,
+            ServerEnvelope::Pong { client_ts_ms, .. } if client_ts_ms == extreme_ts
+        ));
+    }
+
+    // R1: Concurrent old-password logins racing with ChangePassword must NEVER survive rotation.
+    let mut old_logins = Vec::new();
+    for idx in 0..3 {
+        old_logins.push(tokio::spawn(async move {
+            TestPrnhClient::connect_and_login(
+                addr,
+                "admin",
+                "GenTwoPass#9999",
+                &format!("RacingOld-{idx}"),
+            )
+            .await
+        }));
+    }
+    let rot_resp = fresh
+        .admin_rpc(
+            3,
+            AdminCommand::ChangePassword {
+                new_username: None,
+                old_password: "GenTwoPass#9999".to_string(),
+                new_password: "GenThreePass#2026".to_string(),
+            },
+        )
+        .await;
+    assert!(matches!(rot_resp, AdminResponse::Ok { .. }));
+    for handle in old_logins {
+        let (mut client, reply) = handle.await.unwrap();
+        match reply {
+            ServerEnvelope::AuthErr { .. } => {}
+            ServerEnvelope::AuthOk { .. } => {
+                // If it registered strictly BEFORE rotation took the write-lock, it MUST be kicked!
+                let next = tokio::time::timeout(Duration::from_secs(3), client.recv_raw())
+                    .await
+                    .expect("pre-rotation session must receive kick or EOF promptly");
+                assert!(
+                    matches!(
+                        next,
+                        Err(_)
+                            | Ok(ServerEnvelope::AuthErr {
+                                code: AuthErrorCode::SessionKicked,
+                                ..
+                            })
+                    ),
+                    "pre-rotation session must be revoked, got {next:?}"
+                );
+            }
+            other => panic!("unexpected racing login reply: {other:?}"),
+        }
+    }
+    // Wait briefly for cleanup and confirm zero old-generation sessions survive.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(server.active_session_count(), 0);
+
     server.shutdown().await;
 }

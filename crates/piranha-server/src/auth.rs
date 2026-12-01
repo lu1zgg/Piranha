@@ -3,7 +3,8 @@
 //! brute-force lockout state machine (`5` consecutive failures -> `30` minute IP ban) with
 //! active bans strictly isolated from evictable failure counters.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -12,7 +13,7 @@ use argon2::Argon2;
 use password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use piranha_core::{CoreStorage, StorageError};
 use piranha_proto::ServerIdentityKeypair;
-use rand_core::{OsRng, RngCore};
+use rand_core::OsRng;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
@@ -48,8 +49,12 @@ const MAX_USERNAME_CHARS: usize = 64;
 /// Active unexpired bans are stored separately and NEVER evicted to make room for failure counters.
 const MAX_FAILURE_COUNTER_ENTRIES: usize = 10_000;
 
-const ALPHANUMERIC_CHARSET: &[u8; 62] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+/// Hard upper bound on simultaneously active IP bans (`M1` hardening).
+/// When saturated with unexpired bans, new failing IPs fail closed without evicting existing bans.
+const MAX_ACTIVE_BANS: usize = 10_000;
+
+/// Fail-closed backoff seconds when `active_bans` reaches `MAX_ACTIVE_BANS`.
+const BAN_TABLE_SATURATED_BACKOFF_SECS: u64 = 60;
 
 /// Loads the persistent Ed25519 server identity keypair from `CoreStorage` (`kv_meta`), or
 /// generates and atomically persists a fresh CSPRNG 32-byte seed on first launch.
@@ -81,6 +86,9 @@ pub enum AuthError {
     #[error("管理员账号名称无效（需为 1..={MAX_USERNAME_CHARS} 个可见字符）")]
     InvalidUsername,
 
+    #[error("首次启动未检测到管理员凭据，请先通过环境变量 PIRANHA_ADMIN_PASS 配置初始强口令（至少 {MIN_PASSWORD_LEN} 位且不含首尾空格或控制字符）")]
+    MissingBootstrapPassword,
+
     #[error("Argon2id 哈希计算异常: {0}")]
     HashError(String),
 }
@@ -99,6 +107,7 @@ pub enum AuthFailure {
 struct StoredCredentials {
     username: String,
     password_hash: String,
+    generation: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -111,8 +120,29 @@ struct FailureRecord {
 struct LockoutState {
     /// Active IP bans (`ip -> ban_until_ms`). Unexpired bans are NEVER evicted by failure-counter floods.
     active_bans: HashMap<IpAddr, i64>,
+    /// Min-heap of `(ban_until_ms, ip)` for amortized `O(log N)` expiration pruning under mutex.
+    ban_expiry_queue: BinaryHeap<Reverse<(i64, IpAddr)>>,
     /// Bounded evictable per-IP consecutive failure counters (`<= MAX_FAILURE_COUNTER_ENTRIES`).
     failure_counters: HashMap<IpAddr, FailureRecord>,
+}
+
+impl LockoutState {
+    fn prune_expired_bans(&mut self, now_ms: i64) {
+        while let Some(&Reverse((until_ms, ip))) = self.ban_expiry_queue.peek() {
+            if until_ms > now_ms {
+                break;
+            }
+            self.ban_expiry_queue.pop();
+            if self.active_bans.get(&ip).copied() == Some(until_ms) {
+                self.active_bans.remove(&ip);
+            }
+        }
+    }
+
+    fn insert_ban(&mut self, ip: IpAddr, until_ms: i64) {
+        self.active_bans.insert(ip, until_ms);
+        self.ban_expiry_queue.push(Reverse((until_ms, ip)));
+    }
 }
 
 /// Thread-safe `Argon2id` credential manager, credential generation tracker, and brute-force IP lockout gate.
@@ -152,32 +182,21 @@ pub fn validate_password_policy(password: &str) -> Result<(), AuthError> {
 
 impl AuthManager {
     /// Loads existing `Argon2id` administrator credentials from `CoreStorage`, or bootstraps
-    /// them on first run from `PIRANHA_ADMIN_USER` (default `"admin"`) and `PIRANHA_ADMIN_PASS`
-    /// (generating a CSPRNG 16-char alphanumeric password if unset and printing a redacted
-    /// one-time initialization notice to `stderr`).
+    /// them on first run from `PIRANHA_ADMIN_USER` (default `"admin"`) and mandatory
+    /// `PIRANHA_ADMIN_PASS`. Fails closed (`MissingBootstrapPassword`) if uninitialized without
+    /// an explicit provisioned password (`L2`).
     pub fn load_or_init(storage: Arc<CoreStorage>) -> Result<Self, AuthError> {
         let env_user = std::env::var("PIRANHA_ADMIN_USER").ok();
         let env_pass = std::env::var("PIRANHA_ADMIN_PASS").ok();
-        let (mgr, generated_pass) =
-            Self::load_or_init_with_env(storage, env_user.as_deref(), env_pass.as_deref())?;
-        if generated_pass.is_some() {
-            eprintln!(
-                "[piranha-server] 首次启动初始化：已为管理员账号 `{}` 生成随机 16 位强口令并持久化 Argon2id 哈希（生产部署建议通过 PIRANHA_ADMIN_PASS 预设初始口令）",
-                mgr.admin_username()
-            );
-        }
-        Ok(mgr)
+        Self::load_or_init_with_env(storage, env_user.as_deref(), env_pass.as_deref())
     }
 
     /// Deterministic bootstrap helper accepting explicit optional environment overrides.
-    ///
-    /// Returns `(AuthManager, Some(generated_password))` only when a fresh random 16-char
-    /// password had to be synthesized on an uninitialized database.
     pub fn load_or_init_with_env(
         storage: Arc<CoreStorage>,
         env_user: Option<&str>,
         env_pass: Option<&str>,
-    ) -> Result<(Self, Option<String>), AuthError> {
+    ) -> Result<Self, AuthError> {
         let existing_user = storage.get_kv(KV_ADMIN_USERNAME)?;
         let existing_hash = storage.get_kv(KV_ADMIN_PASSWORD_HASH)?;
 
@@ -185,19 +204,17 @@ impl AuthManager {
             let trimmed_u = u.trim().to_string();
             let trimmed_h = h.trim().to_string();
             if is_valid_username(&trimmed_u) && PasswordHash::new(&trimmed_h).is_ok() {
-                return Ok((
-                    Self {
-                        storage,
-                        credentials: RwLock::new(StoredCredentials {
-                            username: trimmed_u,
-                            password_hash: trimmed_h,
-                        }),
-                        credential_generation: AtomicU64::new(1),
-                        update_gate: Mutex::new(()),
-                        lockouts: Mutex::new(LockoutState::default()),
-                    },
-                    None,
-                ));
+                return Ok(Self {
+                    storage,
+                    credentials: RwLock::new(StoredCredentials {
+                        username: trimmed_u,
+                        password_hash: trimmed_h,
+                        generation: 1,
+                    }),
+                    credential_generation: AtomicU64::new(1),
+                    update_gate: Mutex::new(()),
+                    lockouts: Mutex::new(LockoutState::default()),
+                });
             }
         }
 
@@ -210,41 +227,31 @@ impl AuthManager {
             return Err(AuthError::InvalidUsername);
         }
 
-        let (initial_password, synthesized) = match env_pass {
+        let initial_password = match env_pass {
             Some(explicit) if !explicit.is_empty() => {
                 validate_password_policy(explicit)?;
-                (explicit.to_string(), None)
+                explicit
             }
-            Some(_) => {
-                // Explicit empty string still falls back to synthesized strong password
-                let generated = generate_random_alphanumeric_16();
-                (generated.clone(), Some(generated))
-            }
-            None => {
-                let generated = generate_random_alphanumeric_16();
-                (generated.clone(), Some(generated))
-            }
+            _ => return Err(AuthError::MissingBootstrapPassword),
         };
 
-        let password_hash = hash_password_argon2id(&initial_password)?;
+        let password_hash = hash_password_argon2id(initial_password)?;
         storage.set_kvs(&[
             (KV_ADMIN_USERNAME, &username),
             (KV_ADMIN_PASSWORD_HASH, &password_hash),
         ])?;
 
-        Ok((
-            Self {
-                storage,
-                credentials: RwLock::new(StoredCredentials {
-                    username,
-                    password_hash,
-                }),
-                credential_generation: AtomicU64::new(1),
-                update_gate: Mutex::new(()),
-                lockouts: Mutex::new(LockoutState::default()),
-            },
-            synthesized,
-        ))
+        Ok(Self {
+            storage,
+            credentials: RwLock::new(StoredCredentials {
+                username,
+                password_hash,
+                generation: 1,
+            }),
+            credential_generation: AtomicU64::new(1),
+            update_gate: Mutex::new(()),
+            lockouts: Mutex::new(LockoutState::default()),
+        })
     }
 
     /// Initializes or overwrites administrator credentials explicitly (convenient for isolated tests).
@@ -268,6 +275,7 @@ impl AuthManager {
             credentials: RwLock::new(StoredCredentials {
                 username: trimmed_user.to_string(),
                 password_hash,
+                generation: 1,
             }),
             credential_generation: AtomicU64::new(1),
             update_gate: Mutex::new(()),
@@ -311,13 +319,17 @@ impl AuthManager {
 
     /// Verifies `username` and `password` for `ip` at `now_ms`, enforcing the 5-attempt /
     /// 30-minute temporary IP ban state machine.
+    ///
+    /// Returns `Ok(verified_generation)` bound atomically to the exact credential snapshot that
+    /// passed `Argon2id` verification (`R1`), preventing a racing password rotation from stamping
+    /// an old-password login with the new generation.
     pub fn verify_login(
         &self,
         ip: IpAddr,
         username: &str,
         password: &str,
         now_ms: i64,
-    ) -> Result<(), AuthFailure> {
+    ) -> Result<u64, AuthFailure> {
         let norm_ip = canonical_ip(ip);
 
         // 1. Pre-check active IP ban before running expensive Argon2id verification.
@@ -325,8 +337,8 @@ impl AuthManager {
             return Err(AuthFailure::IpTemporarilyBanned { remaining_secs });
         }
 
-        // 2. Snapshot stored credentials and run constant-time Argon2id + username verification
-        // outside the IP lockout mutex so legitimate clients from other IPs never block.
+        // 2. Atomically snapshot `(username, password_hash, generation)` and run constant-time
+        // Argon2id + username verification outside the IP lockout mutex.
         let creds = self.read_credentials().clone();
         let password_slice = if password.len() <= MAX_PASSWORD_LEN {
             password.as_bytes()
@@ -348,6 +360,7 @@ impl AuthManager {
 
         // 3. Atomically update per-IP failure state (re-checking active ban in case of parallel burst).
         let mut lockouts = self.lock_lockouts();
+        lockouts.prune_expired_bans(now_ms);
         if let Some(&until_ms) = lockouts.active_bans.get(&norm_ip) {
             if until_ms > now_ms {
                 return Err(AuthFailure::IpTemporarilyBanned {
@@ -359,11 +372,16 @@ impl AuthManager {
 
         if authenticated {
             lockouts.failure_counters.remove(&norm_ip);
-            return Ok(());
+            return Ok(creds.generation);
         }
 
-        // Prune only EXPIRED active bans; NEVER evict unexpired active bans!
-        lockouts.active_bans.retain(|_, until| *until > now_ms);
+        // M1 fail-closed capacity guard: never evict unexpired active bans when full.
+        if lockouts.active_bans.len() >= MAX_ACTIVE_BANS {
+            return Err(AuthFailure::IpTemporarilyBanned {
+                remaining_secs: BAN_TABLE_SATURATED_BACKOFF_SECS,
+            });
+        }
+
         evict_stale_failure_counters_if_full(&mut lockouts.failure_counters, now_ms);
 
         let entry = lockouts
@@ -379,7 +397,7 @@ impl AuthManager {
         if entry.failed_count >= MAX_FAILED_ATTEMPTS {
             let until_ms = now_ms.saturating_add(BAN_DURATION_MS);
             lockouts.failure_counters.remove(&norm_ip);
-            lockouts.active_bans.insert(norm_ip, until_ms);
+            lockouts.insert_ban(norm_ip, until_ms);
             Err(AuthFailure::IpTemporarilyBanned {
                 remaining_secs: remaining_ban_secs(until_ms, now_ms),
             })
@@ -390,14 +408,14 @@ impl AuthManager {
     }
 
     /// Validates `old_password`, enforces `validate_password_policy(new_password)`, atomically updates
-    /// the `Argon2id` hash and optional `new_username` in SQLite (`CoreStorage`) and memory, and
-    /// increments `credential_generation` so callers can immediately revoke older sessions.
+    /// the `Argon2id` hash, optional `new_username`, and `generation` in SQLite (`CoreStorage`) and
+    /// memory, returning the new monotonic `credential_generation` (`R1`).
     pub fn change_credentials(
         &self,
         new_username: Option<String>,
         old_password: &str,
         new_password: &str,
-    ) -> Result<(), AuthError> {
+    ) -> Result<u64, AuthError> {
         let _serial = self.lock_update_gate();
 
         validate_password_policy(new_password)?;
@@ -429,13 +447,16 @@ impl AuthManager {
             (KV_ADMIN_PASSWORD_HASH, &new_hash),
         ])?;
 
-        {
+        let new_gen = {
             let mut guard = self.write_credentials();
             guard.username = target_username;
             guard.password_hash = new_hash;
-        }
-        self.credential_generation.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+            guard.generation = guard.generation.saturating_add(1);
+            let g = guard.generation;
+            self.credential_generation.store(g, Ordering::SeqCst);
+            g
+        };
+        Ok(new_gen)
     }
 
     /// Clears all IP failure counters and temporary bans, returning the total cleared entry count.
@@ -443,6 +464,7 @@ impl AuthManager {
         let mut lockouts = self.lock_lockouts();
         let cleared = lockouts.active_bans.len() + lockouts.failure_counters.len();
         lockouts.active_bans.clear();
+        lockouts.ban_expiry_queue.clear();
         lockouts.failure_counters.clear();
         cleared
     }
@@ -531,55 +553,50 @@ fn evict_stale_failure_counters_if_full(
     }
 }
 
-fn generate_random_alphanumeric_16() -> String {
-    let mut out = String::with_capacity(16);
-    let mut buf = [0u8; 32];
-    while out.len() < 16 {
-        OsRng.fill_bytes(&mut buf);
-        for &b in &buf {
-            // 248 == 62 * 4: unbiased rejection sampling over 62 alphanumeric ASCII chars.
-            if b < 248 {
-                out.push(ALPHANUMERIC_CHARSET[(b % 62) as usize] as char);
-                if out.len() == 16 {
-                    break;
-                }
-            }
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     #[test]
-    fn bootstrap_random_and_sqlite_persistence_roundtrip() {
+    fn bootstrap_requires_explicit_password_and_persists_argon2_hash() {
         let storage = Arc::new(CoreStorage::open_in_memory().unwrap());
-        let (auth1, generated) = AuthManager::load_or_init_with_env(storage.clone(), None, None).unwrap();
-        let gen_pass = generated.expect("should synthesize 16-char password when PIRANHA_ADMIN_PASS unset");
-        assert_eq!(gen_pass.len(), 16);
-        assert!(gen_pass.chars().all(|c| c.is_ascii_alphanumeric()));
+        // L2: Uninitialized DB without explicit bootstrap password fails closed instead of discarding a random secret.
+        assert!(matches!(
+            AuthManager::load_or_init_with_env(storage.clone(), None, None),
+            Err(AuthError::MissingBootstrapPassword)
+        ));
+        assert!(matches!(
+            AuthManager::load_or_init_with_env(storage.clone(), Some("admin"), Some("")),
+            Err(AuthError::MissingBootstrapPassword)
+        ));
+
+        let auth1 =
+            AuthManager::load_or_init_with_env(storage.clone(), Some("admin"), Some("DragonInit#2026"))
+                .unwrap();
         assert_eq!(auth1.admin_username(), "admin");
 
         let stored_hash = storage.get_kv(KV_ADMIN_PASSWORD_HASH).unwrap().unwrap();
         assert!(stored_hash.starts_with("$argon2id$"));
-        assert!(!stored_hash.contains(&gen_pass));
+        assert!(!stored_hash.contains("DragonInit#2026"));
 
         let ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
-        assert!(auth1.verify_login(ip, "admin", &gen_pass, 1_000_000).is_ok());
+        assert_eq!(
+            auth1
+                .verify_login(ip, "admin", "DragonInit#2026", 1_000_000)
+                .unwrap(),
+            1
+        );
 
-        // Re-loading from the same SQLite DB reuses the persisted Argon2id hash without regenerating.
-        let (auth2, regen) = AuthManager::load_or_init_with_env(
-            storage,
-            Some("ignored_on_reload"),
-            Some("ignored_pass_on_reload"),
-        )
-        .unwrap();
-        assert!(regen.is_none());
+        // Re-loading from the same SQLite DB reuses the persisted Argon2id hash without needing env pass.
+        let auth2 = AuthManager::load_or_init_with_env(storage, None, None).unwrap();
         assert_eq!(auth2.admin_username(), "admin");
-        assert!(auth2.verify_login(ip, "admin", &gen_pass, 1_000_500).is_ok());
+        assert_eq!(
+            auth2
+                .verify_login(ip, "admin", "DragonInit#2026", 1_000_500)
+                .unwrap(),
+            1
+        );
     }
 
     #[test]

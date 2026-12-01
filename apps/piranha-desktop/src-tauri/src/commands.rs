@@ -4,13 +4,17 @@
 use piranha_proto::{
     AdminCommand, AdminResponse, RadarFrame, ReplayDaySummary, RunMode, StockInspectorDetail,
 };
-use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 use crate::cloud_client::CloudConnectionConfig;
 use crate::os_bridge::{
     dispatch_stock_linkage, ExternalTerminalTarget, LinkageDispatchResult,
 };
 use crate::router::{EngineSourceRouter, RouterConnectionState, StaticDictSyncResult};
+
+/// Webview label for the primary workstation window (the ONLY window allowed to invoke
+/// privileged connection, admin, or mode-control commands, `N6`).
+pub const MAIN_WINDOW_LABEL: &str = "main";
 
 /// Tauri event name carrying live `RadarFrame` pushes to all open windows (`main` & `mini-hud`).
 pub const EVENT_RADAR_FRAME: &str = "radar://frame";
@@ -20,6 +24,55 @@ pub const EVENT_ENGINE_STATUS: &str = "engine://status";
 
 /// Webview label for the frameless Always-on-Top `MiniHud` window.
 pub const MINI_HUD_WINDOW_LABEL: &str = "mini-hud";
+
+const MAX_IPC_ADDR_LEN: usize = 256;
+const MAX_IPC_USERNAME_LEN: usize = 64;
+const MAX_IPC_PASSWORD_LEN: usize = 256;
+const MAX_IPC_DEVICE_LEN: usize = 64;
+const MAX_IPC_COOKIE_LEN: usize = 8_192;
+
+#[inline]
+fn require_main_window(window: &WebviewWindow) -> Result<(), String> {
+    if window.label() != MAIN_WINDOW_LABEL {
+        return Err("安全策略拒绝：仅主工作台窗口允许调用该控制接口".to_string());
+    }
+    Ok(())
+}
+
+fn validate_admin_command_bounds(command: &AdminCommand) -> Result<(), String> {
+    match command {
+        AdminCommand::UpdateThsCookie { cookie } if cookie.len() > MAX_IPC_COOKIE_LEN => {
+            Err("Cookie 字符串超过最大允许长度 (8 KiB)".to_string())
+        }
+        AdminCommand::ChangePassword {
+            new_username,
+            old_password,
+            new_password,
+        } => {
+            if let Some(u) = new_username {
+                if u.len() > MAX_IPC_USERNAME_LEN {
+                    return Err("新用户名长度超限".to_string());
+                }
+            }
+            if old_password.len() > MAX_IPC_PASSWORD_LEN
+                || new_password.len() > MAX_IPC_PASSWORD_LEN
+            {
+                return Err("口令长度超限".to_string());
+            }
+            Ok(())
+        }
+        AdminCommand::KickSession { session_id } if session_id.len() > 128 => {
+            Err("会话 ID 长度超限".to_string())
+        }
+        AdminCommand::DeleteReplayDay { trading_date }
+        | AdminCommand::ExportReplayDay { trading_date }
+            if trading_date.len() > 16 =>
+        {
+            Err("交易日参数长度超限".to_string())
+        }
+        _ => Ok(()),
+    }
+}
 
 /// Shared Tauri managed application state wrapping `EngineSourceRouter`.
 pub struct AppState {
@@ -73,9 +126,11 @@ pub fn get_connection_state(state: State<'_, AppState>) -> Result<RouterConnecti
 /// Switches execution mode (`CloudPreferred`, `LocalOnly`, or `CloudOnly`).
 #[tauri::command]
 pub async fn set_run_mode(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     mode: RunMode,
 ) -> Result<RouterConnectionState, String> {
+    require_main_window(&window)?;
     state
         .router
         .set_run_mode(mode)
@@ -83,12 +138,40 @@ pub async fn set_run_mode(
         .map_err(|e| e.to_string())
 }
 
+/// Probes a remote `piranha-server`'s Ed25519 identity SHA-256 fingerprint WITHOUT transmitting
+/// administrator credentials (`N1`).
+#[tauri::command]
+pub async fn probe_server_fingerprint(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    addr: String,
+) -> Result<String, String> {
+    require_main_window(&window)?;
+    if addr.trim().is_empty() || addr.len() > MAX_IPC_ADDR_LEN {
+        return Err("服务端地址无效或长度超限".to_string());
+    }
+    state
+        .router
+        .probe_server_fingerprint(&addr)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Connects to a remote `piranha-server` over encrypted `PRNH` binary TCP.
 #[tauri::command]
 pub async fn connect_cloud(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     config: CloudConnectionConfig,
 ) -> Result<RouterConnectionState, String> {
+    require_main_window(&window)?;
+    if config.addr.len() > MAX_IPC_ADDR_LEN
+        || config.username.len() > MAX_IPC_USERNAME_LEN
+        || config.password.len() > MAX_IPC_PASSWORD_LEN
+        || config.device_name.len() > MAX_IPC_DEVICE_LEN
+    {
+        return Err("连接参数字段长度超限".to_string());
+    }
     state
         .router
         .connect_cloud(config)
@@ -99,8 +182,10 @@ pub async fn connect_cloud(
 /// Disconnects from the remote `piranha-server` and clears saved auto-reconnect credentials.
 #[tauri::command]
 pub async fn disconnect_cloud(
+    window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<RouterConnectionState, String> {
+    require_main_window(&window)?;
     state
         .router
         .disconnect_cloud()
@@ -111,10 +196,12 @@ pub async fn disconnect_cloud(
 /// Updates cloud radar push filtering (`filter_st` and `velocity_window_secs`).
 #[tauri::command]
 pub async fn update_radar_subscription(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     filter_st: bool,
     velocity_window_secs: u16,
 ) -> Result<(), String> {
+    require_main_window(&window)?;
     state
         .router
         .update_radar_subscription(filter_st, velocity_window_secs)
@@ -128,6 +215,9 @@ pub async fn inspect_stock(
     state: State<'_, AppState>,
     code: String,
 ) -> Result<Option<StockInspectorDetail>, String> {
+    if code.len() > 16 {
+        return Err("股票代码参数长度超限".to_string());
+    }
     state
         .router
         .inspect_stock(&code)
@@ -138,8 +228,10 @@ pub async fn inspect_stock(
 /// Lists available archived trading days in the Time-Machine store.
 #[tauri::command]
 pub async fn query_time_machine_days(
+    window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<Vec<ReplayDaySummary>, String> {
+    require_main_window(&window)?;
     state
         .router
         .query_time_machine_days()
@@ -150,12 +242,17 @@ pub async fn query_time_machine_days(
 /// Queries a historical `RadarFrame` at or immediately preceding `ts_ms` / `time_hhmmss`.
 #[tauri::command]
 pub async fn query_time_machine_frame(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     trading_date: String,
     ts_ms: Option<i64>,
     time_hhmmss: Option<String>,
 ) -> Result<Option<RadarFrame>, String> {
+    require_main_window(&window)?;
     let hhmmss = time_hhmmss.unwrap_or_default();
+    if trading_date.len() > 16 || hhmmss.len() > 16 {
+        return Err("时光机日期/时间参数长度超限".to_string());
+    }
     state
         .router
         .query_time_machine_frame(&trading_date, ts_ms, &hhmmss)
@@ -166,9 +263,12 @@ pub async fn query_time_machine_frame(
 /// Executes an administrative RPC command on the active engine (Cloud or embedded Local).
 #[tauri::command]
 pub async fn execute_admin_command(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     command: AdminCommand,
 ) -> Result<AdminResponse, String> {
+    require_main_window(&window)?;
+    validate_admin_command_bounds(&command)?;
     state
         .router
         .execute_admin_command(command)
@@ -179,8 +279,10 @@ pub async fn execute_admin_command(
 /// Uploads the client's locally collected residential-IP static stock dictionary to the cloud node.
 #[tauri::command]
 pub async fn sync_local_dict_to_cloud(
+    window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<StaticDictSyncResult, String> {
+    require_main_window(&window)?;
     state
         .router
         .sync_local_dict_to_cloud()
@@ -194,12 +296,16 @@ pub fn dispatch_external_linkage(
     code: String,
     target: ExternalTerminalTarget,
 ) -> Result<LinkageDispatchResult, String> {
+    if code.len() > 16 {
+        return Err("股票代码参数长度超限".to_string());
+    }
     dispatch_stock_linkage(&code, target).map_err(|e| e.to_string())
 }
 
 /// Opens (or focuses if already open) the frameless Always-on-Top `MiniHud` secondary window.
 #[tauri::command]
-pub fn open_mini_hud(app: AppHandle) -> Result<(), String> {
+pub fn open_mini_hud(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
+    require_main_window(&window)?;
     if let Some(existing) = app.get_webview_window(MINI_HUD_WINDOW_LABEL) {
         existing.show().map_err(|e| e.to_string())?;
         existing.set_focus().map_err(|e| e.to_string())?;

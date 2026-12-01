@@ -18,14 +18,14 @@ use crate::providers::{
 /// Eastmoney `clist/get` caps `data.diff` at 100 rows per page regardless of larger `pz`.
 pub const EASTMONEY_CLIST_PAGE_SIZE: usize = 100;
 
-/// Maximum pagination bound (`80 * 100 = 8,000` equities) for full A-share sweeps.
-pub const EASTMONEY_CLIST_MAX_PAGES: usize = 80;
+/// Maximum pagination bound (`65 * 100 = 6,500` equities) matching global tracked-buffer cap (`R2`).
+pub const EASTMONEY_CLIST_MAX_PAGES: usize = 65;
 
 /// Maximum rows parsed from a single `clist/get` response page (`200`).
 pub const MAX_CLIST_ROWS_PER_PAGE: usize = 200;
 
-/// Maximum accumulated static stocks across pagination (`8,000`).
-pub const MAX_ACCUMULATED_STATIC_STOCKS: usize = 8_000;
+/// Maximum accumulated static stocks across pagination (`6,500`, aligned with `MAX_TRACKED_BUFFERS`).
+pub const MAX_ACCUMULATED_STATIC_STOCKS: usize = 6_500;
 
 const MAX_CONCEPTS_PER_STOCK: usize = 64;
 const MAX_STATIC_STRING_CHARS: usize = 128;

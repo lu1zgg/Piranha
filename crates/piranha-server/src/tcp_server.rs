@@ -25,7 +25,7 @@ use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, mpsc, watch, Semaphore};
+use tokio::sync::{broadcast, mpsc, watch, OwnedSemaphorePermit, RwLock as AsyncRwLock, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::auth::{load_or_init_server_identity, AuthFailure, AuthManager};
@@ -57,11 +57,26 @@ pub const MAX_INFLIGHT_CIPHERTEXT_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum concurrent blocking `Argon2id` verification/hashing operations (`H3`).
 pub const MAX_CONCURRENT_AUTH_WORK: usize = 4;
 
+/// Maximum concurrent blocking Zstd/MsgPack/AEAD codec operations (`H3` residual).
+pub const MAX_CONCURRENT_CODEC_WORK: usize = 8;
+
+/// Per-session outbound queued reply byte budget (`16 MiB`, `M7` residual).
+pub const MAX_SESSION_OUTBOUND_QUEUE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Global concurrent in-flight/queued replay export byte budget across all sessions (`32 MiB`, `M7`).
+pub const MAX_GLOBAL_EXPORT_BYTES: usize = 32 * 1024 * 1024;
+
 /// Maximum wait time to acquire an `Argon2id` worker permit before rejecting as overloaded (`1500ms`).
 const AUTH_WORK_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(1_500);
 
+/// Maximum wait time to acquire a codec worker permit (`5s`).
+const CODEC_WORK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Maximum wait time to acquire ciphertext buffer budget permits (`5s`).
 const CIPHERTEXT_BUDGET_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum wait time to acquire outbound queue byte permits (`10s`).
+const OUTBOUND_BUDGET_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Per-frame socket write timeout to prevent half-open dead peers from stalling writer tasks (`10s`).
 const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -247,6 +262,9 @@ struct SharedServerContext {
     auth: Arc<AuthManager>,
     identity: Arc<ServerIdentityKeypair>,
     sessions: RwLock<HashMap<String, ActiveSessionEntry>>,
+    /// Serializes session registration & privileged mutations (read lock) against credential
+    /// rotation & old-generation revocation (write lock) (`R1`).
+    credential_rotation_gate: Arc<AsyncRwLock<()>>,
     telemetry: Mutex<HostTelemetrySampler>,
     started_at: Instant,
     session_seq: AtomicU64,
@@ -254,6 +272,27 @@ struct SharedServerContext {
     pre_auth_per_ip: Mutex<HashMap<IpAddr, usize>>,
     ciphertext_budget: Arc<Semaphore>,
     auth_work_limiter: Arc<Semaphore>,
+    codec_work_limiter: Arc<Semaphore>,
+    global_export_budget: Arc<Semaphore>,
+}
+
+/// Outbound reply carrying its per-session & optional global byte-budget permits until written (`M7`).
+struct QueuedOutboundReply {
+    envelope: ServerEnvelope,
+    _session_budget_permit: OwnedSemaphorePermit,
+    _global_export_permit: Option<OwnedSemaphorePermit>,
+}
+
+fn estimate_server_envelope_bytes(envelope: &ServerEnvelope) -> usize {
+    match envelope {
+        ServerEnvelope::AdminReply {
+            response: AdminResponse::ReplayExportPayload { zstd_blob, .. },
+            ..
+        } => zstd_blob.len().saturating_add(1024),
+        ServerEnvelope::RadarPush(_) => 64 * 1024,
+        ServerEnvelope::TimeMachineFrameReply { frame: Some(_), .. } => 64 * 1024,
+        _ => 4 * 1024,
+    }
 }
 
 struct PreAuthIpGuard {
@@ -398,6 +437,7 @@ impl PiranhaTcpServer {
             auth,
             identity,
             sessions: RwLock::new(HashMap::new()),
+            credential_rotation_gate: Arc::new(AsyncRwLock::new(())),
             telemetry: Mutex::new(HostTelemetrySampler::new()),
             started_at: Instant::now(),
             session_seq: AtomicU64::new(0),
@@ -405,6 +445,8 @@ impl PiranhaTcpServer {
             pre_auth_per_ip: Mutex::new(HashMap::new()),
             ciphertext_budget: Arc::new(Semaphore::new(MAX_INFLIGHT_CIPHERTEXT_BYTES)),
             auth_work_limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_AUTH_WORK)),
+            codec_work_limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_CODEC_WORK)),
+            global_export_budget: Arc::new(Semaphore::new(MAX_GLOBAL_EXPORT_BYTES)),
         });
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -604,7 +646,9 @@ async fn handle_connection(
         }
     };
 
-    let (tx_cipher, rx_cipher) = session_cipher.split();
+    let (tx_cipher_raw, rx_cipher_raw) = session_cipher.split();
+    let tx_cipher = Arc::new(tx_cipher_raw);
+    let rx_cipher = Arc::new(rx_cipher_raw);
     let (mut reader, mut writer) = stream.into_split();
     let mut rx_seq: u64 = 1;
     let mut tx_seq: u64 = 1;
@@ -619,6 +663,7 @@ async fn handle_connection(
             MAX_PRE_AUTH_FRAME_LEN,
             MAX_PRE_AUTH_DECOMPRESSED_LEN,
             &ctx.ciphertext_budget,
+            &ctx.codec_work_limiter,
         ),
     )
     .await
@@ -645,7 +690,14 @@ async fn handle_connection(
                 code: AuthErrorCode::Unauthorized,
                 message: "未登录会话禁止访问，首帧必须为 Login".to_string(),
             };
-            let _ = write_encrypted_envelope(&mut writer, &tx_cipher, &mut tx_seq, &err_env).await;
+            let _ = write_encrypted_envelope(
+                &mut writer,
+                &tx_cipher,
+                &mut tx_seq,
+                &err_env,
+                &ctx.codec_work_limiter,
+            )
+            .await;
             let _ = writer.shutdown().await;
             return;
         }
@@ -664,7 +716,14 @@ async fn handle_connection(
                 code: AuthErrorCode::Unauthorized,
                 message: "服务端鉴权队列繁忙，请稍后重试".to_string(),
             };
-            let _ = write_encrypted_envelope(&mut writer, &tx_cipher, &mut tx_seq, &err_env).await;
+            let _ = write_encrypted_envelope(
+                &mut writer,
+                &tx_cipher,
+                &mut tx_seq,
+                &err_env,
+                &ctx.codec_work_limiter,
+            )
+            .await;
             let _ = writer.shutdown().await;
             return;
         }
@@ -688,56 +747,98 @@ async fn handle_connection(
                 code: AuthErrorCode::Unauthorized,
                 message: "鉴权工作线程异常，请重试".to_string(),
             };
-            let _ = write_encrypted_envelope(&mut writer, &tx_cipher, &mut tx_seq, &err_env).await;
+            let _ = write_encrypted_envelope(
+                &mut writer,
+                &tx_cipher,
+                &mut tx_seq,
+                &err_env,
+                &ctx.codec_work_limiter,
+            )
+            .await;
             let _ = writer.shutdown().await;
             return;
         }
     };
 
-    if let Err(failure) = verify_result {
-        let (code, msg) = match failure {
-            AuthFailure::IpTemporarilyBanned { remaining_secs } => {
-                ctx.runtime.log_audit(
-                    "WARN",
-                    format!("拦截已临时封禁 IP {peer_ip} 登录尝试（剩余 {remaining_secs} 秒）"),
-                );
-                (
-                    AuthErrorCode::IpTemporarilyBanned,
-                    format!("登录失败次数过多，当前 IP 已临时封禁（剩余 {remaining_secs} 秒）"),
-                )
-            }
-            AuthFailure::InvalidCredentials { attempts_remaining } => {
-                let safe_user = sanitize_display_label(&username, 32, "unknown");
-                ctx.runtime.log_audit(
-                    "WARN",
-                    format!(
-                        "来源 {peer_ip} 登录鉴权失败（账号 `{safe_user}`，剩余 {attempts_remaining} 次机会）"
-                    ),
-                );
-                (
-                    AuthErrorCode::InvalidCredentials,
-                    format!("管理员账号或口令错误（剩余 {attempts_remaining} 次尝试机会）"),
-                )
-            }
-        };
-        let err_env = ServerEnvelope::AuthErr { code, message: msg };
-        let _ = write_encrypted_envelope(&mut writer, &tx_cipher, &mut tx_seq, &err_env).await;
-        let _ = writer.shutdown().await;
-        return;
-    }
+    let verified_gen = match verify_result {
+        Ok(gen_epoch) => gen_epoch,
+        Err(failure) => {
+            let (code, msg) = match failure {
+                AuthFailure::IpTemporarilyBanned { remaining_secs } => {
+                    ctx.runtime.log_audit(
+                        "WARN",
+                        format!("拦截已临时封禁 IP {peer_ip} 登录尝试（剩余 {remaining_secs} 秒）"),
+                    );
+                    (
+                        AuthErrorCode::IpTemporarilyBanned,
+                        format!("登录失败次数过多，当前 IP 已临时封禁（剩余 {remaining_secs} 秒）"),
+                    )
+                }
+                AuthFailure::InvalidCredentials { attempts_remaining } => {
+                    let safe_user = sanitize_display_label(&username, 32, "unknown");
+                    ctx.runtime.log_audit(
+                        "WARN",
+                        format!(
+                            "来源 {peer_ip} 登录鉴权失败（账号 `{safe_user}`，剩余 {attempts_remaining} 次机会）"
+                        ),
+                    );
+                    (
+                        AuthErrorCode::InvalidCredentials,
+                        format!("管理员账号或口令错误（剩余 {attempts_remaining} 次尝试机会）"),
+                    )
+                }
+            };
+            let err_env = ServerEnvelope::AuthErr { code, message: msg };
+            let _ = write_encrypted_envelope(
+                &mut writer,
+                &tx_cipher,
+                &mut tx_seq,
+                &err_env,
+                &ctx.codec_work_limiter,
+            )
+            .await;
+            let _ = writer.shutdown().await;
+            return;
+        }
+    };
 
     // Login succeeded -> release pre-auth per-IP slot immediately!
     pre_auth_guard.release();
 
-    let cred_gen = ctx.auth.credential_generation();
     let session_id = ctx.next_session_id();
     let clean_user = sanitize_display_label(&username, 64, "admin");
     let clean_device = sanitize_display_label(&device_name, 64, "Piranha-Desktop");
     let latency_ms = Arc::new(AtomicU32::new(1));
     let (kick_tx, kick_rx) = watch::channel(false);
 
-    // Register session BEFORE sending `AuthOk` so any immediate `GetOverview` RPC sees this session.
+    // R1: Serialize session registration against password rotation! Reject if the verified
+    // credential generation was superseded while Argon2id was executing.
     {
+        let _reg_guard = ctx.credential_rotation_gate.read().await;
+        if verified_gen != ctx.auth.credential_generation() {
+            ctx.runtime.log_audit(
+                "WARN",
+                format!(
+                    "拒绝并发旧口令会话注册: ip={peer_ip}, verified_gen={verified_gen}, active_gen={}",
+                    ctx.auth.credential_generation()
+                ),
+            );
+            let err_env = ServerEnvelope::AuthErr {
+                code: AuthErrorCode::Unauthorized,
+                message: "管理员凭据已发生轮换，请使用新凭据重新登录".to_string(),
+            };
+            let _ = write_encrypted_envelope(
+                &mut writer,
+                &tx_cipher,
+                &mut tx_seq,
+                &err_env,
+                &ctx.codec_work_limiter,
+            )
+            .await;
+            let _ = writer.shutdown().await;
+            return;
+        }
+
         let mut sessions = ctx.write_sessions();
         sessions.insert(
             session_id.clone(),
@@ -747,7 +848,7 @@ async fn handle_connection(
                 device_name: clean_device.clone(),
                 remote_ip: peer_ip.to_string(),
                 connected_at_ms: now_ms,
-                credential_generation: cred_gen,
+                credential_generation: verified_gen,
                 latency_ms: latency_ms.clone(),
                 kick_tx,
             },
@@ -759,9 +860,15 @@ async fn handle_connection(
         server_version: env!("CARGO_PKG_VERSION").to_string(),
         node_name: ctx.config.node_name.clone(),
     };
-    if write_encrypted_envelope(&mut writer, &tx_cipher, &mut tx_seq, &auth_ok)
-        .await
-        .is_err()
+    if write_encrypted_envelope(
+        &mut writer,
+        &tx_cipher,
+        &mut tx_seq,
+        &auth_ok,
+        &ctx.codec_work_limiter,
+    )
+    .await
+    .is_err()
     {
         ctx.write_sessions().remove(&session_id);
         let _ = writer.shutdown().await;
@@ -776,7 +883,8 @@ async fn handle_connection(
     );
 
     // Phase 4: Authenticated Full-Duplex Session Loop (Strict Single-Owner `tx_seq` Writer Task).
-    let (reply_tx, reply_rx) = mpsc::channel::<ServerEnvelope>(SESSION_REPLY_QUEUE_CAP);
+    let (reply_tx, reply_rx) = mpsc::channel::<QueuedOutboundReply>(SESSION_REPLY_QUEUE_CAP);
+    let session_outbound_budget = Arc::new(Semaphore::new(MAX_SESSION_OUTBOUND_QUEUE_BYTES));
     let (sub_tx, sub_rx) = watch::channel(RadarSubscription::default());
     let (close_tx, close_rx) = watch::channel(false);
 
@@ -784,6 +892,7 @@ async fn handle_connection(
         writer,
         tx_cipher,
         tx_seq,
+        ctx.codec_work_limiter.clone(),
         reply_rx,
         sub_rx,
         ctx.runtime.subscribe_frames(),
@@ -801,9 +910,10 @@ async fn handle_connection(
         rx_seq,
         session_id.clone(),
         clean_device.clone(),
-        cred_gen,
+        verified_gen,
         ctx.clone(),
         reply_tx,
+        session_outbound_budget,
         sub_tx,
         kick_rx,
         server_shutdown_rx,
@@ -826,9 +936,10 @@ async fn handle_connection(
 #[allow(clippy::too_many_arguments)]
 async fn run_session_writer(
     mut writer: OwnedWriteHalf,
-    tx_cipher: DirectionalCipher,
+    tx_cipher: Arc<DirectionalCipher>,
     mut tx_seq: u64,
-    mut reply_rx: mpsc::Receiver<ServerEnvelope>,
+    codec_work_limiter: Arc<Semaphore>,
+    mut reply_rx: mpsc::Receiver<QueuedOutboundReply>,
     mut sub_rx: watch::Receiver<RadarSubscription>,
     mut radar_rx: broadcast::Receiver<RadarFrame>,
     mut kick_rx: watch::Receiver<bool>,
@@ -847,7 +958,14 @@ async fn run_session_writer(
                 code: AuthErrorCode::SessionKicked,
                 message: "当前会话已被管理员强制断开".to_string(),
             };
-            let _ = write_encrypted_envelope(&mut writer, &tx_cipher, &mut tx_seq, &kicked_msg).await;
+            let _ = write_encrypted_envelope(
+                &mut writer,
+                &tx_cipher,
+                &mut tx_seq,
+                &kicked_msg,
+                &codec_work_limiter,
+            )
+            .await;
             break;
         }
         if *server_shutdown_rx.borrow() || *close_rx.borrow() {
@@ -863,7 +981,14 @@ async fn run_session_writer(
                         code: AuthErrorCode::SessionKicked,
                         message: "当前会话已被管理员强制断开".to_string(),
                     };
-                    let _ = write_encrypted_envelope(&mut writer, &tx_cipher, &mut tx_seq, &kicked_msg).await;
+                    let _ = write_encrypted_envelope(
+                        &mut writer,
+                        &tx_cipher,
+                        &mut tx_seq,
+                        &kicked_msg,
+                        &codec_work_limiter,
+                    )
+                    .await;
                     break;
                 }
                 if changed.is_err() {
@@ -884,11 +1009,18 @@ async fn run_session_writer(
             }
             maybe_reply = reply_rx.recv() => {
                 match maybe_reply {
-                    Some(envelope) => {
-                        if write_encrypted_envelope(&mut writer, &tx_cipher, &mut tx_seq, &envelope)
-                            .await
-                            .is_err()
-                        {
+                    Some(queued) => {
+                        let write_res = write_encrypted_envelope(
+                            &mut writer,
+                            &tx_cipher,
+                            &mut tx_seq,
+                            &queued.envelope,
+                            &codec_work_limiter,
+                        )
+                        .await;
+                        // Release session & global byte permits ONLY after transmission completes (`M7`).
+                        drop(queued);
+                        if write_res.is_err() {
                             break;
                         }
                     }
@@ -907,9 +1039,15 @@ async fn run_session_writer(
                         let rtt = latency_ms.load(Ordering::Relaxed).max(1);
                         let tailored = stamp_frame_for_session(frame, sub_state, rtt, &node_name);
                         let push_env = ServerEnvelope::RadarPush(Box::new(tailored));
-                        if write_encrypted_envelope(&mut writer, &tx_cipher, &mut tx_seq, &push_env)
-                            .await
-                            .is_err()
+                        if write_encrypted_envelope(
+                            &mut writer,
+                            &tx_cipher,
+                            &mut tx_seq,
+                            &push_env,
+                            &codec_work_limiter,
+                        )
+                        .await
+                        .is_err()
                         {
                             break;
                         }
@@ -928,13 +1066,14 @@ async fn run_session_writer(
 #[allow(clippy::too_many_arguments)]
 async fn run_session_reader(
     mut reader: OwnedReadHalf,
-    rx_cipher: DirectionalCipher,
+    rx_cipher: Arc<DirectionalCipher>,
     mut rx_seq: u64,
     session_id: String,
     device_name: String,
     session_cred_gen: u64,
     ctx: Arc<SharedServerContext>,
-    reply_tx: mpsc::Sender<ServerEnvelope>,
+    reply_tx: mpsc::Sender<QueuedOutboundReply>,
+    session_outbound_budget: Arc<Semaphore>,
     sub_tx: watch::Sender<RadarSubscription>,
     mut kick_rx: watch::Receiver<bool>,
     mut server_shutdown_rx: watch::Receiver<bool>,
@@ -964,6 +1103,7 @@ async fn run_session_reader(
                     MAX_FRAME_LEN,
                     MAX_DECOMPRESSED_LEN,
                     &ctx.ciphertext_budget,
+                    &ctx.codec_work_limiter,
                 ),
             ) => res,
         };
@@ -974,6 +1114,8 @@ async fn run_session_reader(
         };
 
         let mut revoke_self_after_reply = false;
+        let mut global_export_permit: Option<OwnedSemaphorePermit> = None;
+
         let maybe_reply = match envelope {
             ClientEnvelope::SubscribeRadar {
                 filter_st,
@@ -1004,7 +1146,12 @@ async fn run_session_reader(
                 Some(ServerEnvelope::StockInspectorReply { req_id, detail })
             }
             ClientEnvelope::QueryTimeMachineDays { req_id } => {
-                let days = ctx.runtime.storage().list_replay_days().unwrap_or_default();
+                let storage = ctx.runtime.storage().clone();
+                let days = tokio::task::spawn_blocking(move || storage.list_replay_days())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
                 Some(ServerEnvelope::TimeMachineDaysReply { req_id, days })
             }
             ClientEnvelope::QueryTimeMachineFrame {
@@ -1013,9 +1160,15 @@ async fn run_session_reader(
                 time_hhmmss,
                 ts_ms,
             } => {
-                let frame = resolve_replay_query_ts_ms(&trading_date, &time_hhmmss, ts_ms)
-                    .and_then(|target_ts| ctx.runtime.query_time_machine(&trading_date, target_ts))
-                    .map(Box::new);
+                let runtime = ctx.runtime.clone();
+                let frame = tokio::task::spawn_blocking(move || {
+                    resolve_replay_query_ts_ms(&trading_date, &time_hhmmss, ts_ms)
+                        .and_then(|target_ts| runtime.query_time_machine(&trading_date, target_ts))
+                        .map(Box::new)
+                })
+                .await
+                .ok()
+                .flatten();
                 Some(ServerEnvelope::TimeMachineFrameReply { req_id, frame })
             }
             ClientEnvelope::UploadStaticDict {
@@ -1023,7 +1176,10 @@ async fn run_session_reader(
                 sync_date,
                 entries,
             } => {
-                if !is_session_authorized(&ctx, &session_id, session_cred_gen) {
+                // R1: Hold rotation read-lock & re-verify authorization right before committing dict mutation.
+                let _rot_read = ctx.credential_rotation_gate.read().await;
+                if *kick_rx.borrow() || !is_session_authorized(&ctx, &session_id, session_cred_gen)
+                {
                     revoke_self_after_reply = true;
                     Some(ServerEnvelope::StaticDictUploadReply {
                         req_id,
@@ -1031,8 +1187,13 @@ async fn run_session_reader(
                         message: "当前会话已失效或已被吊销，请重新登录".to_string(),
                     })
                 } else {
-                    match ctx.runtime.import_static_dict_entries(&sync_date, &entries) {
-                        Ok(count) => {
+                    let runtime = ctx.runtime.clone();
+                    let import_res = tokio::task::spawn_blocking(move || {
+                        runtime.import_static_dict_entries(&sync_date, &entries)
+                    })
+                    .await;
+                    match import_res {
+                        Ok(Ok(count)) => {
                             ctx.runtime.log_audit(
                                 "INFO",
                                 format!(
@@ -1045,19 +1206,27 @@ async fn run_session_reader(
                                 message: format!("静态基因字典上传生效，共验收 {count} 只标的"),
                             })
                         }
-                        Err(err) => Some(ServerEnvelope::StaticDictUploadReply {
+                        Ok(Err(err)) => Some(ServerEnvelope::StaticDictUploadReply {
                             req_id,
                             accepted_count: 0,
                             message: format!("静态基因字典上传失败: {err}"),
+                        }),
+                        Err(_) => Some(ServerEnvelope::StaticDictUploadReply {
+                            req_id,
+                            accepted_count: 0,
+                            message: "静态基因字典导入工作线程异常".to_string(),
                         }),
                     }
                 }
             }
             ClientEnvelope::Ping { client_ts_ms } => {
+                // N8: Use checked_sub to prevent signed i64 overflow on untrusted timestamps (e.g. i64::MIN).
                 let server_ts_ms = now_epoch_ms();
-                if server_ts_ms >= client_ts_ms && (server_ts_ms - client_ts_ms) <= 60_000 {
-                    let est_ms = (server_ts_ms - client_ts_ms).clamp(1, 5_000) as u32;
-                    latency_ms.store(est_ms, Ordering::Relaxed);
+                if let Some(delta_ms) = server_ts_ms.checked_sub(client_ts_ms) {
+                    if (0..=60_000).contains(&delta_ms) {
+                        let est_ms = delta_ms.clamp(1, 5_000) as u32;
+                        latency_ms.store(est_ms, Ordering::Relaxed);
+                    }
                 }
                 Some(ServerEnvelope::Pong {
                     client_ts_ms,
@@ -1065,15 +1234,17 @@ async fn run_session_reader(
                 })
             }
             ClientEnvelope::AdminRpc { req_id, command } => {
-                let (response, kick_self) = execute_server_admin_rpc(
+                let (response, kick_self, export_permit) = execute_server_admin_rpc(
                     &ctx,
                     &session_id,
                     session_cred_gen,
                     &export_limiter,
+                    &mut kick_rx,
                     command,
                 )
                 .await;
                 revoke_self_after_reply = kick_self;
+                global_export_permit = export_permit;
                 Some(ServerEnvelope::AdminReply { req_id, response })
             }
             ClientEnvelope::Login { .. } => Some(ServerEnvelope::AuthErr {
@@ -1083,19 +1254,48 @@ async fn run_session_reader(
         };
 
         if let Some(reply) = maybe_reply {
-            if reply_tx.send(reply).await.is_err() {
+            let est_bytes = estimate_server_envelope_bytes(&reply)
+                .min(MAX_SESSION_OUTBOUND_QUEUE_BYTES) as u32;
+            let permit_res = tokio::time::timeout(
+                OUTBOUND_BUDGET_TIMEOUT,
+                session_outbound_budget
+                    .clone()
+                    .acquire_many_owned(est_bytes.max(1)),
+            )
+            .await;
+            let Ok(Ok(session_permit)) = permit_res else {
+                break;
+            };
+            let queued = QueuedOutboundReply {
+                envelope: reply,
+                _session_budget_permit: session_permit,
+                _global_export_permit: global_export_permit,
+            };
+            if reply_tx.send(queued).await.is_err() {
                 break;
             }
         }
 
         if revoke_self_after_reply {
-            let _ = reply_tx
-                .send(ServerEnvelope::AuthErr {
-                    code: AuthErrorCode::SessionKicked,
-                    message: "凭据代际已变更，当前旧会话已强制吊销，请使用新凭据重新登录"
-                        .to_string(),
-                })
-                .await;
+            let kick_env = ServerEnvelope::AuthErr {
+                code: AuthErrorCode::SessionKicked,
+                message: "凭据代际已变更，当前旧会话已强制吊销，请使用新凭据重新登录"
+                    .to_string(),
+            };
+            if let Ok(Ok(session_permit)) = tokio::time::timeout(
+                OUTBOUND_BUDGET_TIMEOUT,
+                session_outbound_budget.clone().acquire_many_owned(4 * 1024),
+            )
+            .await
+            {
+                let _ = reply_tx
+                    .send(QueuedOutboundReply {
+                        envelope: kick_env,
+                        _session_budget_permit: session_permit,
+                        _global_export_permit: None,
+                    })
+                    .await;
+            }
             graceful_drain_on_exit = true;
             break;
         }
@@ -1126,15 +1326,136 @@ async fn execute_server_admin_rpc(
     caller_session_id: &str,
     caller_cred_gen: u64,
     export_limiter: &Arc<Semaphore>,
+    kick_rx: &mut watch::Receiver<bool>,
     command: AdminCommand,
-) -> (AdminResponse, bool) {
-    // M2: Re-verify session registration & non-revoked credential generation before executing AdminRpc!
-    if !is_session_authorized(ctx, caller_session_id, caller_cred_gen) {
+) -> (AdminResponse, bool, Option<OwnedSemaphorePermit>) {
+    // Special path for ChangePassword: takes exclusive rotation write-lock (`R1`) so no concurrent
+    // login registration or other privileged mutation can cross the credential generation boundary.
+    if let AdminCommand::ChangePassword {
+        new_username,
+        old_password,
+        new_password,
+    } = command
+    {
+        let _rot_write = ctx.credential_rotation_gate.write().await;
+        if *kick_rx.borrow() || !is_session_authorized(ctx, caller_session_id, caller_cred_gen) {
+            return (
+                AdminResponse::Err {
+                    message: "当前会话已失效或已被吊销，请重新登录".to_string(),
+                },
+                true,
+                None,
+            );
+        }
+
+        let auth_permit = match tokio::time::timeout(
+            AUTH_WORK_ACQUIRE_TIMEOUT,
+            ctx.auth_work_limiter.clone().acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) | Err(_) => {
+                return (
+                    AdminResponse::Err {
+                        message: "服务端鉴权队列繁忙，请稍后重试".to_string(),
+                    },
+                    false,
+                    None,
+                );
+            }
+        };
+
+        let auth_clone = ctx.auth.clone();
+        let change_join = tokio::task::spawn_blocking(move || {
+            let _permit = auth_permit;
+            let res = auth_clone.change_credentials(new_username, &old_password, &new_password);
+            drop(old_password);
+            drop(new_password);
+            res
+        })
+        .await;
+
+        let res = match change_join {
+            Ok(r) => r,
+            Err(_) => {
+                return (
+                    AdminResponse::Err {
+                        message: "鉴权工作线程异常，改密失败".to_string(),
+                    },
+                    false,
+                    None,
+                );
+            }
+        };
+
+        return match res {
+            Ok(new_gen) => {
+                let active_admin = ctx.auth.admin_username();
+                let revoked_others: Vec<watch::Sender<bool>> = {
+                    let mut sessions = ctx.write_sessions();
+                    let stale_ids: Vec<String> = sessions
+                        .iter()
+                        .filter(|(_, entry)| entry.credential_generation < new_gen)
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    let mut kicks = Vec::with_capacity(stale_ids.len());
+                    for stale_id in stale_ids {
+                        if let Some(entry) = sessions.remove(&stale_id) {
+                            if stale_id != caller_session_id {
+                                kicks.push(entry.kick_tx);
+                            }
+                        }
+                    }
+                    kicks
+                };
+                let kicked_other_count = revoked_others.len();
+                for kick in revoked_others {
+                    let _ = kick.send(true);
+                }
+
+                ctx.runtime.log_audit(
+                    "INFO",
+                    format!(
+                        "会话 `{caller_session_id}` 已更新管理员凭据（账号 `{active_admin}`，代际={new_gen}，已吊销 {kicked_other_count} 个其他旧会话）"
+                    ),
+                );
+                (
+                    AdminResponse::Ok {
+                        message: format!(
+                            "管理员凭据已更新生效（当前账号: {active_admin}），所有旧会话已吊销，请重新登录"
+                        ),
+                    },
+                    true,
+                    None,
+                )
+            }
+            Err(err) => {
+                ctx.runtime.log_audit(
+                    "WARN",
+                    format!("会话 `{caller_session_id}` 修改管理员凭据被拒绝: {err}"),
+                );
+                (
+                    AdminResponse::Err {
+                        message: err.to_string(),
+                    },
+                    false,
+                    None,
+                )
+            }
+        };
+    }
+
+    // R1: Hold rotation read-lock across non-rotation AdminRpc authorization & execution,
+    // and cancel/abort immediately if this session gets kicked while awaiting.
+    let _rot_read = ctx.credential_rotation_gate.read().await;
+    if *kick_rx.borrow() || !is_session_authorized(ctx, caller_session_id, caller_cred_gen) {
         return (
             AdminResponse::Err {
                 message: "当前会话已失效或已被吊销，请重新登录".to_string(),
             },
             true,
+            None,
         );
     }
 
@@ -1159,7 +1480,7 @@ async fn execute_server_admin_rpc(
                 }
                 other => other,
             };
-            (resp, false)
+            (resp, false, None)
         }
         AdminCommand::KickSession { session_id } => {
             let removed = ctx.write_sessions().remove(&session_id);
@@ -1184,110 +1505,7 @@ async fn execute_server_admin_rpc(
                     message: format!("未找到在线会话 `{session_id}`"),
                 },
             };
-            (resp, false)
-        }
-        AdminCommand::ChangePassword {
-            new_username,
-            old_password,
-            new_password,
-        } => {
-            // H3: Gate Argon2id password change behind bounded Semaphore + spawn_blocking!
-            let auth_permit = match tokio::time::timeout(
-                AUTH_WORK_ACQUIRE_TIMEOUT,
-                ctx.auth_work_limiter.clone().acquire_owned(),
-            )
-            .await
-            {
-                Ok(Ok(permit)) => permit,
-                Ok(Err(_)) | Err(_) => {
-                    return (
-                        AdminResponse::Err {
-                            message: "服务端鉴权队列繁忙，请稍后重试".to_string(),
-                        },
-                        false,
-                    );
-                }
-            };
-
-            let auth_clone = ctx.auth.clone();
-            let change_join = tokio::task::spawn_blocking(move || {
-                let _permit = auth_permit;
-                let res =
-                    auth_clone.change_credentials(new_username, &old_password, &new_password);
-                drop(old_password);
-                drop(new_password);
-                res
-            })
-            .await;
-
-            let res = match change_join {
-                Ok(r) => r,
-                Err(_) => {
-                    return (
-                        AdminResponse::Err {
-                            message: "鉴权工作线程异常，改密失败".to_string(),
-                        },
-                        false,
-                    );
-                }
-            };
-
-            match res {
-                Ok(()) => {
-                    let new_gen = ctx.auth.credential_generation();
-                    let active_admin = ctx.auth.admin_username();
-
-                    // M2: Immediately revoke ALL active sessions from older credential generations!
-                    let revoked_others: Vec<watch::Sender<bool>> = {
-                        let mut sessions = ctx.write_sessions();
-                        let stale_ids: Vec<String> = sessions
-                            .iter()
-                            .filter(|(_, entry)| entry.credential_generation < new_gen)
-                            .map(|(id, _)| id.clone())
-                            .collect();
-                        let mut kicks = Vec::with_capacity(stale_ids.len());
-                        for stale_id in stale_ids {
-                            if let Some(entry) = sessions.remove(&stale_id) {
-                                if stale_id != caller_session_id {
-                                    kicks.push(entry.kick_tx);
-                                }
-                            }
-                        }
-                        kicks
-                    };
-                    let kicked_other_count = revoked_others.len();
-                    for kick in revoked_others {
-                        let _ = kick.send(true);
-                    }
-
-                    ctx.runtime.log_audit(
-                        "INFO",
-                        format!(
-                            "会话 `{caller_session_id}` 已更新管理员凭据（账号 `{active_admin}`，代际={new_gen}，已吊销 {kicked_other_count} 个其他旧会话）"
-                        ),
-                    );
-                    (
-                        AdminResponse::Ok {
-                            message: format!(
-                                "管理员凭据已更新生效（当前账号: {active_admin}），所有旧会话已吊销，请重新登录"
-                            ),
-                        },
-                        true,
-                    )
-                }
-                Err(err) => {
-                    ctx.runtime.log_audit(
-                        "WARN",
-                        format!("会话 `{caller_session_id}` 修改管理员凭据被拒绝: {err}"),
-                    );
-                    (
-                        AdminResponse::Err {
-                            message: err.to_string(),
-                        },
-                        false,
-                    )
-                }
-            }
+            (resp, false, None)
         }
         AdminCommand::ClearBannedIps => {
             let cleared = ctx.auth.clear_banned_ips();
@@ -1300,16 +1518,19 @@ async fn execute_server_admin_rpc(
                     message: format!("已清空 IP 临时封禁与失败记录（共清理 {cleared} 条）"),
                 },
                 false,
+                None,
             )
         }
         AdminCommand::ExportReplayDay { trading_date } => {
-            // M7: Serialize export RPCs to 1 in-flight per session and offload bounded Zstd stream.
+            // M7: Serialize export RPCs to 1 in-flight per session AND reserve global byte budget
+            // retained until the writer finishes flushing the payload to TCP!
             let Ok(export_permit) = export_limiter.clone().try_acquire_owned() else {
                 return (
                     AdminResponse::Err {
                         message: "当前会话已有正在进行的录像导出任务，请稍候重试".to_string(),
                     },
                     false,
+                    None,
                 );
             };
             let storage = ctx.runtime.storage().clone();
@@ -1319,44 +1540,89 @@ async fn execute_server_admin_rpc(
                 storage.export_replay_day_zstd(&date_for_task)
             })
             .await;
-            let resp = match export_join {
-                Ok(Ok(zstd_blob)) => AdminResponse::ReplayExportPayload {
-                    trading_date,
-                    zstd_blob,
-                },
-                Ok(Err(e)) => AdminResponse::Err {
-                    message: e.to_string(),
-                },
-                Err(_) => AdminResponse::Err {
-                    message: "录像导出工作线程异常".to_string(),
-                },
-            };
-            (resp, false)
+            match export_join {
+                Ok(Ok(zstd_blob)) => {
+                    let reserve_bytes =
+                        zstd_blob.len().clamp(1, MAX_GLOBAL_EXPORT_BYTES) as u32;
+                    match tokio::time::timeout(
+                        OUTBOUND_BUDGET_TIMEOUT,
+                        ctx.global_export_budget
+                            .clone()
+                            .acquire_many_owned(reserve_bytes),
+                    )
+                    .await
+                    {
+                        Ok(Ok(global_permit)) => (
+                            AdminResponse::ReplayExportPayload {
+                                trading_date,
+                                zstd_blob,
+                            },
+                            false,
+                            Some(global_permit),
+                        ),
+                        _ => (
+                            AdminResponse::Err {
+                                message: "服务端全局录像导出带宽配额繁忙，请稍后重试".to_string(),
+                            },
+                            false,
+                            None,
+                        ),
+                    }
+                }
+                Ok(Err(e)) => (
+                    AdminResponse::Err {
+                        message: e.to_string(),
+                    },
+                    false,
+                    None,
+                ),
+                Err(_) => (
+                    AdminResponse::Err {
+                        message: "录像导出工作线程异常".to_string(),
+                    },
+                    false,
+                    None,
+                ),
+            }
         }
+        AdminCommand::ChangePassword { .. } => unreachable!("handled above under exclusive write lock"),
         engine_cmd => {
             let sessions = ctx.snapshot_sessions();
-            let resp = ctx.runtime.execute_admin_command(engine_cmd, sessions).await;
-            (resp, false)
+            let resp = tokio::select! {
+                biased;
+                _ = kick_rx.changed() => {
+                    return (
+                        AdminResponse::Err {
+                            message: "当前会话在指令执行期间已被强制踢出".to_string(),
+                        },
+                        true,
+                        None,
+                    );
+                }
+                out = ctx.runtime.execute_admin_command(engine_cmd, sessions) => out,
+            };
+            (resp, false, None)
         }
     }
 }
 
 async fn read_encrypted_envelope_bounded(
     reader: &mut OwnedReadHalf,
-    rx_cipher: &DirectionalCipher,
+    rx_cipher: &Arc<DirectionalCipher>,
     rx_seq: &mut u64,
     max_frame_len: usize,
     max_decompressed_len: usize,
     ciphertext_budget: &Arc<Semaphore>,
+    codec_work_limiter: &Arc<Semaphore>,
 ) -> Result<ClientEnvelope, SessionWireError> {
     let mut len_bytes = [0u8; 4];
     reader.read_exact(&mut len_bytes).await?;
     let frame_len = decode_frame_len_bounded(len_bytes, max_frame_len)?;
     let permit_count = u32::try_from(frame_len).map_err(|_| SessionWireError::Wire)?;
     // H2: Acquire global in-flight ciphertext byte budget BEFORE allocating frame buffer!
-    let _budget_permit = tokio::time::timeout(
+    let budget_permit = tokio::time::timeout(
         CIPHERTEXT_BUDGET_TIMEOUT,
-        ciphertext_budget.acquire_many(permit_count),
+        ciphertext_budget.clone().acquire_many_owned(permit_count),
     )
     .await
     .map_err(|_| SessionWireError::Io)?
@@ -1368,21 +1634,56 @@ async fn read_encrypted_envelope_bounded(
     *rx_seq = rx_seq
         .checked_add(1)
         .ok_or(SessionWireError::SeqOverflow)?;
-    let env = rx_cipher.decode_payload_bounded(seq, &ciphertext, max_decompressed_len)?;
+
+    // H3 residual: Offload AEAD decrypt + Zstd inflate + MsgPack decode to bounded blocking pool
+    // while retaining the ciphertext byte budget permit until decode finishes.
+    let codec_permit = tokio::time::timeout(
+        CODEC_WORK_ACQUIRE_TIMEOUT,
+        codec_work_limiter.clone().acquire_owned(),
+    )
+    .await
+    .map_err(|_| SessionWireError::Io)?
+    .map_err(|_| SessionWireError::Io)?;
+    let cipher = rx_cipher.clone();
+    let env = tokio::task::spawn_blocking(move || {
+        let _budget = budget_permit;
+        let _codec = codec_permit;
+        cipher.decode_payload_bounded(seq, &ciphertext, max_decompressed_len)
+    })
+    .await
+    .map_err(|_| SessionWireError::Io)??;
     Ok(env)
 }
 
 async fn write_encrypted_envelope(
     writer: &mut OwnedWriteHalf,
-    tx_cipher: &DirectionalCipher,
+    tx_cipher: &Arc<DirectionalCipher>,
     tx_seq: &mut u64,
     envelope: &ServerEnvelope,
+    codec_work_limiter: &Arc<Semaphore>,
 ) -> Result<(), SessionWireError> {
     let seq = *tx_seq;
     *tx_seq = tx_seq
         .checked_add(1)
         .ok_or(SessionWireError::SeqOverflow)?;
-    let encoded = tx_cipher.encode_frame(seq, envelope)?;
+
+    // H3 residual: Offload heavy Zstd/MsgPack/AEAD frame encoding to bounded blocking workers.
+    let codec_permit = tokio::time::timeout(
+        CODEC_WORK_ACQUIRE_TIMEOUT,
+        codec_work_limiter.clone().acquire_owned(),
+    )
+    .await
+    .map_err(|_| SessionWireError::Io)?
+    .map_err(|_| SessionWireError::Io)?;
+    let cipher = tx_cipher.clone();
+    let env_owned = envelope.clone();
+    let encoded = tokio::task::spawn_blocking(move || {
+        let _codec = codec_permit;
+        cipher.encode_frame(seq, &env_owned)
+    })
+    .await
+    .map_err(|_| SessionWireError::Io)??;
+
     tokio::time::timeout(SOCKET_WRITE_TIMEOUT, async {
         writer.write_all(&encoded).await?;
         writer.flush().await?;

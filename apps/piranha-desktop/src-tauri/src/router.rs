@@ -9,7 +9,7 @@
 //! - `RunMode::CloudOnly`: runs strictly against `piranha-server` without local fallback.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
@@ -116,6 +116,15 @@ pub enum RouterError {
     #[error("本地数据查询或读取失败: {0}")]
     LocalOperation(String),
 
+    #[error("本地信任指纹库读写异常（已拒绝降级放行）: {0}")]
+    TrustStoreFailed(String),
+
+    #[error("连接尝试已被更新的模式切换或主动断开操作取消")]
+    StaleConnectionAttempt,
+
+    #[error("云端管理变更指令执行结果未知（连接中断或超时），已中止回退本地执行以防误改本地库: {0}")]
+    CloudMutationOutcomeUnknown(String),
+
     #[error("路由器后台调度协程已停止")]
     RouterStopped,
 }
@@ -126,9 +135,10 @@ enum SupervisorAction {
         reply: oneshot::Sender<RouterConnectionState>,
     },
     InstallCloud {
+        attempt_gen: u64,
         config: CloudConnectionConfig,
         client: CloudClient,
-        reply: oneshot::Sender<RouterConnectionState>,
+        reply: oneshot::Sender<Result<RouterConnectionState, RouterError>>,
     },
     DisconnectCloud {
         reply: oneshot::Sender<RouterConnectionState>,
@@ -147,6 +157,8 @@ struct RouterShared {
     saved_cloud_config: RwLock<Option<CloudConnectionConfig>>,
     local_preferred_work_mode: RwLock<EngineWorkMode>,
     local_active_flag: Arc<AtomicBool>,
+    /// Monotonically incremented on every disconnect, mode switch, or shutdown (`N2`).
+    conn_generation: Arc<AtomicU64>,
     frame_tx: broadcast::Sender<RadarFrame>,
     latest_tx: watch::Sender<Option<RadarFrame>>,
     latest_rx: watch::Receiver<Option<RadarFrame>>,
@@ -246,6 +258,7 @@ impl EngineSourceRouter {
             saved_cloud_config: RwLock::new(None),
             local_preferred_work_mode: RwLock::new(EngineWorkMode::Auto),
             local_active_flag,
+            conn_generation: Arc::new(AtomicU64::new(1)),
             frame_tx,
             latest_tx,
             latest_rx,
@@ -313,42 +326,75 @@ impl EngineSourceRouter {
         reply_rx.await.map_err(|_| RouterError::RouterStopped)
     }
 
+    /// Probes a remote `piranha-server`'s authenticated Ed25519 identity SHA-256 fingerprint
+    /// WITHOUT transmitting any administrator credentials (`N1`).
+    pub async fn probe_server_fingerprint(&self, addr: &str) -> Result<String, RouterError> {
+        let fp =
+            CloudClient::probe_server_fingerprint(addr, self.inner.config.client_options()).await?;
+        Ok(fp)
+    }
+
     /// Connects to a remote `piranha-server` via authenticated encrypted `PRNH` binary TCP,
-    /// enforcing explicit or TOFU-pinned Ed25519 server identity, persists verified TOFU pin in
-    /// local SQLite `kv_meta`, activates live streaming, puts the embedded local engine into
-    /// `ForceSleep`, and updates routing state.
+    /// enforcing explicit or previously pinned Ed25519 server identity BEFORE sending `Login`
+    /// credentials (`N1`), failing closed on trust-store read/write errors, tagging the attempt
+    /// with a monotonic connection generation (`N2`), and updating routing state.
     pub async fn connect_cloud(
         &self,
         mut config: CloudConnectionConfig,
     ) -> Result<RouterConnectionState, RouterError> {
-        let trimmed_addr = config.addr.trim().to_string();
-        let tofu_key = format!("tofu_server_fp:{trimmed_addr}");
+        let canonical_addr = canonical_endpoint_addr(&config.addr);
+        if canonical_addr.is_empty() {
+            return Err(RouterError::Cloud(CloudClientError::InvalidConfig(
+                "云端服务器地址不能为空".to_string(),
+            )));
+        }
+        config.addr = canonical_addr.clone();
+        let tofu_key = format!("tofu_server_fp:{canonical_addr}");
+        let attempt_gen = self.inner.conn_generation.load(Ordering::SeqCst);
 
-        // H1 TOFU Enforcement: when no explicit fingerprint override is supplied, enforce any
-        // previously trusted Ed25519 fingerprint for this endpoint stored in local SQLite kv_meta.
+        // N1 Fail-Closed Trust-Store Lookup: propagate storage read errors instead of ignoring them!
         let has_explicit_fp = config
             .expected_server_fingerprint
             .as_deref()
             .map(str::trim)
             .is_some_and(|s| !s.is_empty());
-        if !has_explicit_fp && !trimmed_addr.is_empty() {
-            if let Ok(Some(pinned_fp)) = self.inner.local_runtime.storage().get_kv(&tofu_key) {
+        if !has_explicit_fp {
+            let stored_pin = self
+                .inner
+                .local_runtime
+                .storage()
+                .get_kv(&tofu_key)
+                .map_err(|e| RouterError::TrustStoreFailed(e.to_string()))?;
+            if let Some(pinned_fp) = stored_pin {
                 if !pinned_fp.trim().is_empty() {
                     config.expected_server_fingerprint = Some(pinned_fp);
                 }
             }
         }
 
+        // If `expected_server_fingerprint` is still None (first-ever connection with no out-of-band
+        // pin), `CloudClient::connect_with_options` performs the handshake ONLY, closes TCP BEFORE
+        // sending Login credentials, and returns `UnpinnedServerIdentity { observed_fingerprint }`.
         let client =
             CloudClient::connect_with_options(config.clone(), self.inner.config.client_options())
                 .await?;
         let verified_fp = client.session_info().server_fingerprint.clone();
-        if !trimmed_addr.is_empty() {
-            let _ = self
-                .inner
-                .local_runtime
-                .storage()
-                .set_kv(&tofu_key, &verified_fp);
+
+        // N2: If a disconnect or mode change occurred while connecting, abort BEFORE persisting pin!
+        if attempt_gen != self.inner.conn_generation.load(Ordering::SeqCst) {
+            client.disconnect();
+            return Err(RouterError::StaleConnectionAttempt);
+        }
+
+        // N1 Fail-Closed Pin Persistence: if persisting the verified pin fails, disconnect & fail!
+        if let Err(err) = self
+            .inner
+            .local_runtime
+            .storage()
+            .set_kv(&tofu_key, &verified_fp)
+        {
+            client.disconnect();
+            return Err(RouterError::TrustStoreFailed(err.to_string()));
         }
         // Pin the verified fingerprint onto saved config so automatic failback probes enforce it!
         config.expected_server_fingerprint = Some(verified_fp);
@@ -357,13 +403,14 @@ impl EngineSourceRouter {
         self.inner
             .action_tx
             .send(SupervisorAction::InstallCloud {
+                attempt_gen,
                 config,
                 client,
                 reply: reply_tx,
             })
             .await
             .map_err(|_| RouterError::RouterStopped)?;
-        reply_rx.await.map_err(|_| RouterError::RouterStopped)
+        reply_rx.await.map_err(|_| RouterError::RouterStopped)?
     }
 
     /// Disconnects the active cloud session and clears saved auto-reconnect credentials.
@@ -464,6 +511,10 @@ impl EngineSourceRouter {
 
     /// Executes an administrative RPC command against the active engine (encrypted TCP when
     /// `CloudConnected`, embedded `CoreEngineRuntime` when local is active).
+    ///
+    /// N3: Transparent cloud->local fallback is permitted ONLY for read-only queries. Any
+    /// mutating admin command whose cloud RPC fails or times out returns an explicit
+    /// `CloudMutationOutcomeUnknown` error instead of silently replaying against the local DB!
     pub async fn execute_admin_command(
         &self,
         command: AdminCommand,
@@ -473,6 +524,9 @@ impl EngineSourceRouter {
             match cloud.execute_admin(command.clone()).await {
                 Ok(resp) => return Ok(resp),
                 Err(err) if mode == RunMode::CloudOnly => return Err(RouterError::Cloud(err)),
+                Err(err) if !is_read_only_admin_command(&command) => {
+                    return Err(RouterError::CloudMutationOutcomeUnknown(err.to_string()));
+                }
                 Err(_) => {}
             }
         } else if mode == RunMode::CloudOnly {
@@ -607,6 +661,19 @@ struct SupervisorState {
     last_error: Option<String>,
 }
 
+#[inline]
+fn canonical_endpoint_addr(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase()
+}
+
+#[inline]
+fn is_read_only_admin_command(cmd: &AdminCommand) -> bool {
+    matches!(
+        cmd,
+        AdminCommand::GetOverview | AdminCommand::ExportReplayDay { .. }
+    )
+}
+
 async fn run_supervisor_task(
     shared: Arc<RouterShared>,
     mut action_rx: mpsc::Receiver<SupervisorAction>,
@@ -614,7 +681,7 @@ async fn run_supervisor_task(
     local_shutdown_tx: watch::Sender<bool>,
 ) {
     let mut local_frames = shared.local_runtime.subscribe_frames();
-    let (probe_tx, mut probe_rx) = mpsc::channel::<Result<CloudClient, String>>(4);
+    let (probe_tx, mut probe_rx) = mpsc::channel::<(u64, Result<CloudClient, String>)>(4);
 
     let mut st = SupervisorState {
         run_mode: shared.config.initial_mode,
@@ -661,11 +728,13 @@ async fn run_supervisor_task(
                 };
                 match action {
                     SupervisorAction::Shutdown => {
+                        shared.conn_generation.fetch_add(1, Ordering::SeqCst);
                         clear_cloud_client(&shared, &mut st);
                         deactivate_local(&shared, &mut st, &local_wake_tx).await;
                         break;
                     }
                     SupervisorAction::SetRunMode { mode, reply } => {
+                        shared.conn_generation.fetch_add(1, Ordering::SeqCst);
                         st.run_mode = mode;
                         st.last_error = None;
                         match mode {
@@ -705,7 +774,18 @@ async fn run_supervisor_task(
                         let snapshot = publish_status(&shared, &st);
                         let _ = reply.send(snapshot);
                     }
-                    SupervisorAction::InstallCloud { config, client, reply } => {
+                    SupervisorAction::InstallCloud {
+                        attempt_gen,
+                        config,
+                        client,
+                        reply,
+                    } => {
+                        // N2: Discard stale connect completion if disconnect / mode change occurred!
+                        if attempt_gen != shared.conn_generation.load(Ordering::SeqCst) {
+                            client.disconnect();
+                            let _ = reply.send(Err(RouterError::StaleConnectionAttempt));
+                            continue;
+                        }
                         if st.run_mode == RunMode::LocalOnly {
                             st.run_mode = RunMode::CloudPreferred;
                         }
@@ -713,9 +793,10 @@ async fn run_supervisor_task(
                         *shared.write_saved_config() = Some(config);
                         install_active_cloud(&shared, &mut st, &local_wake_tx, client).await;
                         let snapshot = publish_status(&shared, &st);
-                        let _ = reply.send(snapshot);
+                        let _ = reply.send(Ok(snapshot));
                     }
                     SupervisorAction::DisconnectCloud { reply } => {
+                        shared.conn_generation.fetch_add(1, Ordering::SeqCst);
                         st.cloud_config = None;
                         *shared.write_saved_config() = None;
                         clear_cloud_client(&shared, &mut st);
@@ -758,10 +839,17 @@ async fn run_supervisor_task(
 
             maybe_probe = probe_rx.recv() => {
                 st.probe_in_flight = false;
-                if let Some(probe_res) = maybe_probe {
+                if let Some((probe_gen, probe_res)) = maybe_probe {
+                    let current_gen = shared.conn_generation.load(Ordering::SeqCst);
+                    // N2: Ignore & immediately disconnect any stale probe from an older generation
+                    // (e.g. user clicked Disconnect or switched to LocalOnly while probe was in flight).
+                    let probe_is_valid = probe_gen == current_gen
+                        && st.cloud_config.is_some()
+                        && st.run_mode != RunMode::LocalOnly
+                        && st.cloud.is_none();
                     match probe_res {
                         Ok(new_client) => {
-                            if st.run_mode != RunMode::LocalOnly && st.cloud.is_none() {
+                            if probe_is_valid {
                                 install_active_cloud(&shared, &mut st, &local_wake_tx, new_client).await;
                                 publish_status(&shared, &st);
                             } else {
@@ -769,8 +857,10 @@ async fn run_supervisor_task(
                             }
                         }
                         Err(err_msg) => {
-                            st.last_error = Some(err_msg);
-                            publish_status(&shared, &st);
+                            if probe_is_valid {
+                                st.last_error = Some(err_msg);
+                                publish_status(&shared, &st);
+                            }
                         }
                     }
                 }
@@ -838,13 +928,14 @@ async fn run_supervisor_task(
                 {
                     if let Some(cfg) = st.cloud_config.clone() {
                         st.probe_in_flight = true;
+                        let probe_gen = shared.conn_generation.load(Ordering::SeqCst);
                         let opts = shared.config.client_options();
                         let tx = probe_tx.clone();
                         tokio::spawn(async move {
                             let res = CloudClient::connect_with_options(cfg, opts)
                                 .await
                                 .map_err(|e| e.to_string());
-                            let _ = tx.send(res).await;
+                            let _ = tx.send((probe_gen, res)).await;
                         });
                     }
                 }
@@ -1423,6 +1514,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let blackhole_id = ServerIdentityKeypair::generate();
+        let blackhole_fp = blackhole_id.fingerprint_hex();
         let blackhole_task = tokio::spawn(async move {
             let Ok((mut stream, _)) = listener.accept().await else {
                 return;
@@ -1497,10 +1589,34 @@ mod tests {
                 username: "admin".to_string(),
                 password: "test-password".to_string(),
                 device_name: "Watchdog-Test".to_string(),
-                expected_server_fingerprint: None,
+                expected_server_fingerprint: Some(blackhole_fp),
             })
             .await
             .unwrap();
+
+        // N3: Mutating AdminCommand (`DeleteReplayDay`) timing out on blackhole cloud MUST NOT
+        // silently replay against local SQLite — it returns `CloudMutationOutcomeUnknown`!
+        let ts_day = shanghai_ts_ms(2026, 11, 30, 10, 0, 0, 0).unwrap();
+        router.local_runtime().perform_cold_start_pull_at(ts_day).await;
+        let local_days_before = router.local_runtime().storage().list_replay_days().unwrap();
+        assert!(local_days_before.iter().any(|d| d.trading_date == "2026-11-30"));
+        let mut_err = router
+            .execute_admin_command(AdminCommand::DeleteReplayDay {
+                trading_date: "2026-11-30".to_string(),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(mut_err, RouterError::CloudMutationOutcomeUnknown(_)),
+            "failed cloud mutation must NEVER fall back to local DB, got {mut_err:?}"
+        );
+        let local_days_after = router.local_runtime().storage().list_replay_days().unwrap();
+        assert!(
+            local_days_after
+                .iter()
+                .any(|d| d.trading_date == "2026-11-30"),
+            "local 2026-11-30 archive must remain intact (never deleted on cloud timeout)"
+        );
 
         let frame = tokio::time::timeout(Duration::from_millis(2_000), async {
             loop {
@@ -1555,6 +1671,7 @@ mod tests {
         .unwrap();
         let bound_addr = server.local_addr();
         let addr_str = bound_addr.to_string();
+        let server_fp = server.server_fingerprint();
 
         let local_runtime = build_in_memory_runtime("local-rpc", EngineSourceBadge::LocalStandalone);
         let router = EngineSourceRouter::with_local_runtime(
@@ -1571,14 +1688,14 @@ mod tests {
             },
         );
 
-        // 1. Bad password must return typed AuthRejected error.
+        // 1. Bad password (with verified pin) must return typed AuthRejected error.
         let bad_err = router
             .connect_cloud(CloudConnectionConfig {
                 addr: addr_str.clone(),
                 username: "admin".to_string(),
                 password: "WrongPassword000".to_string(),
                 device_name: "Test-Client".to_string(),
-                expected_server_fingerprint: None,
+                expected_server_fingerprint: Some(server_fp.clone()),
             })
             .await
             .unwrap_err();
@@ -1597,7 +1714,7 @@ mod tests {
                 username: "admin".to_string(),
                 password: "RightSecret999".to_string(),
                 device_name: "Test-Client".to_string(),
-                expected_server_fingerprint: None,
+                expected_server_fingerprint: Some(server_fp),
             })
             .await
             .unwrap();
@@ -1715,7 +1832,28 @@ mod tests {
         let local_runtime = build_in_memory_runtime("local-tofu", EngineSourceBadge::LocalStandalone);
         let router = EngineSourceRouter::with_local_runtime(local_runtime, RouterConfig::default());
 
-        // 1. Explicit wrong pin must fail handshake immediately BEFORE sending Login credentials!
+        // 1. Unpinned first-ever connection MUST refuse BEFORE sending credentials (`N1`)!
+        let unpinned_err = router
+            .connect_cloud(CloudConnectionConfig {
+                addr: addr_str.clone(),
+                username: "admin".to_string(),
+                password: "LegitPass#2026".to_string(),
+                device_name: "Pin-Test".to_string(),
+                expected_server_fingerprint: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            unpinned_err,
+            RouterError::Cloud(CloudClientError::UnpinnedServerIdentity { ref observed_fingerprint, .. })
+                if observed_fingerprint == &legit_fp
+        ));
+
+        // 1b. Explicit probe_server_fingerprint returns Ed25519 fingerprint without credentials.
+        let probed_fp = router.probe_server_fingerprint(&addr_str).await.unwrap();
+        assert_eq!(probed_fp, legit_fp);
+
+        // 1c. Explicit wrong pin must fail handshake immediately BEFORE sending Login credentials!
         let wrong_fp = "0".repeat(64);
         let wrong_pin_err = router
             .connect_cloud(CloudConnectionConfig {
@@ -1732,14 +1870,15 @@ mod tests {
             RouterError::Cloud(CloudClientError::HandshakeFailed(_))
         ));
 
-        // 2. First connection with None establishes TOFU pin in local SQLite & surfaces fingerprint
+        // 2. Approved explicit fingerprint succeeds, persists pin in SQLite, and subsequent
+        // reconnect with None enforces the stored pin automatically.
         let state = router
             .connect_cloud(CloudConnectionConfig {
                 addr: addr_str.clone(),
                 username: "admin".to_string(),
                 password: "LegitPass#2026".to_string(),
                 device_name: "Pin-Test".to_string(),
-                expected_server_fingerprint: None,
+                expected_server_fingerprint: Some(probed_fp),
             })
             .await
             .unwrap();

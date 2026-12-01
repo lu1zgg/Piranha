@@ -18,6 +18,10 @@ import {
   type SecondarySubTab,
 } from '../types/piranha';
 
+function fmtFiniteFixed(value: number, digits: number): string {
+  return Number.isFinite(value) ? value.toFixed(digits) : '--';
+}
+
 function regRiskClasses(level: RegulatoryRiskLevel): string {
   switch (level) {
     case 'Triggered':
@@ -208,19 +212,19 @@ export function AuctionLadderRegView() {
                             : 'text-[#E6EBF2]'
                         }
                       >
-                        +{row.dev_10d_pct.toFixed(1)}%
+                        +{fmtFiniteFixed(row.dev_10d_pct, 1)}%
                       </span>
                       <span className="text-[#5C6677]">
                         {' '}
-                        / {row.threshold_10d_pct.toFixed(0)}%
+                        / {fmtFiniteFixed(row.threshold_10d_pct, 0)}%
                       </span>
                     </td>
 
                     <td className="py-2 px-2 text-right mono-num">
-                      <span className="text-[#E6EBF2]">+{row.dev_30d_pct.toFixed(1)}%</span>
+                      <span className="text-[#E6EBF2]">+{fmtFiniteFixed(row.dev_30d_pct, 1)}%</span>
                       <span className="text-[#5C6677]">
                         {' '}
-                        / {row.threshold_30d_pct.toFixed(0)}%
+                        / {fmtFiniteFixed(row.threshold_30d_pct, 0)}%
                       </span>
                     </td>
 

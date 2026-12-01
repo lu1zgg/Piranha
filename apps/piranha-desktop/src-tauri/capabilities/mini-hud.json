@@ -1,0 +1,13 @@
+{
+  "identifier": "mini-hud",
+  "description": "Minimal read-only and floating window capabilities strictly scoped to MiniHUD",
+  "windows": [
+    "mini-hud"
+  ],
+  "permissions": [
+    "core:window:allow-set-always-on-top",
+    "core:window:allow-start-dragging",
+    "core:window:allow-close",
+    "core:event:default"
+  ]
+}

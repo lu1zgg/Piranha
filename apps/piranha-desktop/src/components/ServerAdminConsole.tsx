@@ -48,6 +48,8 @@ export function ServerAdminConsole() {
   const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
   const [expectedFingerprint, setExpectedFingerprint] = useState('');
+  const [probingFp, setProbingFp] = useState(false);
+  const [probeNotice, setProbeNotice] = useState<string | null>(null);
   const [deviceName] = useState('Piranha-Desktop');
 
   // Panel 3: THS cookie input
@@ -77,13 +79,30 @@ export function ServerAdminConsole() {
 
   const currentRunMode: RunMode = connectionState?.run_mode ?? 'CloudPreferred';
 
-  const onLoginSubmit = (e: React.FormEvent) => {
+  const onProbeFingerprint = async () => {
+    setProbingFp(true);
+    setProbeNotice(null);
+    try {
+      const { probeServerFingerprint } = await import('../api/tauriBridge');
+      const fp = await probeServerFingerprint(addr);
+      setExpectedFingerprint(fp);
+      setProbeNotice(`已探测服务端指纹 sha256:${fp.slice(0, 16)}…，请与 VPS 控制台核对一致后再登录`);
+    } catch (err) {
+      setProbeNotice(`探测指纹失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setProbingFp(false);
+    }
+  };
+
+  const onLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmedFp = expectedFingerprint.trim();
-    void handleConnectCloud({
+    const submittedPassword = password;
+    setPassword('');
+    await handleConnectCloud({
       addr,
       username,
-      password,
+      password: submittedPassword,
       device_name: deviceName,
       expected_server_fingerprint: trimmedFp ? trimmedFp : null,
     });
@@ -177,11 +196,22 @@ export function ServerAdminConsole() {
             type="text"
             value={expectedFingerprint}
             onChange={(e) => setExpectedFingerprint(e.target.value)}
-            placeholder="Ed25519 指纹 (可选/首次TOFU自动固定)"
+            placeholder="Ed25519 指纹 (首次连接需先探测并核对)"
             aria-label="服务端 Ed25519 指纹"
             data-testid="admin-fingerprint-input"
             className="piranha-input mono-num w-[220px]"
           />
+
+          <button
+            type="button"
+            disabled={adminBusy || probingFp || !addr.trim()}
+            onClick={() => void onProbeFingerprint()}
+            data-testid="admin-probe-fp-btn"
+            className="piranha-btn"
+          >
+            <Shield className="w-3.5 h-3.5" strokeWidth={1.5} />
+            <span>{probingFp ? '探测中' : '探测指纹'}</span>
+          </button>
 
           <select
             value={currentRunMode}
@@ -228,6 +258,15 @@ export function ServerAdminConsole() {
           <span>刷新遥测</span>
         </button>
       </form>
+
+      {probeNotice && (
+        <div
+          className="shrink-0 px-3 py-1 bg-[#101318] hairline-b text-[11px] text-[#38BDF8] mono-num"
+          data-testid="admin-probe-notice"
+        >
+          {probeNotice}
+        </div>
+      )}
 
       {/* 6 Structured 1px-Hairline Operational Panels */}
       <div className="flex-1 min-h-0 piranha-scroll p-3">

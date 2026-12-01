@@ -19,20 +19,31 @@ use tauri::Manager;
 use crate::commands::{spawn_event_bridge, AppState};
 use crate::router::{EngineSourceRouter, RouterConfig};
 
-fn resolve_local_db_path(app: &tauri::App) -> PathBuf {
-    if let Ok(mut dir) = app.path().app_data_dir() {
-        let _ = std::fs::create_dir_all(&dir);
-        dir.push("piranha_local.db");
-        return dir;
+fn resolve_local_db_path(app: &tauri::App) -> Result<PathBuf, String> {
+    // N7: Fail closed if private app_data_dir cannot be resolved; NEVER fall back to shared temp_dir!
+    let mut dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("无法解析应用私有数据目录，拒绝降级到公共临时目录: {e}"))?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("创建应用私有数据目录失败 ({}): {e}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
     }
-    std::env::temp_dir().join("piranha_local.db")
+    dir.push("piranha_local.db");
+    Ok(dir)
 }
 
 /// Builds and launches the Piranha Tauri v2 desktop application.
 pub fn run() {
     let builder = tauri::Builder::default()
         .setup(|app| {
-            let db_path = resolve_local_db_path(app);
+            let db_path = resolve_local_db_path(app).map_err(|msg| {
+                Box::new(std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg))
+                    as Box<dyn std::error::Error>
+            })?;
             let config = RouterConfig {
                 initial_mode: RunMode::CloudPreferred,
                 ..RouterConfig::default()
@@ -43,6 +54,17 @@ pub fn run() {
             })
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
 
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                for suffix in ["", "-wal", "-shm"] {
+                    let p = PathBuf::from(format!("{}{}", db_path.display(), suffix));
+                    if p.exists() {
+                        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+                    }
+                }
+            }
+
             let app_handle = app.handle().clone();
             spawn_event_bridge(app_handle, router.clone());
             app.manage(AppState { router });
@@ -52,6 +74,7 @@ pub fn run() {
             commands::get_latest_frame,
             commands::get_connection_state,
             commands::set_run_mode,
+            commands::probe_server_fingerprint,
             commands::connect_cloud,
             commands::disconnect_cloud,
             commands::update_radar_subscription,
