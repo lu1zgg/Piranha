@@ -3,8 +3,8 @@
 //! retention/signal tracker, and 3-second seal-withdrawal alert FSM + `S/A/B/C` grading.
 
 use piranha_proto::{
-    BoardType, CallAuctionRow, SealQualityGrade, SealWithdrawAlert, StockTickSnapshot,
-    StrategyConfig,
+    BoardType, CallAuctionRow, FiveLevelBook, SealQualityGrade, SealWithdrawAlert,
+    StockTickSnapshot, StrategyConfig,
 };
 
 use crate::calendar::{
@@ -143,12 +143,16 @@ pub struct TickRingBuffer {
     prev_close_cents: u32,
     open_cents: u32,
     earliest_morning_cents: u32,
+    intraday_high_cents: u32,
+    intraday_low_cents: u32,
+    ever_touched_limit_up: bool,
     limit_up_cents: Option<u32>,
     limit_down_cents: Option<u32>,
     float_mkt_cap_yi: f32,
     prev_was_weak: bool,
     trading_day_key: Option<i32>,
     seal_cfg: SealAlertConfig,
+    latest_book: FiveLevelBook,
     slots: [CompactTickSlot; RING_BUFFER_CAPACITY],
     head: usize,
     len: usize,
@@ -175,12 +179,16 @@ impl TickRingBuffer {
             prev_close_cents,
             open_cents: 0,
             earliest_morning_cents: 0,
+            intraday_high_cents: 0,
+            intraday_low_cents: 0,
+            ever_touched_limit_up: false,
             limit_up_cents: limits.map(|x| x.0),
             limit_down_cents: limits.map(|x| x.1),
             float_mkt_cap_yi,
             prev_was_weak: false,
             trading_day_key: None,
             seal_cfg: SealAlertConfig::default(),
+            latest_book: FiveLevelBook::default(),
             slots: [CompactTickSlot::default(); RING_BUFFER_CAPACITY],
             head: 0,
             len: 0,
@@ -209,8 +217,12 @@ impl TickRingBuffer {
         self.limit_down_cents = limits.map(|x| x.1);
         self.open_cents = 0;
         self.earliest_morning_cents = 0;
+        self.intraday_high_cents = 0;
+        self.intraday_low_cents = 0;
+        self.ever_touched_limit_up = false;
         self.prev_was_weak = prev_was_weak;
         self.trading_day_key = None;
+        self.latest_book = FiveLevelBook::default();
         self.head = 0;
         self.len = 0;
         self.auction_tracker = CallAuctionTracker::default();
@@ -252,6 +264,46 @@ impl TickRingBuffer {
         self.is_st
     }
 
+    /// Returns previous trading day close in integer cents.
+    pub fn prev_close_cents(&self) -> u32 {
+        self.prev_close_cents
+    }
+
+    /// Returns today's opening price in integer cents (`0` if not yet opened).
+    pub fn open_cents(&self) -> u32 {
+        self.open_cents
+    }
+
+    /// Returns free-float market cap in `亿元`.
+    pub fn float_mkt_cap_yi(&self) -> f32 {
+        self.float_mkt_cap_yi
+    }
+
+    /// Returns `true` if yesterday's cohort flagged weak/broken divergence (`"弱转强"` candidate).
+    pub fn prev_was_weak(&self) -> bool {
+        self.prev_was_weak
+    }
+
+    /// Returns monotonic intraday high price in integer cents observed since `09:25`.
+    pub fn intraday_high_cents(&self) -> u32 {
+        self.intraday_high_cents
+    }
+
+    /// Returns monotonic intraday low price in integer cents observed since `09:25`.
+    pub fn intraday_low_cents(&self) -> u32 {
+        self.intraday_low_cents
+    }
+
+    /// Returns `true` if the stock touched or sealed at its statutory limit-up price today.
+    pub fn ever_touched_limit_up(&self) -> bool {
+        self.ever_touched_limit_up
+    }
+
+    /// Returns the latest five-level bid/ask orderbook snapshot.
+    pub fn latest_book(&self) -> &FiveLevelBook {
+        &self.latest_book
+    }
+
     /// Returns `(limit_up_cents, limit_down_cents)`.
     pub fn limit_prices_cents(&self) -> (Option<u32>, Option<u32>) {
         (self.limit_up_cents, self.limit_down_cents)
@@ -284,6 +336,10 @@ impl TickRingBuffer {
                 if day_key > prev_day_key {
                     self.open_cents = 0;
                     self.earliest_morning_cents = 0;
+                    self.intraday_high_cents = 0;
+                    self.intraday_low_cents = 0;
+                    self.ever_touched_limit_up = false;
+                    self.latest_book = FiveLevelBook::default();
                     self.head = 0;
                     self.len = 0;
                     self.auction_tracker = CallAuctionTracker::default();
@@ -357,6 +413,10 @@ impl TickRingBuffer {
             self.head = 1;
             self.len = 1;
         }
+        self.latest_book.bid_prices_cents = tick.book.bid_prices_cents;
+        self.latest_book.bid_vols_lots = tick.book.bid_vols_lots;
+        self.latest_book.ask_prices_cents = tick.book.ask_prices_cents;
+        self.latest_book.ask_vols_lots = tick.book.ask_vols_lots;
 
         let ms_of_day = shanghai_ms_of_day(slot.ts_ms);
         let in_pre_match_auction = ms_of_day
@@ -378,6 +438,28 @@ impl TickRingBuffer {
 
         if in_pre_match_auction {
             return None;
+        }
+
+        let obs_high = slot.high_cents.max(slot.last_cents);
+        if obs_high > self.intraday_high_cents {
+            self.intraday_high_cents = obs_high;
+        }
+        let obs_low = if slot.low_cents > 0 {
+            if slot.last_cents > 0 {
+                slot.low_cents.min(slot.last_cents)
+            } else {
+                slot.low_cents
+            }
+        } else {
+            slot.last_cents
+        };
+        if obs_low > 0 && (self.intraday_low_cents == 0 || obs_low < self.intraday_low_cents) {
+            self.intraday_low_cents = obs_low;
+        }
+        if let Some(lu) = self.limit_up_cents {
+            if obs_high >= lu {
+                self.ever_touched_limit_up = true;
+            }
         }
 
         self.evaluate_seal_fsm(&slot)
