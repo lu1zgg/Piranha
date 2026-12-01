@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/piranha-proto",
+    "crates/piranha-core",
 ]
 
 [workspace.package]
