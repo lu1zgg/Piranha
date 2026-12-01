@@ -185,6 +185,11 @@ jobs:
           path: release-assets
           merge-multiple: true
 
+      - name: Flatten artifact layout (Windows bundles upload into msi/ and nsis/ subfolders)
+        run: |
+          find release-assets -mindepth 2 -type f -exec mv -n {} release-assets/ \;
+          find release-assets -mindepth 1 -type d -empty -delete
+
       - name: Generate unified SHA-256 manifest
         working-directory: release-assets
         run: sha256sum * > SHA256SUMS.txt
