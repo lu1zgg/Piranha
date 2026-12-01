@@ -8,8 +8,9 @@ use std::collections::{HashMap, HashSet};
 use piranha_proto::{
     BoardLadderTier, BoardType, CallAuctionRow, ClusterEntry, ColumnClusters, DragonRole,
     ElasticArbitragePair, EngineSourceBadge, IntradayPoint, LimitUpGeneCard, MarketCyclePhase,
-    MarketSentimentSummary, MiniHudEntry, MiniHudSnapshot, RadarFrame, SealStrengthRow,
-    SealWithdrawAlert, SectorLifecycleState, StockInspectorDetail, TelegraphItem, VelocityStockRow,
+    MarketSentimentSummary, MiniHudEntry, MiniHudSnapshot, RadarFrame, RegulatoryMonitorRow,
+    RegulatoryRiskLevel, SealStrengthRow, SealWithdrawAlert, SectorLifecycleState,
+    StockInspectorDetail, TelegraphItem, VelocityStockRow,
 };
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
@@ -22,7 +23,7 @@ use crate::dictionary::{
     normalize_stock_code, split_plus_reasons, tokenize_stock_name, StockDictionary,
     StockStaticProfile, TagId,
 };
-use crate::gene_memory::GeneMemoryEngine;
+use crate::gene_memory::{GeneMemoryEngine, RegulatoryHeadroomMetrics};
 use crate::ring_buffer::{SealMetricsSnapshot, TickRingBuffer};
 use piranha_proto::StrategyConfig;
 
@@ -37,6 +38,9 @@ pub const MAX_AUCTION_ROWS: usize = 50;
 
 /// Maximum number of `ElasticArbitragePair` items emitted in `RadarFrame::elastic_pairs`.
 pub const MAX_ELASTIC_PAIRS: usize = 24;
+
+/// Maximum number of `RegulatoryMonitorRow` items emitted in `RadarFrame::regulatory_watch`.
+pub const MAX_REGULATORY_WATCH: usize = 30;
 
 /// Defensive sectors monitored for Playbook §三 seesaw risk warning.
 pub const DEFENSIVE_SECTOR_NAMES: &[&str] = &["电力", "银行", "公用事业", "煤炭", "高速公路"];
@@ -210,6 +214,11 @@ impl MarketAggregator {
     /// Updates live benchmark index intraday change percentage (for severe abnormal deviation checks).
     pub fn set_intraday_index_change_pct(&mut self, pct: f32) {
         self.intraday_index_change_pct = pct;
+    }
+
+    /// Returns the currently configured live benchmark index intraday change percentage.
+    pub fn intraday_index_change_pct(&self) -> f32 {
+        self.intraday_index_change_pct
     }
 
     /// Returns the most recently emitted frame sequence number.
@@ -588,6 +597,10 @@ impl MarketAggregator {
         let mut linked_telegraphs = telegraphs.to_vec();
         link_telegraphs_internal(&mut linked_telegraphs, dict, &stocks, &registry);
 
+        // 11. Regulatory severe abnormal fluctuation countdown & headroom watch (Top 30)
+        let regulatory_watch =
+            build_regulatory_watch(dict, &stocks, gene_memory, self.intraday_index_change_pct);
+
         let mut sorted_alerts = alerts.to_vec();
         sorted_alerts.sort_unstable_by(|a, b| b.ts_ms.cmp(&a.ts_ms));
 
@@ -611,6 +624,7 @@ impl MarketAggregator {
             board_ladder,
             mini_hud,
             telegraphs: linked_telegraphs,
+            regulatory_watch,
         }
     }
 
@@ -665,14 +679,33 @@ impl MarketAggregator {
         link_telegraphs_internal(std::slice::from_mut(item), dict, &stocks, &registry);
     }
 
-    /// Builds `StockInspectorDetail` for `code` (including sampled per-minute `IntradayPoint`s
-    /// and 5-level `FiveLevelBook` from `TickRingBuffer`).
+    /// Builds `StockInspectorDetail` for `code` (including sampled per-minute `IntradayPoint`s,
+    /// 5-level `FiveLevelBook`, and statutory `regulatory_headroom` countdown).
     pub fn build_stock_inspector_detail(
         code: &str,
         dict: &StockDictionary,
         buffers: &HashMap<String, TickRingBuffer>,
         pool_meta: &HashMap<String, IntradayPoolMeta>,
         gene_memory: &GeneMemoryEngine,
+    ) -> Option<StockInspectorDetail> {
+        Self::build_stock_inspector_detail_with_index(
+            code,
+            dict,
+            buffers,
+            pool_meta,
+            gene_memory,
+            0.0,
+        )
+    }
+
+    /// Builds `StockInspectorDetail` incorporating live benchmark `intraday_index_change_pct`.
+    pub fn build_stock_inspector_detail_with_index(
+        code: &str,
+        dict: &StockDictionary,
+        buffers: &HashMap<String, TickRingBuffer>,
+        pool_meta: &HashMap<String, IntradayPoolMeta>,
+        gene_memory: &GeneMemoryEngine,
+        intraday_index_change_pct: f32,
     ) -> Option<StockInspectorDetail> {
         let norm = normalize_stock_code(code);
         let buf = buffers
@@ -684,9 +717,17 @@ impl MarketAggregator {
             .or_else(|| pool_meta.iter().find(|(k, _)| normalize_stock_code(k) == norm).map(|(_, v)| v));
 
         let last_cents = buf.latest_slot().map(|s| s.last_cents).unwrap_or(0);
+        let prev_close_cents = if buf.prev_close_cents() > 0 {
+            buf.prev_close_cents()
+        } else {
+            profile.map_or(0, |p| p.prev_close_cents)
+        };
         let change_pct = buf.change_pct();
         let board = profile.map(|p| p.board).unwrap_or_else(|| buf.board());
         let is_st = profile.map(|p| p.is_st).unwrap_or(false) || buf.is_st();
+        let name = profile
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| buf.name().to_string());
         let float_mkt_cap_yi = profile
             .map(|p| p.float_mkt_cap_yi)
             .unwrap_or_else(|| buf.float_mkt_cap_yi());
@@ -699,7 +740,49 @@ impl MarketAggregator {
             city
         };
         let reasons = resolve_reasons_for_stock(dict, profile, meta, true);
-        let gene = gene_memory.badges_with_intraday(norm, Some(board), Some(change_pct), None);
+        let gene = gene_memory.badges_with_intraday(
+            norm,
+            Some(board),
+            Some(change_pct),
+            Some(intraday_index_change_pct),
+        );
+        let seal = buf.seal_metrics();
+        let continuous_boards = if seal.is_sealed {
+            if let Some(m) = meta {
+                if m.continuous_boards > 0 {
+                    m.continuous_boards
+                } else {
+                    gene_memory
+                        .yesterday_cohort()
+                        .get(norm)
+                        .filter(|y| y.closed_limit_up)
+                        .map_or(1, |y| y.continuous_boards.saturating_add(1))
+                }
+            } else {
+                gene_memory
+                    .yesterday_cohort()
+                    .get(norm)
+                    .filter(|y| y.closed_limit_up)
+                    .map_or(1, |y| y.continuous_boards.saturating_add(1))
+            }
+        } else {
+            0
+        };
+        let regulatory_headroom = (prev_close_cents > 0 && last_cents > 0).then(|| {
+            gene_memory.evaluate_regulatory_headroom(
+                norm,
+                &name,
+                board,
+                is_st,
+                prev_close_cents,
+                last_cents,
+                change_pct,
+                continuous_boards,
+                intraday_index_change_pct,
+                industry_l3.clone(),
+                reasons.clone(),
+            )
+        });
 
         let mut points: Vec<IntradayPoint> = Vec::new();
         for k in (0..buf.len()).rev() {
@@ -728,9 +811,7 @@ impl MarketAggregator {
 
         Some(StockInspectorDetail {
             code: norm.to_string(),
-            name: profile
-                .map(|p| p.name.clone())
-                .unwrap_or_else(|| buf.name().to_string()),
+            name,
             board,
             is_st,
             last_cents,
@@ -743,8 +824,68 @@ impl MarketAggregator {
             book: buf.latest_book().clone(),
             gene,
             points,
+            regulatory_headroom,
         })
     }
+}
+
+fn build_regulatory_watch(
+    dict: &StockDictionary,
+    stocks: &[EvalStock<'_>],
+    gene_memory: &GeneMemoryEngine,
+    intraday_index_change_pct: f32,
+) -> Vec<RegulatoryMonitorRow> {
+    let mut candidates: Vec<(usize, RegulatoryHeadroomMetrics)> = Vec::new();
+    for (idx, st) in stocks.iter().enumerate() {
+        if st.board == BoardType::UnlimitedNew || st.prev_close_cents == 0 || st.last_cents == 0 {
+            continue;
+        }
+        let metrics = gene_memory.evaluate_regulatory_metrics(
+            st.code,
+            st.board,
+            st.prev_close_cents,
+            st.last_cents,
+            intraday_index_change_pct,
+        );
+        let is_hot_candidate = metrics.risk_level != RegulatoryRiskLevel::Safe
+            || st.continuous_boards >= 2
+            || (metrics.threshold_10d_pct > 0.0
+                && metrics.dev_10d_pct >= metrics.threshold_10d_pct * 0.45);
+        if is_hot_candidate {
+            candidates.push((idx, metrics));
+        }
+    }
+
+    candidates.sort_unstable_by(|(idx_a, ma), (idx_b, mb)| {
+        let sa = &stocks[*idx_a];
+        let sb = &stocks[*idx_b];
+        mb.risk_level
+            .cmp(&ma.risk_level)
+            .then_with(|| ma.headroom_from_last_pct.total_cmp(&mb.headroom_from_last_pct))
+            .then_with(|| sb.continuous_boards.cmp(&sa.continuous_boards))
+            .then_with(|| mb.dev_10d_pct.total_cmp(&ma.dev_10d_pct))
+            .then_with(|| sa.code.cmp(sb.code))
+    });
+    candidates.truncate(MAX_REGULATORY_WATCH);
+
+    let mut out = Vec::with_capacity(candidates.len());
+    for (idx, metrics) in candidates {
+        let st = &stocks[idx];
+        let (industry_l3, _, _, _) = materialize_static_tags(dict, st.profile);
+        let reasons = resolve_reasons_for_stock(dict, st.profile, st.meta, true);
+        out.push(metrics.into_monitor_row(
+            st.code.to_string(),
+            st.name.to_string(),
+            st.board,
+            st.is_st,
+            st.last_cents,
+            st.change_pct,
+            st.continuous_boards,
+            industry_l3,
+            reasons,
+        ));
+    }
+    out
 }
 
 fn collect_eval_stocks<'a>(
@@ -3710,5 +3851,351 @@ mod tests {
             .find(|c| c.dimension_key == "微盘首板")
             .expect("微盘首板 cluster");
         assert_ne!(micro_cluster.lifecycle, SectorLifecycleState::Dominance);
+    }
+
+    #[test]
+    fn regulatory_watch_and_inspector_headroom_populated_and_sorted_accurately() {
+        let strategy = StrategyConfig::default();
+        let mut dict = StockDictionary::with_strategy(&strategy);
+        let mut buffers: HashMap<String, TickRingBuffer> = HashMap::new();
+        let mut pool_meta: HashMap<String, IntradayPoolMeta> = HashMap::new();
+        let now_ts = shanghai_ts_ms(2026, 12, 1, 10, 15, 0, 0).unwrap();
+
+        let make_hist = |code: &str, closes: &[(u32, u32)]| -> Vec<DailyStockHistoryRecord> {
+            closes
+                .iter()
+                .enumerate()
+                .map(|(idx, &(prev, close))| DailyStockHistoryRecord {
+                    trading_date: format!("2026-11-{:02}", idx + 2),
+                    code: code.to_string(),
+                    prev_close_cents: prev,
+                    open_cents: prev,
+                    high_cents: close.max(prev),
+                    close_cents: close,
+                    index_change_pct: 0.0,
+                    touched_limit_up: close > prev,
+                    closed_limit_up: close > prev,
+                    continuous_boards: 0,
+                    first_seal_ts_ms: None,
+                    was_sector_first_dragon: false,
+                })
+                .collect()
+        };
+
+        let mut records = Vec::new();
+        // 1. Triggered Main10 stock ("600888"): already +108% over 8 days -> Triggered (top priority)
+        records.extend(make_hist(
+            "600888",
+            &[
+                (1000, 1100),
+                (1100, 1210),
+                (1210, 1331),
+                (1331, 1464),
+                (1464, 1610),
+                (1610, 1771),
+                (1771, 1948),
+                (1948, 2080),
+            ],
+        ));
+        // 2. Main10 LimitUpTriggers stock ("601606"): +85% prior (1000 -> 1850), today 1920 -> trigger 2000 (+4.17%)
+        records.extend(make_hist(
+            "601606",
+            &[
+                (1000, 1100),
+                (1100, 1210),
+                (1210, 1331),
+                (1331, 1464),
+                (1464, 1550),
+                (1550, 1690),
+                (1690, 1850),
+            ],
+        ));
+        // 3. ChiNext20 Rule A (2/3) LimitUpTriggers stock ("300414"): trigger 1724 (+4.48% from 1650)
+        records.extend(make_hist(
+            "300414",
+            &[
+                (1000, 1200),
+                (1200, 1440),
+                (1440, 1152),
+                (1152, 1382),
+                (1382, 1658),
+                (1658, 1326),
+                (1326, 1565),
+            ],
+        ));
+        // 4. BSE30 +135% LimitUpTriggers stock ("835185"): trigger 2500 (+6.38% from 2350, NOT Triggered!)
+        records.extend(make_hist(
+            "835185",
+            &[
+                (1000, 1100),
+                (1100, 1210),
+                (1210, 1331),
+                (1331, 1464),
+                (1464, 1610),
+                (1610, 1771),
+                (1771, 1948),
+                (1948, 2143),
+                (2143, 2350),
+            ],
+        ));
+        // 5. Safe 2-board stock ("002189") with only +10% prior + 10% today (+21%, Safe, continuous_boards = 2)
+        records.extend(make_hist("002189", &[(1000, 1100)]));
+
+        let gene_memory = GeneMemoryEngine::from_records(records);
+
+        // Register all 5 stocks + 1 quiet stock ("600001") that should NOT enter regulatory_watch
+        push_stock_state(
+            &mut dict,
+            &mut buffers,
+            StaticStockDictEntry {
+                code: "600888".into(),
+                name: "天龙八板".into(),
+                board: BoardType::Main10,
+                is_st: false,
+                industry_l1: "国防军工".into(),
+                industry_l2: "地面兵装".into(),
+                industry_l3: "地面兵装".into(),
+                concepts: vec!["兵装重组".into()],
+                province: "北京".into(),
+                city: "北京".into(),
+                float_mkt_cap_yi: 45.0,
+            },
+            2080,
+            2100,
+            2150,
+            2288,
+            2288,
+            2200,
+            300_000_000.0,
+            80_000,
+            now_ts,
+        );
+        pool_meta.insert(
+            "600888".into(),
+            IntradayPoolMeta {
+                code: "600888".into(),
+                continuous_boards: 9,
+                first_seal_time: "09:30:05".into(),
+                last_seal_time: "09:30:05".into(),
+                open_count: 0,
+                reasons: vec!["兵装重组".into()],
+                ever_touched_limit_up: true,
+            },
+        );
+
+        push_stock_state(
+            &mut dict,
+            &mut buffers,
+            StaticStockDictEntry {
+                code: "601606".into(),
+                name: "长城军工".into(),
+                board: BoardType::Main10,
+                is_st: false,
+                industry_l1: "国防军工".into(),
+                industry_l2: "地面兵装".into(),
+                industry_l3: "地面兵装".into(),
+                concepts: vec!["兵装重组".into()],
+                province: "安徽".into(),
+                city: "合肥".into(),
+                float_mkt_cap_yi: 60.0,
+            },
+            1850,
+            1860,
+            1900,
+            1920,
+            1930,
+            1895,
+            240_000_000.0,
+            0,
+            now_ts,
+        );
+
+        push_stock_state(
+            &mut dict,
+            &mut buffers,
+            StaticStockDictEntry {
+                code: "300414".into(),
+                name: "中光防雷".into(),
+                board: BoardType::ChiNext20,
+                is_st: false,
+                industry_l1: "国防军工".into(),
+                industry_l2: "军工电子".into(),
+                industry_l3: "军工电子".into(),
+                concepts: vec!["兵装重组".into()],
+                province: "四川".into(),
+                city: "成都".into(),
+                float_mkt_cap_yi: 35.0,
+            },
+            1565,
+            1580,
+            1620,
+            1650,
+            1660,
+            1615,
+            180_000_000.0,
+            0,
+            now_ts,
+        );
+
+        push_stock_state(
+            &mut dict,
+            &mut buffers,
+            StaticStockDictEntry {
+                code: "835185".into(),
+                name: "贝特瑞".into(),
+                board: BoardType::Bse30,
+                is_st: false,
+                industry_l1: "电力设备".into(),
+                industry_l2: "电池".into(),
+                industry_l3: "电池".into(),
+                concepts: vec!["固态电池".into()],
+                province: "广东".into(),
+                city: "深圳".into(),
+                float_mkt_cap_yi: 120.0,
+            },
+            2350,
+            2350,
+            2350,
+            2350,
+            2380,
+            2350,
+            110_000_000.0,
+            0,
+            now_ts,
+        );
+
+        push_stock_state(
+            &mut dict,
+            &mut buffers,
+            StaticStockDictEntry {
+                code: "002189".into(),
+                name: "中光学".into(),
+                board: BoardType::Main10,
+                is_st: false,
+                industry_l1: "电子".into(),
+                industry_l2: "光学光电子".into(),
+                industry_l3: "光学元件".into(),
+                concepts: vec!["兵装重组".into()],
+                province: "河南".into(),
+                city: "南阳".into(),
+                float_mkt_cap_yi: 50.0,
+            },
+            1100,
+            1120,
+            1180,
+            1210,
+            1210,
+            1185,
+            95_000_000.0,
+            60_000,
+            now_ts,
+        );
+        pool_meta.insert(
+            "002189".into(),
+            IntradayPoolMeta {
+                code: "002189".into(),
+                continuous_boards: 2,
+                first_seal_time: "09:35:00".into(),
+                last_seal_time: "09:35:00".into(),
+                open_count: 0,
+                reasons: vec!["兵装重组".into()],
+                ever_touched_limit_up: true,
+            },
+        );
+
+        push_stock_state(
+            &mut dict,
+            &mut buffers,
+            StaticStockDictEntry {
+                code: "600001".into(),
+                name: "平稳测试".into(),
+                board: BoardType::Main10,
+                is_st: false,
+                industry_l1: "银行".into(),
+                industry_l2: "银行".into(),
+                industry_l3: "银行".into(),
+                concepts: vec![],
+                province: "上海".into(),
+                city: "上海".into(),
+                float_mkt_cap_yi: 500.0,
+            },
+            1000,
+            1000,
+            1002,
+            1005,
+            1006,
+            1003,
+            20_000_000.0,
+            0,
+            now_ts,
+        );
+
+        let mut agg = MarketAggregator::new();
+        let frame = agg.build_frame(
+            &dict,
+            &buffers,
+            &pool_meta,
+            &gene_memory,
+            &strategy,
+            &[],
+            &[],
+            EngineSourceBadge::LocalStandalone,
+            now_ts,
+        );
+
+        // Expect 5 watched stocks (600001 excluded), sorted by risk_level DESC then headroom_from_last_pct ASC:
+        // 0: 600888 (Triggered)
+        // 1: 601606 (LimitUpTriggers, headroom +4.17%)
+        // 2: 300414 (LimitUpTriggers, Rule A 2/3, headroom +4.48%)
+        // 3: 835185 (LimitUpTriggers, BSE 150%, headroom +6.38%)
+        // 4: 002189 (Safe, 2-board)
+        let codes: Vec<&str> = frame
+            .regulatory_watch
+            .iter()
+            .map(|r| r.code.as_str())
+            .collect();
+        assert_eq!(codes, vec!["600888", "601606", "300414", "835185", "002189"]);
+
+        assert_eq!(frame.regulatory_watch[0].risk_level, RegulatoryRiskLevel::Triggered);
+        assert_eq!(frame.regulatory_watch[1].risk_level, RegulatoryRiskLevel::LimitUpTriggers);
+        assert_eq!(frame.regulatory_watch[1].trigger_price_cents, 2000);
+        assert!(frame.regulatory_watch[1].triggers_if_limit_up_today);
+        assert_eq!(frame.regulatory_watch[2].bottleneck_rule, "10日第3次异动(2/3)");
+        assert_eq!(frame.regulatory_watch[2].trigger_price_cents, 1724);
+        assert_eq!(frame.regulatory_watch[3].risk_level, RegulatoryRiskLevel::LimitUpTriggers);
+        assert_eq!(frame.regulatory_watch[3].threshold_10d_pct, 150.0);
+        assert_eq!(frame.regulatory_watch[3].bottleneck_rule, "10日+150%北证偏离");
+        assert_eq!(frame.regulatory_watch[4].risk_level, RegulatoryRiskLevel::Safe);
+        assert_eq!(frame.regulatory_watch[4].continuous_boards, 2);
+
+        // Verify StockInspectorDetail::regulatory_headroom matches exactly for 601606 and 300414
+        let detail_main = MarketAggregator::build_stock_inspector_detail(
+            "601606",
+            &dict,
+            &buffers,
+            &pool_meta,
+            &gene_memory,
+        )
+        .expect("inspector detail for 601606");
+        let reg_main = detail_main
+            .regulatory_headroom
+            .expect("regulatory_headroom populated");
+        assert_eq!(reg_main.trigger_price_cents, 2000);
+        assert_eq!(reg_main.risk_level, RegulatoryRiskLevel::LimitUpTriggers);
+        assert!(reg_main.triggers_if_limit_up_today);
+
+        let detail_cy = MarketAggregator::build_stock_inspector_detail(
+            "300414",
+            &dict,
+            &buffers,
+            &pool_meta,
+            &gene_memory,
+        )
+        .expect("inspector detail for 300414");
+        let reg_cy = detail_cy
+            .regulatory_headroom
+            .expect("regulatory_headroom populated for 300414");
+        assert_eq!(reg_cy.bottleneck_rule, "10日第3次异动(2/3)");
+        assert_eq!(reg_cy.trigger_price_cents, 1724);
     }
 }

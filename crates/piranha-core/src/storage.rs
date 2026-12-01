@@ -755,6 +755,7 @@ mod tests {
             board_ladder: Vec::new(),
             mini_hud: MiniHudSnapshot::default(),
             telegraphs: Vec::new(),
+            regulatory_watch: Vec::new(),
         }
     }
 

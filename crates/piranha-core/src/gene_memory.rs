@@ -5,20 +5,150 @@
 
 use std::collections::{HashMap, HashSet};
 
-use piranha_proto::{BoardType, StockGeneBadges};
+use piranha_proto::{BoardType, RegulatoryMonitorRow, RegulatoryRiskLevel, StockGeneBadges};
 use serde::{Deserialize, Serialize};
 
-use crate::dictionary::{classify_board, normalize_stock_code};
+use crate::dictionary::{calc_limit_prices_cents, classify_board, normalize_stock_code};
 use crate::ring_buffer::TickRingBuffer;
 
 /// Rolling trading-day window retained per stock for `StockGeneBadges` calibration.
 pub const MAX_GENE_MEMORY_DAYS: usize = 90;
 
-/// Approaching 10-day `+100%` cumulative deviation redline warning threshold (`+90.0%`).
+/// Approaching 10-day `+100%` cumulative deviation redline warning threshold (`+90.0%`, SSE/SZSE).
 pub const SEVERE_DEV_10D_WARN_PCT: f32 = 90.0;
 
-/// Approaching 30-day `+200%` cumulative deviation redline warning threshold (`+180.0%`).
+/// Approaching 30-day `+200%` cumulative deviation redline warning threshold (`+180.0%`, SSE/SZSE).
 pub const SEVERE_DEV_30D_WARN_PCT: f32 = 180.0;
+
+/// Approaching 10-day `+150%` cumulative deviation redline warning threshold (`+135.0%`, BSE).
+pub const BSE_SEVERE_DEV_10D_WARN_PCT: f32 = 135.0;
+
+/// Approaching 30-day `+300%` cumulative deviation redline warning threshold (`+270.0%`, BSE).
+pub const BSE_SEVERE_DEV_30D_WARN_PCT: f32 = 270.0;
+
+/// Statutory A-share ordinary & severe abnormal fluctuation thresholds by exchange board
+/// (SSE/SZSE Trading Rules & BSE Trading Rules §5.4.2 / §5.4.3).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StatutoryRegulatoryThresholds {
+    /// Ordinary abnormal fluctuation cumulative deviation threshold in `%` (`20.0`, `30.0`, `40.0`).
+    pub ordinary_dev_pct: f64,
+    /// Severe abnormal 10-day cumulative deviation threshold in `%` (`100.0`, `150.0`).
+    pub severe_10d_pct: f64,
+    /// Severe abnormal 30-day cumulative deviation threshold in `%` (`200.0`, `300.0`).
+    pub severe_30d_pct: f64,
+    /// Severe abnormal 10-day same-direction ordinary abnormal count limit (`4` Main10, `3` ChiNext20/Star20/Bse30).
+    pub abnormal_count_limit: u8,
+}
+
+impl StatutoryRegulatoryThresholds {
+    /// Returns statutory severe abnormal fluctuation thresholds for `board`, or `None` for `UnlimitedNew`.
+    #[inline]
+    pub fn for_board(board: BoardType) -> Option<Self> {
+        match board {
+            BoardType::Main10 => Some(Self {
+                ordinary_dev_pct: 20.0,
+                severe_10d_pct: 100.0,
+                severe_30d_pct: 200.0,
+                abnormal_count_limit: 4,
+            }),
+            BoardType::ChiNext20 | BoardType::Star20 => Some(Self {
+                ordinary_dev_pct: 30.0,
+                severe_10d_pct: 100.0,
+                severe_30d_pct: 200.0,
+                abnormal_count_limit: 3,
+            }),
+            BoardType::Bse30 => Some(Self {
+                ordinary_dev_pct: 40.0,
+                severe_10d_pct: 150.0,
+                severe_30d_pct: 300.0,
+                abnormal_count_limit: 3,
+            }),
+            BoardType::UnlimitedNew => None,
+        }
+    }
+}
+
+/// Returns the statutory benchmark `(index_code, index_name_zh)` used for cumulative price deviation.
+#[inline]
+pub fn benchmark_index_for_stock(code: &str, board: BoardType) -> (&'static str, &'static str) {
+    let norm = normalize_stock_code(code);
+    match board {
+        BoardType::Star20 => ("000688", "科创50"),
+        BoardType::ChiNext20 => ("399006", "创业板指"),
+        BoardType::Bse30 => ("899050", "北证50"),
+        BoardType::Main10 | BoardType::UnlimitedNew => {
+            if norm.starts_with("688") || norm.starts_with("689") {
+                ("000688", "科创50")
+            } else if norm.starts_with("300") || norm.starts_with("301") {
+                ("399006", "创业板指")
+            } else if norm.starts_with('8') || norm.starts_with("92") || norm.starts_with("43") {
+                ("899050", "北证50")
+            } else if norm.starts_with('6') {
+                ("000001", "上证指数")
+            } else {
+                ("399001", "深证成指")
+            }
+        }
+    }
+}
+
+/// Identifies which statutory rule is the tightest regulatory bottleneck.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegulatoryBottleneckKind {
+    NoneUnlimited,
+    Dev10d,
+    Dev30d,
+    AbnormalCount10d,
+}
+
+impl RegulatoryBottleneckKind {
+    /// Formats the concise Chinese label for `RegulatoryMonitorRow::bottleneck_rule`.
+    pub fn format_label_zh(
+        self,
+        board: BoardType,
+        abnormal_count_10d: u8,
+        abnormal_count_limit: u8,
+    ) -> String {
+        match self {
+            Self::NoneUnlimited => "新股无涨跌幅限制".to_string(),
+            Self::Dev10d => {
+                if board == BoardType::Bse30 {
+                    "10日+150%北证偏离".to_string()
+                } else {
+                    "10日+100%偏离".to_string()
+                }
+            }
+            Self::Dev30d => {
+                if board == BoardType::Bse30 {
+                    "30日+300%北证偏离".to_string()
+                } else {
+                    "30日+200%偏离".to_string()
+                }
+            }
+            Self::AbnormalCount10d => format!(
+                "10日第{}次异动({}/{})",
+                abnormal_count_limit, abnormal_count_10d, abnormal_count_limit
+            ),
+        }
+    }
+}
+
+/// Zero-allocation stack result of regulatory headroom evaluation for high-frequency scanning.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RegulatoryHeadroomMetrics {
+    pub dev_10d_pct: f32,
+    pub threshold_10d_pct: f32,
+    pub dev_30d_pct: f32,
+    pub threshold_30d_pct: f32,
+    pub abnormal_count_10d: u8,
+    pub abnormal_count_limit: u8,
+    pub bottleneck_kind: RegulatoryBottleneckKind,
+    pub trigger_price_cents: u32,
+    pub headroom_from_last_pct: f32,
+    pub headroom_from_prev_close_pct: f32,
+    pub triggers_if_limit_up_today: bool,
+    pub risk_level: RegulatoryRiskLevel,
+}
 
 /// Single trading day archive record for one stock used by `GeneMemoryEngine` and SQLite storage.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -193,8 +323,34 @@ impl YesterdayCohort {
 
 #[derive(Debug, Clone, Copy)]
 struct DailyReturnSample {
-    stock_pct: f32,
-    index_pct: f32,
+    /// Exact daily price multiplier `close_cents / prev_close_cents` (`1.0 + r_s`).
+    stock_mult: f64,
+    /// Exact daily benchmark index multiplier `1.0 + index_change_pct / 100.0`.
+    index_mult: f64,
+}
+
+impl DailyReturnSample {
+    #[inline]
+    fn from_record(rec: &DailyStockHistoryRecord) -> Self {
+        let stock_mult = if rec.prev_close_cents > 0 && rec.close_cents > 0 {
+            f64::from(rec.close_cents) / f64::from(rec.prev_close_cents)
+        } else {
+            1.0
+        };
+        let index_mult = (1.0 + f64::from(rec.index_change_pct) / 100.0).max(0.01);
+        Self {
+            stock_mult,
+            index_mult,
+        }
+    }
+
+    #[inline]
+    fn from_pct(stock_pct: f32, index_pct: f32) -> Self {
+        Self {
+            stock_mult: (1.0 + f64::from(stock_pct) / 100.0).max(0.01),
+            index_mult: (1.0 + f64::from(index_pct) / 100.0).max(0.01),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -358,8 +514,11 @@ impl GeneMemoryEngine {
             if let Some(chg) = intraday_change_pct {
                 let board = board_override.unwrap_or_else(|| classify_board(norm, "", false).0);
                 let idx = intraday_index_change_pct.unwrap_or(0.0);
-                b.severe_abnormal_warning =
-                    evaluate_severe_abnormal(&[], board, Some(DailyReturnSample { stock_pct: chg, index_pct: idx }));
+                b.severe_abnormal_warning = evaluate_severe_abnormal(
+                    &[],
+                    board,
+                    Some(DailyReturnSample::from_pct(chg, idx)),
+                );
             }
             return b;
         };
@@ -367,14 +526,75 @@ impl GeneMemoryEngine {
         let mut badges = state.base_badges.clone();
         let board = board_override.unwrap_or(state.board);
         if intraday_change_pct.is_some() || board != state.board {
-            let live_sample = intraday_change_pct.map(|chg| DailyReturnSample {
-                stock_pct: chg,
-                index_pct: intraday_index_change_pct.unwrap_or(0.0),
-            });
+            let live_sample = intraday_change_pct
+                .map(|chg| DailyReturnSample::from_pct(chg, intraday_index_change_pct.unwrap_or(0.0)));
             badges.severe_abnormal_warning =
                 evaluate_severe_abnormal(&state.recent_30d_returns, board, live_sample);
         }
         badges
+    }
+
+    /// Zero-allocation stack evaluation of statutory severe abnormal fluctuation deviation,
+    /// tightest trigger-price bottleneck, headroom %, and `RegulatoryRiskLevel`.
+    pub fn evaluate_regulatory_metrics(
+        &self,
+        code: &str,
+        board: BoardType,
+        prev_close_cents: u32,
+        last_cents: u32,
+        intraday_index_change_pct: f32,
+    ) -> RegulatoryHeadroomMetrics {
+        let norm = normalize_stock_code(code);
+        let hist = self
+            .stocks
+            .get(norm)
+            .map(|s| s.recent_30d_returns.as_slice())
+            .unwrap_or(&[]);
+        evaluate_regulatory_metrics_from_history(
+            hist,
+            board,
+            prev_close_cents,
+            last_cents,
+            intraday_index_change_pct,
+        )
+    }
+
+    /// Evaluates real-time statutory severe abnormal fluctuation threshold countdown and
+    /// exact trigger-price headroom (`RegulatoryMonitorRow`) for `code`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_regulatory_headroom(
+        &self,
+        code: &str,
+        name: &str,
+        board: BoardType,
+        is_st: bool,
+        prev_close_cents: u32,
+        last_cents: u32,
+        change_pct: f32,
+        continuous_boards: u8,
+        intraday_index_change_pct: f32,
+        industry_l3: String,
+        reasons: Vec<String>,
+    ) -> RegulatoryMonitorRow {
+        let norm = normalize_stock_code(code);
+        let metrics = self.evaluate_regulatory_metrics(
+            norm,
+            board,
+            prev_close_cents,
+            last_cents,
+            intraday_index_change_pct,
+        );
+        metrics.into_monitor_row(
+            norm.to_string(),
+            name.to_string(),
+            board,
+            is_st,
+            last_cents,
+            change_pct,
+            continuous_boards,
+            industry_l3,
+            reasons,
+        )
     }
 
     /// Returns the stored rolling 90-day history slice for `code`.
@@ -478,10 +698,9 @@ fn recompute_stock_gene_state(state: &mut PerStockGeneState) {
     let start_30 = state.records.len().saturating_sub(30);
     state.recent_30d_returns.clear();
     for rec in &state.records[start_30..] {
-        state.recent_30d_returns.push(DailyReturnSample {
-            stock_pct: rec.close_change_pct(),
-            index_pct: rec.index_change_pct,
-        });
+        state
+            .recent_30d_returns
+            .push(DailyReturnSample::from_record(rec));
     }
 
     let severe_abnormal_warning =
@@ -497,23 +716,297 @@ fn recompute_stock_gene_state(state: &mut PerStockGeneState) {
     };
 }
 
-/// Evaluates Playbook §一.4 severe abnormal fluctuation warning over recent 10 / 30 trading days:
-/// 1. 10-day cumulative deviation >= `+90.0%` (approaching `+100%` redline), OR
-/// 2. 30-day cumulative deviation >= `+180.0%` (approaching `+200%` redline), OR
-/// 3. Same-direction ordinary abnormal fluctuation trigger count in recent 10 trading days
-///    nearing/reaching exchange limit (`Main10`: `>= 3` toward `4x`; `ChiNext20`/`Star20`: `>= 2` toward `3x`).
+impl RegulatoryHeadroomMetrics {
+    /// Materializes a full wire-ready `RegulatoryMonitorRow` from these stack metrics.
+    #[allow(clippy::too_many_arguments)]
+    pub fn into_monitor_row(
+        self,
+        code: String,
+        name: String,
+        board: BoardType,
+        is_st: bool,
+        last_cents: u32,
+        change_pct: f32,
+        continuous_boards: u8,
+        industry_l3: String,
+        reasons: Vec<String>,
+    ) -> RegulatoryMonitorRow {
+        let bottleneck_rule = self.bottleneck_kind.format_label_zh(
+            board,
+            self.abnormal_count_10d,
+            self.abnormal_count_limit,
+        );
+        RegulatoryMonitorRow {
+            code,
+            name,
+            board,
+            is_st,
+            last_cents,
+            change_pct,
+            continuous_boards,
+            dev_10d_pct: self.dev_10d_pct,
+            threshold_10d_pct: self.threshold_10d_pct,
+            dev_30d_pct: self.dev_30d_pct,
+            threshold_30d_pct: self.threshold_30d_pct,
+            abnormal_count_10d: self.abnormal_count_10d,
+            abnormal_count_limit: self.abnormal_count_limit,
+            bottleneck_rule,
+            trigger_price_cents: self.trigger_price_cents,
+            headroom_from_last_pct: self.headroom_from_last_pct,
+            headroom_from_prev_close_pct: self.headroom_from_prev_close_pct,
+            triggers_if_limit_up_today: self.triggers_if_limit_up_today,
+            risk_level: self.risk_level,
+            industry_l3,
+            reasons,
+        }
+    }
+}
+
+#[inline]
+fn ceil_price_cents(raw_cents: f64) -> u32 {
+    if !raw_cents.is_finite() || raw_cents <= 1.0 {
+        return 1;
+    }
+    // Subtract 1e-9 before ceiling to suppress IEEE-754 representation noise on exact integers
+    // (e.g., 2000.0000000000002 -> 2000) while strictly ceiling genuine fractional cents.
+    let ceiled = (raw_cents - 1e-9).ceil();
+    if ceiled >= f64::from(u32::MAX) {
+        u32::MAX
+    } else if ceiled <= 1.0 {
+        1
+    } else {
+        ceiled as u32
+    }
+}
+
+/// Scans all valid cumulative spans `1..=min(hist.len() + 1, max_window_days)` ending today
+/// using `dev(N) = ((P_T / P_0) - 1)*100% - ((I_T / I_0) - 1)*100%`.
+///
+/// Returns `(max_dev_pct, tightest_p_trigger_float, tightest_trigger_price_cents)`.
+fn eval_cumulative_window(
+    hist: &[DailyReturnSample],
+    max_window_days: usize,
+    threshold_pct: f64,
+    prev_close_cents: u32,
+    last_cents: u32,
+    today_index_mult: f64,
+) -> (f64, f64, u32) {
+    let prev_f = f64::from(prev_close_cents);
+    let today_stock_mult = f64::from(last_cents) / prev_f;
+    let max_hist_days = hist.len().min(max_window_days.saturating_sub(1));
+
+    let mut stock_mult_hist = 1.0_f64;
+    let mut idx_mult_hist = 1.0_f64;
+
+    let mut worst_dev_pct = f64::NEG_INFINITY;
+    let mut best_p_trigger = f64::INFINITY;
+
+    for k in 0..=max_hist_days {
+        if k > 0 {
+            let s = hist[hist.len() - k];
+            stock_mult_hist *= s.stock_mult;
+            idx_mult_hist *= s.index_mult;
+        }
+        let idx_cum_with_today = idx_mult_hist * today_index_mult - 1.0;
+        let dev_pct =
+            (stock_mult_hist * today_stock_mult - 1.0) * 100.0 - idx_cum_with_today * 100.0;
+        if dev_pct > worst_dev_pct {
+            worst_dev_pct = dev_pct;
+        }
+
+        if stock_mult_hist > 1e-9 {
+            let numerator = 1.0 + threshold_pct / 100.0 + idx_cum_with_today;
+            let p_trigger = if numerator <= 0.0 {
+                1.0
+            } else {
+                prev_f * numerator / stock_mult_hist
+            };
+            if p_trigger < best_p_trigger {
+                best_p_trigger = p_trigger;
+            }
+        }
+    }
+
+    let trigger_cents = ceil_price_cents(best_p_trigger);
+    (worst_dev_pct, best_p_trigger, trigger_cents)
+}
+
+fn evaluate_regulatory_metrics_from_history(
+    recent_returns: &[DailyReturnSample],
+    board: BoardType,
+    prev_close_cents: u32,
+    last_cents: u32,
+    intraday_index_change_pct: f32,
+) -> RegulatoryHeadroomMetrics {
+    let Some(thresholds) = StatutoryRegulatoryThresholds::for_board(board) else {
+        return RegulatoryHeadroomMetrics {
+            dev_10d_pct: 0.0,
+            threshold_10d_pct: 0.0,
+            dev_30d_pct: 0.0,
+            threshold_30d_pct: 0.0,
+            abnormal_count_10d: 0,
+            abnormal_count_limit: 0,
+            bottleneck_kind: RegulatoryBottleneckKind::NoneUnlimited,
+            trigger_price_cents: 0,
+            headroom_from_last_pct: 0.0,
+            headroom_from_prev_close_pct: 0.0,
+            triggers_if_limit_up_today: false,
+            risk_level: RegulatoryRiskLevel::Safe,
+        };
+    };
+
+    if prev_close_cents == 0 || last_cents == 0 {
+        return RegulatoryHeadroomMetrics {
+            dev_10d_pct: 0.0,
+            threshold_10d_pct: thresholds.severe_10d_pct as f32,
+            dev_30d_pct: 0.0,
+            threshold_30d_pct: thresholds.severe_30d_pct as f32,
+            abnormal_count_10d: 0,
+            abnormal_count_limit: thresholds.abnormal_count_limit,
+            bottleneck_kind: RegulatoryBottleneckKind::Dev10d,
+            trigger_price_cents: 0,
+            headroom_from_last_pct: 0.0,
+            headroom_from_prev_close_pct: 0.0,
+            triggers_if_limit_up_today: false,
+            risk_level: RegulatoryRiskLevel::Safe,
+        };
+    }
+
+    let today_index_mult = (1.0 + f64::from(intraday_index_change_pct) / 100.0).max(0.01);
+    let hist_29_start = recent_returns.len().saturating_sub(29);
+    let hist_29 = &recent_returns[hist_29_start..];
+
+    // Rule B: 10-day cumulative deviation (+100% SSE/SZSE, +150% BSE)
+    let (dev_10d_pct, p10_float, trigger_10d_cents) = eval_cumulative_window(
+        hist_29,
+        10,
+        thresholds.severe_10d_pct,
+        prev_close_cents,
+        last_cents,
+        today_index_mult,
+    );
+
+    // Rule C: 30-day cumulative deviation (+200% SSE/SZSE, +300% BSE)
+    let (dev_30d_pct, p30_float, trigger_30d_cents) = eval_cumulative_window(
+        hist_29,
+        30,
+        thresholds.severe_30d_pct,
+        prev_close_cents,
+        last_cents,
+        today_index_mult,
+    );
+
+    // Rule A: 10-day same-direction ordinary abnormal fluctuation count (resetting after each trigger)
+    let hist_9_start = hist_29.len().saturating_sub(9);
+    let hist_9 = &hist_29[hist_9_start..];
+    let (completed_9d, seg_start) =
+        scan_ordinary_abnormal_triggers(hist_9, thresholds.ordinary_dev_pct);
+
+    let unreset_slice = &hist_9[seg_start..];
+    let (ord_dev_today, ord_p_trigger_float, ord_trigger_cents) = eval_cumulative_window(
+        unreset_slice,
+        3,
+        thresholds.ordinary_dev_pct,
+        prev_close_cents,
+        last_cents,
+        today_index_mult,
+    );
+    let today_triggers_ordinary =
+        ord_dev_today >= thresholds.ordinary_dev_pct - 1e-6 || last_cents >= ord_trigger_cents;
+    let live_abnormal_count_10d = completed_9d.saturating_add(u8::from(today_triggers_ordinary));
+
+    let rule_a_candidate = if completed_9d >= thresholds.abnormal_count_limit {
+        Some((f64::from(last_cents), last_cents))
+    } else if completed_9d.saturating_add(1) == thresholds.abnormal_count_limit {
+        Some((ord_p_trigger_float, ord_trigger_cents))
+    } else {
+        None
+    };
+
+    // Pick tightest bottleneck (minimum trigger_price_cents; tie-break on exact unrounded float)
+    let mut bottleneck_p_float = p10_float;
+    let mut trigger_price_cents = trigger_10d_cents;
+    let mut bottleneck_kind = RegulatoryBottleneckKind::Dev10d;
+
+    if trigger_30d_cents < trigger_price_cents
+        || (trigger_30d_cents == trigger_price_cents && p30_float < bottleneck_p_float)
+    {
+        bottleneck_p_float = p30_float;
+        trigger_price_cents = trigger_30d_cents;
+        bottleneck_kind = RegulatoryBottleneckKind::Dev30d;
+    }
+
+    if let Some((pa_float, trigger_a_cents)) = rule_a_candidate {
+        if trigger_a_cents < trigger_price_cents
+            || (trigger_a_cents == trigger_price_cents && pa_float <= bottleneck_p_float)
+        {
+            trigger_price_cents = trigger_a_cents;
+            bottleneck_kind = RegulatoryBottleneckKind::AbnormalCount10d;
+        }
+    }
+
+    let headroom_from_last_pct =
+        ((f64::from(trigger_price_cents) / f64::from(last_cents)) - 1.0) * 100.0;
+    let headroom_from_prev_close_pct =
+        ((f64::from(trigger_price_cents) / f64::from(prev_close_cents)) - 1.0) * 100.0;
+
+    let limit_up_cents = calc_limit_prices_cents(prev_close_cents, board).map(|(up, _)| up);
+    let triggers_if_limit_up_today = limit_up_cents.map_or(false, |lu| lu >= trigger_price_cents);
+
+    let is_triggered = dev_10d_pct >= thresholds.severe_10d_pct - 1e-6
+        || dev_30d_pct >= thresholds.severe_30d_pct - 1e-6
+        || live_abnormal_count_10d >= thresholds.abnormal_count_limit
+        || headroom_from_last_pct <= 0.0;
+
+    let risk_level = if is_triggered {
+        RegulatoryRiskLevel::Triggered
+    } else if triggers_if_limit_up_today {
+        RegulatoryRiskLevel::LimitUpTriggers
+    } else if headroom_from_last_pct <= 25.0
+        || dev_10d_pct >= thresholds.severe_10d_pct * 0.70
+        || dev_30d_pct >= thresholds.severe_30d_pct * 0.75
+        || live_abnormal_count_10d.saturating_add(1) >= thresholds.abnormal_count_limit
+    {
+        RegulatoryRiskLevel::Approaching
+    } else {
+        RegulatoryRiskLevel::Safe
+    };
+
+    RegulatoryHeadroomMetrics {
+        dev_10d_pct: dev_10d_pct as f32,
+        threshold_10d_pct: thresholds.severe_10d_pct as f32,
+        dev_30d_pct: dev_30d_pct as f32,
+        threshold_30d_pct: thresholds.severe_30d_pct as f32,
+        abnormal_count_10d: live_abnormal_count_10d,
+        abnormal_count_limit: thresholds.abnormal_count_limit,
+        bottleneck_kind,
+        trigger_price_cents,
+        headroom_from_last_pct: headroom_from_last_pct as f32,
+        headroom_from_prev_close_pct: headroom_from_prev_close_pct as f32,
+        triggers_if_limit_up_today,
+        risk_level,
+    }
+}
+
+/// Evaluates Playbook §一.4 severe abnormal fluctuation warning over recent 10 / 30 trading days
+/// using unified board-aware thresholds (`Main10` 100%/200%/4x, `ChiNext20`/`Star20` 100%/200%/3x,
+/// `Bse30` 150%/300%/3x):
+/// 1. 10-day cumulative deviation >= `90%` of statutory 10d limit (`+90%` SSE/SZSE, `+135%` BSE), OR
+/// 2. 30-day cumulative deviation >= `90%` of statutory 30d limit (`+180%` SSE/SZSE, `+270%` BSE), OR
+/// 3. Same-direction ordinary abnormal trigger count in recent 10 trading days within 1 trigger of limit
+///    (`Main10`: `>= 3` toward `4x`; `ChiNext20`/`Star20`/`Bse30`: `>= 2` toward `3x`).
 fn evaluate_severe_abnormal(
     recent_returns: &[DailyReturnSample],
     board: BoardType,
     intraday: Option<DailyReturnSample>,
 ) -> bool {
-    if board == BoardType::UnlimitedNew {
+    let Some(thresholds) = StatutoryRegulatoryThresholds::for_board(board) else {
         return false;
-    }
+    };
 
     let mut samples = [DailyReturnSample {
-        stock_pct: 0.0,
-        index_pct: 0.0,
+        stock_mult: 1.0,
+        index_mult: 1.0,
     }; 30];
     let mut len = 0usize;
 
@@ -540,66 +1033,60 @@ fn evaluate_severe_abnormal(
     }
 
     let window = &samples[..len];
+    let warn_10d = thresholds.severe_10d_pct * 0.90;
+    let warn_30d = thresholds.severe_30d_pct * 0.90;
 
     // Check trailing 1..=10 and 1..=30 day cumulative upward deviation ending at the latest session
     let mut stock_factor = 1.0_f64;
     let mut index_factor = 1.0_f64;
-    let mut additive_dev = 0.0_f64;
 
     for back in 0..len {
         let sample = window[len - 1 - back];
-        stock_factor *= 1.0 + f64::from(sample.stock_pct) / 100.0;
-        index_factor *= 1.0 + f64::from(sample.index_pct) / 100.0;
-        additive_dev += f64::from(sample.stock_pct - sample.index_pct);
+        stock_factor *= sample.stock_mult;
+        index_factor *= sample.index_mult;
 
         let compound_dev = ((stock_factor - 1.0) - (index_factor - 1.0)) * 100.0;
-        let effective_dev = compound_dev.max(additive_dev) as f32;
         let span_days = back + 1;
 
-        if span_days <= 10 && effective_dev >= SEVERE_DEV_10D_WARN_PCT {
+        if span_days <= 10 && compound_dev >= warn_10d - 1e-6 {
             return true;
         }
-        if span_days <= 30 && effective_dev >= SEVERE_DEV_30D_WARN_PCT {
+        if span_days <= 30 && compound_dev >= warn_30d - 1e-6 {
             return true;
         }
     }
 
-    // Check 10-day ordinary abnormal fluctuation trigger count nearing SSE/SZSE redline
-    let (ordinary_threshold_pct, warn_trigger_count): (f32, u8) = match board {
-        BoardType::Main10 => (20.0, 3), // 3 triggers in 10d = 1 trigger away from 4x severe redline
-        BoardType::ChiNext20 | BoardType::Star20 => (30.0, 2), // 2 triggers in 10d = 1 away from 3x redline
-        BoardType::Bse30 | BoardType::UnlimitedNew => return false,
-    };
-
+    // Check 10-day ordinary abnormal fluctuation trigger count nearing SSE/SZSE/BSE redline
     let start_10 = len.saturating_sub(10);
     let win_10 = &window[start_10..];
-    let upward_triggers = count_upward_ordinary_abnormal_triggers(win_10, ordinary_threshold_pct);
-    upward_triggers >= warn_trigger_count
+    let (upward_triggers, _) =
+        scan_ordinary_abnormal_triggers(win_10, thresholds.ordinary_dev_pct);
+    upward_triggers.saturating_add(1) >= thresholds.abnormal_count_limit
 }
 
-/// Counts non-overlapping 1..=3 trading-day upward ordinary abnormal triggers (`>= threshold_pct`)
-/// within a 10-day window per SSE/SZSE exchange abnormal fluctuation reset rules.
-fn count_upward_ordinary_abnormal_triggers(
-    win_10: &[DailyReturnSample],
-    threshold_pct: f32,
-) -> u8 {
+/// Scans non-overlapping 1..=3 trading-day upward ordinary abnormal triggers (`>= threshold_pct`)
+/// within a window per SSE/SZSE/BSE abnormal fluctuation reset rules.
+///
+/// Returns `(trigger_count, next_segment_start_index)`.
+fn scan_ordinary_abnormal_triggers(
+    win: &[DailyReturnSample],
+    threshold_pct: f64,
+) -> (u8, usize) {
     let mut triggers: u8 = 0;
     let mut seg_start = 0usize;
 
-    for i in 0..win_10.len() {
+    for i in 0..win.len() {
         let min_j = seg_start.max(i.saturating_sub(2));
         let mut triggered_today = false;
         let mut stock_f = 1.0_f64;
         let mut idx_f = 1.0_f64;
-        let mut add_dev = 0.0_f64;
 
         for j in (min_j..=i).rev() {
-            let s = win_10[j];
-            stock_f *= 1.0 + f64::from(s.stock_pct) / 100.0;
-            idx_f *= 1.0 + f64::from(s.index_pct) / 100.0;
-            add_dev += f64::from(s.stock_pct - s.index_pct);
+            let s = win[j];
+            stock_f *= s.stock_mult;
+            idx_f *= s.index_mult;
             let comp_dev = ((stock_f - 1.0) - (idx_f - 1.0)) * 100.0;
-            if (comp_dev.max(add_dev) as f32) >= threshold_pct {
+            if comp_dev >= threshold_pct - 1e-6 {
                 triggered_today = true;
                 break;
             }
@@ -611,7 +1098,7 @@ fn count_upward_ordinary_abnormal_triggers(
         }
     }
 
-    triggers
+    (triggers, seg_start)
 }
 
 #[cfg(test)]
@@ -872,5 +1359,306 @@ mod tests {
             !d11_live.severe_abnormal_warning,
             "intraday rollover out of 10d window must clear severe_abnormal_warning without sticky OR"
         );
+    }
+
+    #[test]
+    fn regulatory_headroom_main10_85pct_limit_up_triggers_exact_cent_math() {
+        // Main10 stock rallies from P_0 = 10.00 (1000 cents) to P_{T-1} = 18.50 (1850 cents)
+        // over 7 completed trading days (+85.0% cumulative with flat 0% index).
+        let closes = [1100u32, 1210, 1331, 1464, 1550, 1690, 1850];
+        let mut records = Vec::new();
+        let mut prev = 1000u32;
+        for (idx, &close) in closes.iter().enumerate() {
+            records.push(make_rec(
+                &format!("2026-11-{:02}", idx + 2),
+                "601606",
+                prev,
+                prev,
+                close,
+                0.0,
+                true,
+                true,
+                (idx + 1) as u8,
+                true,
+            ));
+            prev = close;
+        }
+        let engine = GeneMemoryEngine::from_records(records);
+
+        // Live intraday P_{T-1} = 18.50 (1850), P_curr = 19.20 (1920, +3.78%), index = 0.0%
+        // dev_10d = (1.85 * 1920/1850 - 1)*100 = +92.0%; P_trigger = ceil(1850 * 2.0 / 1.85) = 2000 (20.00元)
+        // Main10 limit_up = (1850 * 110 + 50) / 100 = 2035 >= 2000 -> LimitUpTriggers!
+        let row = engine.evaluate_regulatory_headroom(
+            "601606",
+            "长城军工",
+            BoardType::Main10,
+            false,
+            1850,
+            1920,
+            3.78,
+            6,
+            0.0,
+            "地面兵装".to_string(),
+            vec!["兵装重组".to_string()],
+        );
+        assert_eq!(row.trigger_price_cents, 2000);
+        assert_eq!(row.threshold_10d_pct, 100.0);
+        assert_eq!(row.threshold_30d_pct, 200.0);
+        assert_eq!(row.abnormal_count_limit, 4);
+        assert!((row.dev_10d_pct - 92.0).abs() < 0.05, "got {}", row.dev_10d_pct);
+        let expected_headroom_last = (2000.0_f32 / 1920.0 - 1.0) * 100.0;
+        let expected_headroom_prev = (2000.0_f32 / 1850.0 - 1.0) * 100.0;
+        assert!(
+            (row.headroom_from_last_pct - expected_headroom_last).abs() < 0.02,
+            "expected {expected_headroom_last}, got {}",
+            row.headroom_from_last_pct
+        );
+        assert!(
+            (row.headroom_from_prev_close_pct - expected_headroom_prev).abs() < 0.02,
+            "expected {expected_headroom_prev}, got {}",
+            row.headroom_from_prev_close_pct
+        );
+        assert!(row.triggers_if_limit_up_today);
+        assert_eq!(row.risk_level, RegulatoryRiskLevel::LimitUpTriggers);
+        assert_eq!(row.bottleneck_rule, "10日+100%偏离");
+
+        // When live price crosses 20.00 (2000 cents) -> Triggered with headroom <= 0.0%
+        let breached = engine.evaluate_regulatory_headroom(
+            "601606",
+            "长城军工",
+            BoardType::Main10,
+            false,
+            1850,
+            2010,
+            8.65,
+            6,
+            0.0,
+            "地面兵装".to_string(),
+            vec![],
+        );
+        assert_eq!(breached.trigger_price_cents, 2000);
+        assert!(breached.headroom_from_last_pct < 0.0);
+        assert_eq!(breached.risk_level, RegulatoryRiskLevel::Triggered);
+    }
+
+    #[test]
+    fn regulatory_headroom_chinext20_rule_a_two_of_three_beats_10d_100pct() {
+        // ChiNext20 stock with 2 ordinary (+30%) triggers in last 7 completed days + pullbacks:
+        // Day 1-2: 1000 -> 1200 -> 1440 (+44% >= 30% -> Trigger #1, reset)
+        // Day 3:   1440 -> 1152 (-20% pullback)
+        // Day 4-5: 1152 -> 1382 -> 1658 (+43.9% >= 30% -> Trigger #2, reset)
+        // Day 6:   1658 -> 1326 (-20% pullback)
+        // Day 7:   1326 -> 1565 (+18.02%, 1 day since reset)
+        let days = [
+            ("2026-11-02", 1000u32, 1200u32),
+            ("2026-11-03", 1200, 1440),
+            ("2026-11-04", 1440, 1152),
+            ("2026-11-05", 1152, 1382),
+            ("2026-11-06", 1382, 1658),
+            ("2026-11-09", 1658, 1326),
+            ("2026-11-10", 1326, 1565),
+        ];
+        let records = days.iter().map(|&(d, p, c)| {
+            make_rec(d, "300414", p, p, c, 0.0, c > p, c > p, 0, false)
+        });
+        let engine = GeneMemoryEngine::from_records(records);
+
+        // Today live: P_{T-1} = 1565, P_curr = 1650 (+5.43%), index = 0.0%
+        // 10d +100% needs P_trigger = ceil(1565 * 2.0 / 1.565) = 2000.
+        // Rule A (3rd ordinary +30% since Day 7 base 1326) needs ceil(1326 * 1.30) = 1724 (< 2000)!
+        // ChiNext20 limit-up = (1565 * 120 + 50) / 100 = 1878 >= 1724 -> LimitUpTriggers!
+        let row = engine.evaluate_regulatory_headroom(
+            "300414",
+            "中光防雷",
+            BoardType::ChiNext20,
+            false,
+            1565,
+            1650,
+            5.43,
+            0,
+            0.0,
+            "军工电子".to_string(),
+            vec!["20cm弹性龙头".to_string()],
+        );
+        assert_eq!(row.abnormal_count_10d, 2);
+        assert_eq!(row.abnormal_count_limit, 3);
+        assert_eq!(row.trigger_price_cents, 1724);
+        assert_eq!(row.bottleneck_rule, "10日第3次异动(2/3)");
+        assert!(row.headroom_from_last_pct > 4.0 && row.headroom_from_last_pct < 5.0);
+        assert!(row.triggers_if_limit_up_today);
+        assert_eq!(row.risk_level, RegulatoryRiskLevel::LimitUpTriggers);
+
+        // Crossing 1724 (e.g. 1730) breaches Rule A (3/3) -> Triggered!
+        let breached = engine.evaluate_regulatory_headroom(
+            "300414",
+            "中光防雷",
+            BoardType::ChiNext20,
+            false,
+            1565,
+            1730,
+            10.54,
+            0,
+            0.0,
+            "军工电子".to_string(),
+            vec![],
+        );
+        assert_eq!(breached.abnormal_count_10d, 3);
+        assert_eq!(breached.trigger_price_cents, 1724);
+        assert_eq!(breached.bottleneck_rule, "10日第3次异动(3/3)");
+        assert!(breached.headroom_from_last_pct < 0.0);
+        assert_eq!(breached.risk_level, RegulatoryRiskLevel::Triggered);
+    }
+
+    #[test]
+    fn regulatory_headroom_bse30_uses_150_300_thresholds_and_does_not_falsely_trigger_at_135pct() {
+        // BSE30 stock rises steadily over 9 days from 1000 to 2350 (+135.0% total, each 3-day span < +40% so 0 ordinary triggers!)
+        // 1.0996^9 ≈ 2.350 -> 3-day compound ≈ +32.9% < +40%
+        let closes = [1100u32, 1210, 1331, 1464, 1610, 1771, 1948, 2143, 2350];
+        let mut records = Vec::new();
+        let mut prev = 1000u32;
+        for (idx, &close) in closes.iter().enumerate() {
+            records.push(make_rec(
+                &format!("2026-11-{:02}", idx + 2),
+                "835185",
+                prev,
+                prev,
+                close,
+                0.0,
+                false,
+                false,
+                0,
+                false,
+            ));
+            prev = close;
+        }
+        let engine = GeneMemoryEngine::from_records(records);
+
+        // Live today: P_{T-1} = 2350, P_curr = 2350 (0.0%), index = 0.0%
+        // dev_10d = +135.0% (< 150.0% BSE statutory limit — MUST NOT falsely trigger as 100%!)
+        // P_trigger = ceil(2350 * 2.50 / 2.35) = 2500 (25.00元), headroom = +6.38%
+        // BSE30 limit_up = (2350 * 130 + 50) / 100 = 3055 >= 2500 -> LimitUpTriggers!
+        let row = engine.evaluate_regulatory_headroom(
+            "835185",
+            "贝特瑞",
+            BoardType::Bse30,
+            false,
+            2350,
+            2350,
+            0.0,
+            0,
+            0.0,
+            "电池".to_string(),
+            vec![],
+        );
+        assert_eq!(row.threshold_10d_pct, 150.0);
+        assert_eq!(row.threshold_30d_pct, 300.0);
+        assert_eq!(row.abnormal_count_limit, 3);
+        assert!((row.dev_10d_pct - 135.0).abs() < 0.05, "got {}", row.dev_10d_pct);
+        assert_eq!(row.trigger_price_cents, 2500);
+        assert!(row.headroom_from_last_pct > 6.0 && row.headroom_from_last_pct < 6.8);
+        assert!(row.triggers_if_limit_up_today);
+        assert_eq!(row.risk_level, RegulatoryRiskLevel::LimitUpTriggers);
+        assert_eq!(row.bottleneck_rule, "10日+150%北证偏离");
+
+        // Verify unified BSE-aware severe_abnormal_warning:
+        // At +110% (well below BSE 135% = 90% of 150%), severe_abnormal_warning MUST be false!
+        let mut bse_110_recs = Vec::new();
+        let mut p = 1000u32;
+        for (idx, &c) in [1100u32, 1210, 1331, 1464, 1610, 1771, 1948, 2100]
+            .iter()
+            .enumerate()
+        {
+            bse_110_recs.push(make_rec(
+                &format!("2026-11-{:02}", idx + 2),
+                "830799",
+                p,
+                p,
+                c,
+                0.0,
+                false,
+                false,
+                0,
+                false,
+            ));
+            p = c;
+        }
+        let bse_110_engine = GeneMemoryEngine::from_records(bse_110_recs);
+        assert!(
+            !bse_110_engine.badges("830799").severe_abnormal_warning,
+            "BSE30 at +110% must not trigger 100%-board warning"
+        );
+        // At +135% (90% of BSE 150%), severe_abnormal_warning activates
+        assert!(engine.badges("835185").severe_abnormal_warning);
+    }
+
+    #[test]
+    fn regulatory_headroom_unlimited_new_30d_bottleneck_and_benchmark_mapping() {
+        // Benchmark index mapping across all 5 exchange segments
+        assert_eq!(benchmark_index_for_stock("601606", BoardType::Main10), ("000001", "上证指数"));
+        assert_eq!(benchmark_index_for_stock("688981", BoardType::Star20), ("000688", "科创50"));
+        assert_eq!(benchmark_index_for_stock("002189", BoardType::Main10), ("399001", "深证成指"));
+        assert_eq!(benchmark_index_for_stock("300414", BoardType::ChiNext20), ("399006", "创业板指"));
+        assert_eq!(benchmark_index_for_stock("835185", BoardType::Bse30), ("899050", "北证50"));
+        assert_eq!(benchmark_index_for_stock("920001", BoardType::Bse30), ("899050", "北证50"));
+
+        // UnlimitedNew always returns Safe
+        let empty = GeneMemoryEngine::new();
+        let ipo = empty.evaluate_regulatory_headroom(
+            "301999",
+            "N测试新股",
+            BoardType::UnlimitedNew,
+            false,
+            1000,
+            2500,
+            150.0,
+            0,
+            0.0,
+            "半导体".to_string(),
+            vec![],
+        );
+        assert_eq!(ipo.risk_level, RegulatoryRiskLevel::Safe);
+        assert!(!ipo.triggers_if_limit_up_today);
+
+        // 30-day slow-trend stock (+185% over 24 days, 10d only ~+55%) -> 30d +200% is tightest bottleneck!
+        let mut records = Vec::new();
+        let mut prev = 1000u32;
+        for idx in 1..=24u32 {
+            let close = if idx == 24 {
+                2850
+            } else {
+                ((f64::from(prev) * 1.0445).round() as u32).max(prev + 1)
+            };
+            records.push(make_rec(
+                &format!("2026-09-{idx:02}"),
+                "600519",
+                prev,
+                prev,
+                close,
+                0.0,
+                false,
+                false,
+                0,
+                false,
+            ));
+            prev = close;
+        }
+        let engine = GeneMemoryEngine::from_records(records);
+        let row = engine.evaluate_regulatory_headroom(
+            "600519",
+            "贵州茅台",
+            BoardType::Main10,
+            false,
+            2850,
+            2900,
+            1.75,
+            0,
+            0.0,
+            "白酒".to_string(),
+            vec![],
+        );
+        assert_eq!(row.trigger_price_cents, 3000);
+        assert_eq!(row.bottleneck_rule, "30日+200%偏离");
+        assert!(row.triggers_if_limit_up_today); // 2850 * 1.10 = 3135 >= 3000
+        assert_eq!(row.risk_level, RegulatoryRiskLevel::LimitUpTriggers);
     }
 }

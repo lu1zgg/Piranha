@@ -1032,6 +1032,7 @@ fn stamp_frame_for_session(
         frame.seal_stocks.retain(|r| !r.is_st);
         frame.limit_up_cards.retain(|r| !r.is_st);
         frame.auction_rows.retain(|r| !r.is_st);
+        frame.regulatory_watch.retain(|r| !r.is_st);
         frame.mini_hud.sealed_pool.retain(|r| !r.is_st);
         frame.mini_hud.broken_pool.retain(|r| !r.is_st);
         frame.mini_hud.retreat_pool.retain(|r| !r.is_st);

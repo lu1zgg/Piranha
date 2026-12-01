@@ -158,6 +158,54 @@ impl SealQualityGrade {
     }
 }
 
+/// Statutory regulatory risk tier for A-share severe abnormal fluctuation monitoring.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum RegulatoryRiskLevel {
+    #[default]
+    Safe,
+    Approaching,
+    LimitUpTriggers,
+    Triggered,
+}
+
+impl RegulatoryRiskLevel {
+    /// Chinese display label for regulatory risk badges.
+    pub fn label_zh(&self) -> &'static str {
+        match self {
+            Self::Safe => "安全",
+            Self::Approaching => "临近红线",
+            Self::LimitUpTriggers => "涨停必触发",
+            Self::Triggered => "已触发监管",
+        }
+    }
+}
+
+/// Real-time severe abnormal fluctuation countdown and critical trigger-price headroom row.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RegulatoryMonitorRow {
+    pub code: String,
+    pub name: String,
+    pub board: BoardType,
+    pub is_st: bool,
+    pub last_cents: u32,
+    pub change_pct: f32,
+    pub continuous_boards: u8,
+    pub dev_10d_pct: f32,
+    pub threshold_10d_pct: f32,
+    pub dev_30d_pct: f32,
+    pub threshold_30d_pct: f32,
+    pub abnormal_count_10d: u8,
+    pub abnormal_count_limit: u8,
+    pub bottleneck_rule: String,
+    pub trigger_price_cents: u32,
+    pub headroom_from_last_pct: f32,
+    pub headroom_from_prev_close_pct: f32,
+    pub triggers_if_limit_up_today: bool,
+    pub risk_level: RegulatoryRiskLevel,
+    pub industry_l3: String,
+    pub reasons: Vec<String>,
+}
+
 /// Rolling 90-trading-day stock character memory and risk-screening badges.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct StockGeneBadges {
@@ -416,6 +464,8 @@ pub struct StockInspectorDetail {
     pub book: FiveLevelBook,
     pub gene: StockGeneBadges,
     pub points: Vec<IntradayPoint>,
+    #[serde(default)]
+    pub regulatory_headroom: Option<RegulatoryMonitorRow>,
 }
 
 /// Static stock dictionary entry used for 08:50 pre-market sync and residential-IP upload.
@@ -457,6 +507,8 @@ pub struct RadarFrame {
     pub board_ladder: Vec<BoardLadderTier>,
     pub mini_hud: MiniHudSnapshot,
     pub telegraphs: Vec<TelegraphItem>,
+    #[serde(default)]
+    pub regulatory_watch: Vec<RegulatoryMonitorRow>,
 }
 
 #[cfg(test)]
@@ -503,6 +555,14 @@ mod tests {
         assert_eq!(SealQualityGrade::GradeA.label_zh(), "A级");
         assert_eq!(SealQualityGrade::GradeB.label_zh(), "B级");
         assert_eq!(SealQualityGrade::GradeC.label_zh(), "C级");
+
+        assert_eq!(RegulatoryRiskLevel::Safe.label_zh(), "安全");
+        assert_eq!(RegulatoryRiskLevel::Approaching.label_zh(), "临近红线");
+        assert_eq!(RegulatoryRiskLevel::LimitUpTriggers.label_zh(), "涨停必触发");
+        assert_eq!(RegulatoryRiskLevel::Triggered.label_zh(), "已触发监管");
+        assert!(RegulatoryRiskLevel::Safe < RegulatoryRiskLevel::Approaching);
+        assert!(RegulatoryRiskLevel::Approaching < RegulatoryRiskLevel::LimitUpTriggers);
+        assert!(RegulatoryRiskLevel::LimitUpTriggers < RegulatoryRiskLevel::Triggered);
     }
 
     #[test]
@@ -569,6 +629,29 @@ mod tests {
                     vol_lots: 46_000,
                 },
             ],
+            regulatory_headroom: Some(RegulatoryMonitorRow {
+                code: "002189".to_string(),
+                name: "中光学".to_string(),
+                board: BoardType::Main10,
+                is_st: false,
+                last_cents: 1910,
+                change_pct: 10.02,
+                continuous_boards: 2,
+                dev_10d_pct: 92.0,
+                threshold_10d_pct: 100.0,
+                dev_30d_pct: 112.0,
+                threshold_30d_pct: 200.0,
+                abnormal_count_10d: 2,
+                abnormal_count_limit: 4,
+                bottleneck_rule: "10日+100%偏离".to_string(),
+                trigger_price_cents: 2000,
+                headroom_from_last_pct: 4.71,
+                headroom_from_prev_close_pct: 15.21,
+                triggers_if_limit_up_today: false,
+                risk_level: RegulatoryRiskLevel::Approaching,
+                industry_l3: "光学元件".to_string(),
+                reasons: vec!["兵装重组".to_string(), "汽车光电".to_string()],
+            }),
         };
         let inspector_bytes = rmp_serde::to_vec_named(&inspector).unwrap();
         let decoded_inspector: StockInspectorDetail =

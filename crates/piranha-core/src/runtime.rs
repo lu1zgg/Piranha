@@ -177,7 +177,14 @@ impl CoreEngineRuntime {
 
     pub fn inspect_stock(&self, code: &str) -> Option<StockInspectorDetail> {
         let g = self.read_state();
-        MarketAggregator::build_stock_inspector_detail(code, &g.dict, &g.buffers, &g.pool_meta, &g.gene_memory)
+        MarketAggregator::build_stock_inspector_detail_with_index(
+            code,
+            &g.dict,
+            &g.buffers,
+            &g.pool_meta,
+            &g.gene_memory,
+            g.aggregator.intraday_index_change_pct(),
+        )
     }
 
     pub fn query_time_machine(&self, trading_date: &str, ts_ms: i64) -> Option<RadarFrame> {
@@ -708,6 +715,8 @@ mod tests {
         assert_eq!((detail.name.as_str(), detail.book.bid_vols_lots[0]), ("中光学", 62_000));
         assert!(detail.reasons.contains(&"兵装重组".to_string()));
         assert_eq!(detail.points.len(), 2);
+        assert!(detail.regulatory_headroom.is_some());
+        assert_eq!(detail.regulatory_headroom.as_ref().unwrap().threshold_10d_pct, 100.0);
         assert_eq!(runtime.query_time_machine("2026-11-30", ts_1005 + 500).unwrap().ts_ms, ts_1005);
 
         let dict_blob = runtime.export_static_dict_zstd().unwrap();
