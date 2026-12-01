@@ -219,27 +219,33 @@ cat >"${FIREWALL_APPLY_SCRIPT}" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 
-# M3: Atomic IPv4 ipset + iptables chain swap (zero unprotected window during reload).
+# F5/M3: Unique generation-stamped chains + atomic INPUT jump swap so interrupted runs NEVER
+# flush or delete an active referenced guard chain!
 ipset restore -exist -f "${IPSET_RULES_FILE}"
 
-NEXT_V4_CHAIN="${IPTABLES_CHAIN}_NEXT"
-iptables -F "\${NEXT_V4_CHAIN}" 2>/dev/null || true
-iptables -X "\${NEXT_V4_CHAIN}" 2>/dev/null || true
-iptables -N "\${NEXT_V4_CHAIN}"
-iptables -A "\${NEXT_V4_CHAIN}" -i lo -j ACCEPT
-iptables -A "\${NEXT_V4_CHAIN}" -p tcp --dport "${PIRANHA_PORT}" -m set --match-set "${IPSET_NAME}" src -j ACCEPT
-iptables -A "\${NEXT_V4_CHAIN}" -p tcp --dport "${PIRANHA_PORT}" -j DROP
+GEN_TAG="\$(date +%H%M%S)_\$\$"
+V4_NEW_CHAIN="PG4_\${GEN_TAG}"
+iptables -N "\${V4_NEW_CHAIN}"
+iptables -A "\${V4_NEW_CHAIN}" -i lo -j ACCEPT
+iptables -A "\${V4_NEW_CHAIN}" -p tcp --dport "${PIRANHA_PORT}" -m set --match-set "${IPSET_NAME}" src -j ACCEPT
+iptables -A "\${V4_NEW_CHAIN}" -p tcp --dport "${PIRANHA_PORT}" -j DROP
 
-# Insert new populated chain at INPUT #1 BEFORE removing any older jump!
-iptables -I INPUT 1 -p tcp --dport "${PIRANHA_PORT}" -j "\${NEXT_V4_CHAIN}"
-while iptables -C INPUT -p tcp --dport "${PIRANHA_PORT}" -j "${IPTABLES_CHAIN}" 2>/dev/null; do
-    iptables -D INPUT -p tcp --dport "${PIRANHA_PORT}" -j "${IPTABLES_CHAIN}"
+# Insert new populated chain at INPUT #1 FIRST; old jumps are removed ONLY AFTER it is live!
+iptables -I INPUT 1 -p tcp --dport "${PIRANHA_PORT}" -j "\${V4_NEW_CHAIN}"
+
+# Clean up any older Piranha IPv4 chains (never touching V4_NEW_CHAIN)
+for old_chain in \$(iptables -S | awk '/^-N (PIRANHA_CN_GUARD|PG4_)/ {print \$2}'); do
+    if [[ "\${old_chain}" == "\${V4_NEW_CHAIN}" ]]; then
+        continue
+    fi
+    while iptables -C INPUT -p tcp --dport "${PIRANHA_PORT}" -j "\${old_chain}" 2>/dev/null; do
+        iptables -D INPUT -p tcp --dport "${PIRANHA_PORT}" -j "\${old_chain}"
+    done
+    iptables -F "\${old_chain}" 2>/dev/null || true
+    iptables -X "\${old_chain}" 2>/dev/null || true
 done
-iptables -F "${IPTABLES_CHAIN}" 2>/dev/null || true
-iptables -X "${IPTABLES_CHAIN}" 2>/dev/null || true
-iptables -E "\${NEXT_V4_CHAIN}" "${IPTABLES_CHAIN}"
 
-# M3: Fail closed when IPv6 is enabled in the kernel; atomic ip6tables chain swap.
+# F5/M3: Fail closed when IPv6 is enabled in the kernel; identical unique-generation atomic swap.
 IPV6_DISABLED="0"
 if [[ -r /proc/sys/net/ipv6/conf/all/disable_ipv6 ]]; then
     IPV6_DISABLED="\$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6)"
@@ -249,21 +255,23 @@ if [[ "\${IPV6_DISABLED}" != "1" ]]; then
         echo "[ERROR] 内核已启用 IPv6 但未安装 ip6tables，拒绝在不保护 IPv6 的情况下启动防火墙！" >&2
         exit 1
     fi
-    V6_CHAIN="${IPTABLES_CHAIN}_V6"
-    NEXT_V6_CHAIN="${IPTABLES_CHAIN}_V6N"
-    ip6tables -F "\${NEXT_V6_CHAIN}" 2>/dev/null || true
-    ip6tables -X "\${NEXT_V6_CHAIN}" 2>/dev/null || true
-    ip6tables -N "\${NEXT_V6_CHAIN}"
-    ip6tables -A "\${NEXT_V6_CHAIN}" -i lo -p tcp --dport "${PIRANHA_PORT}" -j ACCEPT
-    ip6tables -A "\${NEXT_V6_CHAIN}" -p tcp --dport "${PIRANHA_PORT}" -j DROP
+    V6_NEW_CHAIN="PG6_\${GEN_TAG}"
+    ip6tables -N "\${V6_NEW_CHAIN}"
+    ip6tables -A "\${V6_NEW_CHAIN}" -i lo -p tcp --dport "${PIRANHA_PORT}" -j ACCEPT
+    ip6tables -A "\${V6_NEW_CHAIN}" -p tcp --dport "${PIRANHA_PORT}" -j DROP
 
-    ip6tables -I INPUT 1 -p tcp --dport "${PIRANHA_PORT}" -j "\${NEXT_V6_CHAIN}"
-    while ip6tables -C INPUT -p tcp --dport "${PIRANHA_PORT}" -j "\${V6_CHAIN}" 2>/dev/null; do
-        ip6tables -D INPUT -p tcp --dport "${PIRANHA_PORT}" -j "\${V6_CHAIN}"
+    ip6tables -I INPUT 1 -p tcp --dport "${PIRANHA_PORT}" -j "\${V6_NEW_CHAIN}"
+
+    for old_chain in \$(ip6tables -S | awk '/^-N (PIRANHA_CN_GUARD|PG6_)/ {print \$2}'); do
+        if [[ "\${old_chain}" == "\${V6_NEW_CHAIN}" ]]; then
+            continue
+        fi
+        while ip6tables -C INPUT -p tcp --dport "${PIRANHA_PORT}" -j "\${old_chain}" 2>/dev/null; do
+            ip6tables -D INPUT -p tcp --dport "${PIRANHA_PORT}" -j "\${old_chain}"
+        done
+        ip6tables -F "\${old_chain}" 2>/dev/null || true
+        ip6tables -X "\${old_chain}" 2>/dev/null || true
     done
-    ip6tables -F "\${V6_CHAIN}" 2>/dev/null || true
-    ip6tables -X "\${V6_CHAIN}" 2>/dev/null || true
-    ip6tables -E "\${NEXT_V6_CHAIN}" "\${V6_CHAIN}"
 fi
 EOF
 chmod 0750 "${FIREWALL_APPLY_SCRIPT}"

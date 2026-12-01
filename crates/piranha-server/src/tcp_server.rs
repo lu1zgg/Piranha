@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuar
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use piranha_core::{shanghai_ts_ms, CoreEngineRuntime};
+use piranha_core::{shanghai_ts_ms, CoreEngineRuntime, MAX_REPLAY_EXPORT_BYTES};
 use piranha_proto::{
     decode_frame_len_bounded, decode_handshake_header, decode_handshake_payload,
     encode_handshake_packet, verify_magic_prefix, AdminCommand, AdminResponse, AuthErrorCode,
@@ -65,6 +65,9 @@ pub const MAX_SESSION_OUTBOUND_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Global concurrent in-flight/queued replay export byte budget across all sessions (`32 MiB`, `M7`).
 pub const MAX_GLOBAL_EXPORT_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum concurrent replay export constructions globally across all sessions (`F1`).
+pub const MAX_CONCURRENT_GLOBAL_EXPORTS: usize = 2;
 
 /// Maximum wait time to acquire an `Argon2id` worker permit before rejecting as overloaded (`1500ms`).
 const AUTH_WORK_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(1_500);
@@ -274,6 +277,7 @@ struct SharedServerContext {
     auth_work_limiter: Arc<Semaphore>,
     codec_work_limiter: Arc<Semaphore>,
     global_export_budget: Arc<Semaphore>,
+    global_export_concurrency: Arc<Semaphore>,
 }
 
 /// Outbound reply carrying its per-session & optional global byte-budget permits until written (`M7`).
@@ -289,8 +293,25 @@ fn estimate_server_envelope_bytes(envelope: &ServerEnvelope) -> usize {
             response: AdminResponse::ReplayExportPayload { zstd_blob, .. },
             ..
         } => zstd_blob.len().saturating_add(1024),
-        ServerEnvelope::RadarPush(_) => 64 * 1024,
-        ServerEnvelope::TimeMachineFrameReply { frame: Some(_), .. } => 64 * 1024,
+        ServerEnvelope::AdminReply {
+            response: AdminResponse::Overview(ov),
+            ..
+        } => (8usize * 1024)
+            .saturating_add(ov.sessions.len().saturating_mul(256))
+            .saturating_add(ov.replay_days.len().saturating_mul(96))
+            .saturating_add(ov.recent_logs.len().saturating_mul(320)),
+        ServerEnvelope::RadarPush(frame) => (16usize * 1024)
+            .saturating_add(frame.velocity_stocks.len().saturating_mul(512))
+            .saturating_add(frame.seal_stocks.len().saturating_mul(512))
+            .saturating_add(frame.limit_up_cards.len().saturating_mul(1024))
+            .saturating_add(frame.regulatory_watch.len().saturating_mul(512)),
+        ServerEnvelope::TimeMachineFrameReply { frame: Some(frame), .. } => (16usize * 1024)
+            .saturating_add(frame.velocity_stocks.len().saturating_mul(512))
+            .saturating_add(frame.limit_up_cards.len().saturating_mul(1024)),
+        ServerEnvelope::TimeMachineDaysReply { days, .. } => {
+            1024usize.saturating_add(days.len().saturating_mul(96))
+        }
+        ServerEnvelope::StockInspectorReply { detail: Some(_), .. } => 24 * 1024,
         _ => 4 * 1024,
     }
 }
@@ -447,6 +468,7 @@ impl PiranhaTcpServer {
             auth_work_limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_AUTH_WORK)),
             codec_work_limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_CODEC_WORK)),
             global_export_budget: Arc::new(Semaphore::new(MAX_GLOBAL_EXPORT_BYTES)),
+            global_export_concurrency: Arc::new(Semaphore::new(MAX_CONCURRENT_GLOBAL_EXPORTS)),
         });
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -1522,8 +1544,9 @@ async fn execute_server_admin_rpc(
             )
         }
         AdminCommand::ExportReplayDay { trading_date } => {
-            // M7: Serialize export RPCs to 1 in-flight per session AND reserve global byte budget
-            // retained until the writer finishes flushing the payload to TCP!
+            // F1/M7: Acquire per-session slot, global concurrency slot, AND worst-case 12 MiB
+            // global byte allowance BEFORE constructing the export blob; refund unused permits
+            // once exact compressed size is known and retain the remainder until TCP write completes!
             let Ok(export_permit) = export_limiter.clone().try_acquire_owned() else {
                 return (
                     AdminResponse::Err {
@@ -1533,41 +1556,56 @@ async fn execute_server_admin_rpc(
                     None,
                 );
             };
+            let Ok(global_conc_permit) = ctx.global_export_concurrency.clone().try_acquire_owned()
+            else {
+                return (
+                    AdminResponse::Err {
+                        message: "服务端全局并发录像导出任务已满，请稍候重试".to_string(),
+                    },
+                    false,
+                    None,
+                );
+            };
+            let worst_case_bytes = MAX_REPLAY_EXPORT_BYTES.min(MAX_GLOBAL_EXPORT_BYTES) as u32;
+            let Ok(Ok(mut reserved_global_budget)) = tokio::time::timeout(
+                OUTBOUND_BUDGET_TIMEOUT,
+                ctx.global_export_budget
+                    .clone()
+                    .acquire_many_owned(worst_case_bytes),
+            )
+            .await
+            else {
+                return (
+                    AdminResponse::Err {
+                        message: "服务端全局录像导出内存配额繁忙，请稍候重试".to_string(),
+                    },
+                    false,
+                    None,
+                );
+            };
+
             let storage = ctx.runtime.storage().clone();
             let date_for_task = trading_date.clone();
             let export_join = tokio::task::spawn_blocking(move || {
-                let _permit = export_permit;
+                let _session_permit = export_permit;
+                let _global_conc = global_conc_permit;
                 storage.export_replay_day_zstd(&date_for_task)
             })
             .await;
             match export_join {
                 Ok(Ok(zstd_blob)) => {
-                    let reserve_bytes =
-                        zstd_blob.len().clamp(1, MAX_GLOBAL_EXPORT_BYTES) as u32;
-                    match tokio::time::timeout(
-                        OUTBOUND_BUDGET_TIMEOUT,
-                        ctx.global_export_budget
-                            .clone()
-                            .acquire_many_owned(reserve_bytes),
+                    let actual_bytes = zstd_blob.len().clamp(1, worst_case_bytes as usize);
+                    let retained_permit = reserved_global_budget
+                        .split(actual_bytes)
+                        .unwrap_or(reserved_global_budget);
+                    (
+                        AdminResponse::ReplayExportPayload {
+                            trading_date,
+                            zstd_blob,
+                        },
+                        false,
+                        Some(retained_permit),
                     )
-                    .await
-                    {
-                        Ok(Ok(global_permit)) => (
-                            AdminResponse::ReplayExportPayload {
-                                trading_date,
-                                zstd_blob,
-                            },
-                            false,
-                            Some(global_permit),
-                        ),
-                        _ => (
-                            AdminResponse::Err {
-                                message: "服务端全局录像导出带宽配额繁忙，请稍后重试".to_string(),
-                            },
-                            false,
-                            None,
-                        ),
-                    }
                 }
                 Ok(Err(e)) => (
                     AdminResponse::Err {

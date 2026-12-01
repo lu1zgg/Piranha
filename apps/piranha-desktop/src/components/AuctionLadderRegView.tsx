@@ -304,7 +304,7 @@ export function AuctionLadderRegView() {
                   <div className="mono-num text-[11px] text-[#8C97A8]">
                     晋级率{' '}
                     <span className="text-[#EE3F4D] font-semibold">
-                      {tier.promotion_rate_pct.toFixed(1)}%
+                      {fmtFiniteFixed(tier.promotion_rate_pct, 1)}%
                     </span>
                   </div>
                 </div>
@@ -363,8 +363,8 @@ export function AuctionLadderRegView() {
                           <div className="text-right">
                             <div className="text-[10px] text-[#5C6677]">流值 / 封流比</div>
                             <div className="text-[#E6EBF2]">
-                              {card.float_mkt_cap_yi.toFixed(1)}亿 ·{' '}
-                              {card.seal_float_ratio_pct.toFixed(1)}%
+                              {fmtFiniteFixed(card.float_mkt_cap_yi, 1)}亿 ·{' '}
+                              {fmtFiniteFixed(card.seal_float_ratio_pct, 1)}%
                             </div>
                           </div>
                         </div>
@@ -374,7 +374,7 @@ export function AuctionLadderRegView() {
                             {card.industry_l3} · {card.reasons.join(' + ')}
                           </span>
                           <span className="mono-num shrink-0 text-[#8C97A8]">
-                            胜率 {card.gene.seal_win_rate_pct.toFixed(0)}%
+                            胜率 {fmtFiniteFixed(card.gene.seal_win_rate_pct, 0)}%
                           </span>
                         </div>
                       </div>
@@ -444,7 +444,7 @@ export function AuctionLadderRegView() {
                       {row.unmatched_ask_yuan > 0 ? formatYuan(row.unmatched_ask_yuan) : '--'}
                     </td>
                     <td className="py-2 px-2 text-right mono-num text-[#E6EBF2]">
-                      {row.retention_after_0920_pct.toFixed(1)}%
+                      {fmtFiniteFixed(row.retention_after_0920_pct, 1)}%
                     </td>
                     <td className="py-2 px-2.5 text-right">
                       <span

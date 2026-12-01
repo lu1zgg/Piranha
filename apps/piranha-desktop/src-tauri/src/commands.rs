@@ -30,6 +30,8 @@ const MAX_IPC_USERNAME_LEN: usize = 64;
 const MAX_IPC_PASSWORD_LEN: usize = 256;
 const MAX_IPC_DEVICE_LEN: usize = 64;
 const MAX_IPC_COOKIE_LEN: usize = 8_192;
+const MAX_IPC_STRATEGY_LIST_ITEMS: usize = 256;
+const MAX_IPC_CONCURRENT_ADMIN_CALLS: usize = 8;
 
 #[inline]
 fn require_main_window(window: &WebviewWindow) -> Result<(), String> {
@@ -70,13 +72,52 @@ fn validate_admin_command_bounds(command: &AdminCommand) -> Result<(), String> {
         {
             Err("交易日参数长度超限".to_string())
         }
+        AdminCommand::SwitchPrimaryProvider {
+            category,
+            provider_id,
+        } => {
+            if category.len() > 32 || provider_id.len() > 64 {
+                return Err("数据源切换参数长度超限".to_string());
+            }
+            Ok(())
+        }
+        AdminCommand::UpdateStrategyConfig(cfg) => {
+            if cfg.stopwords.len() > MAX_IPC_STRATEGY_LIST_ITEMS
+                || cfg.holiday_dates.len() > MAX_IPC_STRATEGY_LIST_ITEMS
+            {
+                return Err("策略停用词或节假日列表数量超限 (最多 256 条)".to_string());
+            }
+            if cfg.stopwords.iter().any(|w| w.len() > 64)
+                || cfg.holiday_dates.iter().any(|d| d.len() > 16)
+            {
+                return Err("策略列表单项字符串长度超限".to_string());
+            }
+            if !cfg.seal_drop_ratio_threshold.is_finite()
+                || !cfg.seal_min_safe_yuan.is_finite()
+            {
+                return Err("策略数值阈值必须为有效有限数".to_string());
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
 
-/// Shared Tauri managed application state wrapping `EngineSourceRouter`.
+/// Shared Tauri managed application state wrapping `EngineSourceRouter` and bounded IPC limiter.
 pub struct AppState {
     pub router: EngineSourceRouter,
+    pub admin_ipc_limiter: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl AppState {
+    pub fn new(router: EngineSourceRouter) -> Self {
+        Self {
+            router,
+            admin_ipc_limiter: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                MAX_IPC_CONCURRENT_ADMIN_CALLS,
+            )),
+        }
+    }
 }
 
 /// Spawns the background event emitter pushing `"radar://frame"` and `"engine://status"`
@@ -269,6 +310,11 @@ pub async fn execute_admin_command(
 ) -> Result<AdminResponse, String> {
     require_main_window(&window)?;
     validate_admin_command_bounds(&command)?;
+    let _ipc_permit = state
+        .admin_ipc_limiter
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| "管理指令并发请求已达上限，请稍候重试".to_string())?;
     state
         .router
         .execute_admin_command(command)

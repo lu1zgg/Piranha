@@ -277,7 +277,7 @@ impl CoreEngineRuntime {
 
             if let Some(caps) = float_caps_yi {
                 for (code, &cap_yi) in caps {
-                    if cap_yi > 0.0 {
+                    if cap_yi.is_finite() && cap_yi > 0.0 && cap_yi < 1e8 {
                         if let Some(prof) = guard.dict.get_mut(code) { prof.float_mkt_cap_yi = cap_yi; }
                         if let Some(buf) = guard.buffers.get_mut(normalize_stock_code(code)) { buf.set_float_mkt_cap_yi(cap_yi); }
                     }

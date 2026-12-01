@@ -350,7 +350,9 @@ impl EngineSourceRouter {
         }
         config.addr = canonical_addr.clone();
         let tofu_key = format!("tofu_server_fp:{canonical_addr}");
-        let attempt_gen = self.inner.conn_generation.load(Ordering::SeqCst);
+        // F2: Advance monotonic connection generation on EVERY new direct connect attempt so
+        // overlapping connect A vs connect B or stale failback probes can NEVER share an epoch!
+        let attempt_gen = self.inner.conn_generation.fetch_add(1, Ordering::SeqCst) + 1;
 
         // N1 Fail-Closed Trust-Store Lookup: propagate storage read errors instead of ignoring them!
         let has_explicit_fp = config
@@ -519,7 +521,8 @@ impl EngineSourceRouter {
         &self,
         command: AdminCommand,
     ) -> Result<AdminResponse, RouterError> {
-        let mode = self.connection_state().run_mode;
+        let state_snap = self.connection_state();
+        let mode = state_snap.run_mode;
         if let Some(cloud) = self.inner.current_cloud() {
             match cloud.execute_admin(command.clone()).await {
                 Ok(resp) => return Ok(resp),
@@ -531,6 +534,15 @@ impl EngineSourceRouter {
             }
         } else if mode == RunMode::CloudOnly {
             return Err(RouterError::CloudDisconnected);
+        } else if mode == RunMode::CloudPreferred
+            && state_snap.cloud_configured
+            && !is_read_only_admin_command(&command)
+        {
+            // F3: If a cloud node is configured in CloudPreferred but already disconnected before
+            // dispatch, NEVER silently execute a mutating command against local SQLite!
+            return Err(RouterError::CloudMutationOutcomeUnknown(
+                "云端节点当前已断连，为防止误改本地数据库已拒绝回退执行；如需修改本地引擎请先切换至「仅本地模式」或主动断开云端配置".to_string(),
+            ));
         }
 
         if let AdminCommand::SetEngineWorkMode { mode: work_mode } = command {

@@ -161,19 +161,22 @@ pub fn parse_tencent_quote_line(line: &str, ts_ms: i64) -> Option<(StockTickSnap
         .split('/')
         .nth(2)
         .and_then(|s| s.trim().parse::<f64>().ok())
-        .filter(|&v| v > 0.0);
+        .filter(|&v| v.is_finite() && v > 0.0 && v < 1e16);
     let turnover_yuan = exact_yuan_35.unwrap_or_else(|| {
         fields[37]
             .trim()
             .parse::<f64>()
+            .ok()
+            .filter(|&v| v.is_finite() && v >= 0.0 && v < 1e12)
             .map(|wan| (wan * 10_000.0).max(0.0))
             .unwrap_or(0.0)
     });
 
+    // F4: Strictly reject NaN / +Infinity in Tencent float market cap field (~44).
     let float_mkt_cap_yi = fields
         .get(44)
         .and_then(|s| s.trim().parse::<f32>().ok())
-        .filter(|&v| v > 0.0);
+        .filter(|&v| v.is_finite() && v > 0.0 && v < 1e8);
 
     let explicit_vwap_cents = fields
         .get(51)
@@ -290,7 +293,12 @@ pub fn parse_sina_quote_line(line: &str, ts_ms: i64) -> Option<StockTickSnapshot
 
     let volume_shares = fields[8].trim().parse::<u64>().unwrap_or(0);
     let volume_lots = shares_to_lots(volume_shares);
-    let turnover_yuan = fields[9].trim().parse::<f64>().unwrap_or(0.0).max(0.0);
+    let turnover_yuan = fields[9]
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|&v| v.is_finite() && v >= 0.0 && v < 1e16)
+        .unwrap_or(0.0);
 
     let mut book = FiveLevelBook::default();
     for lvl in 0..5 {

@@ -46,8 +46,65 @@ const MAX_STATIC_DICT_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum concepts retained per static stock entry (`M6`).
 const MAX_STATIC_CONCEPTS_PER_ENTRY: usize = 64;
 
+/// Maximum concept elements inspected per entry during sanitization/deserialization (`F6`).
+const MAX_STATIC_CONCEPTS_SCANNED: usize = 256;
+
 /// Maximum characters retained for static string fields (`M6`).
 const MAX_STATIC_FIELD_CHARS: usize = 128;
+
+/// Bounded serde wrapper enforcing `<= MAX_STATIC_DICT_IMPORT_STOCKS` and per-entry concept caps
+/// DURING MsgPack deserialization (`F6`), before allocating unbounded vectors.
+struct BoundedStaticDictVec(Vec<StaticStockDictEntry>);
+
+impl<'de> serde::Deserialize<'de> for BoundedStaticDictVec {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct DictSeqVisitor;
+        impl<'de> serde::de::Visitor<'de> for DictSeqVisitor {
+            type Value = BoundedStaticDictVec;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(
+                    f,
+                    "a sequence of at most {MAX_STATIC_DICT_IMPORT_STOCKS} StaticStockDictEntry items"
+                )
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let hint = seq
+                    .size_hint()
+                    .unwrap_or(0)
+                    .min(MAX_STATIC_DICT_IMPORT_STOCKS);
+                if seq.size_hint().is_some_and(|n| n > MAX_STATIC_DICT_IMPORT_STOCKS) {
+                    return Err(serde::de::Error::custom(format!(
+                        "static dict exceeds max stocks ({MAX_STATIC_DICT_IMPORT_STOCKS})"
+                    )));
+                }
+                let mut items = Vec::with_capacity(hint);
+                while let Some(entry) = seq.next_element::<StaticStockDictEntry>()? {
+                    if items.len() >= MAX_STATIC_DICT_IMPORT_STOCKS {
+                        return Err(serde::de::Error::custom(format!(
+                            "static dict exceeds max stocks ({MAX_STATIC_DICT_IMPORT_STOCKS})"
+                        )));
+                    }
+                    if entry.concepts.len() > MAX_STATIC_CONCEPTS_SCANNED {
+                        return Err(serde::de::Error::custom(format!(
+                            "static stock entry exceeds max concepts ({MAX_STATIC_CONCEPTS_SCANNED})"
+                        )));
+                    }
+                    items.push(entry);
+                }
+                Ok(BoundedStaticDictVec(items))
+            }
+        }
+        deserializer.deserialize_seq(DictSeqVisitor)
+    }
+}
 
 /// Maximum compressed output size for `export_replay_day_zstd` (`12 MiB`) so exports fit safely
 /// within the `16 MiB` PRNH wire frame ceiling without exhausting VPS RAM.
@@ -202,64 +259,28 @@ impl CoreStorage {
                 continue;
             }
 
-            let mut normalized = entry.clone();
-            normalized.code = norm_code;
-            normalized.name = normalized
-                .name
-                .trim()
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(64)
-                .collect();
-            normalized.industry_l1 = normalized
-                .industry_l1
-                .trim()
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(MAX_STATIC_FIELD_CHARS)
-                .collect();
-            normalized.industry_l2 = normalized
-                .industry_l2
-                .trim()
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(MAX_STATIC_FIELD_CHARS)
-                .collect();
-            normalized.industry_l3 = normalized
-                .industry_l3
-                .trim()
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(MAX_STATIC_FIELD_CHARS)
-                .collect();
-            normalized.province = normalized
-                .province
-                .trim()
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(64)
-                .collect();
-            normalized.city = normalized
-                .city
-                .trim()
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(64)
-                .collect();
-            if !normalized.float_mkt_cap_yi.is_finite() || normalized.float_mkt_cap_yi < 0.0 {
-                normalized.float_mkt_cap_yi = 0.0;
-            }
+            // F6: Construct sanitized entry directly from borrowed bounded fields (no deep clone!).
+            let sanitize_str = |s: &str, max_chars: usize| -> String {
+                s.trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(max_chars)
+                    .collect()
+            };
+            let industry_l3 = sanitize_str(&entry.industry_l3, MAX_STATIC_FIELD_CHARS);
+            let float_mkt_cap_yi =
+                if entry.float_mkt_cap_yi.is_finite() && entry.float_mkt_cap_yi >= 0.0 {
+                    entry.float_mkt_cap_yi
+                } else {
+                    0.0
+                };
+
             let mut clean_concepts = Vec::with_capacity(
-                normalized.concepts.len().min(MAX_STATIC_CONCEPTS_PER_ENTRY),
+                entry.concepts.len().min(MAX_STATIC_CONCEPTS_PER_ENTRY),
             );
             let mut seen_entry_concepts = HashSet::new();
-            for raw_c in &normalized.concepts {
-                let c: String = raw_c
-                    .trim()
-                    .chars()
-                    .filter(|ch| !ch.is_control())
-                    .take(MAX_STATIC_FIELD_CHARS)
-                    .collect();
+            for raw_c in entry.concepts.iter().take(MAX_STATIC_CONCEPTS_SCANNED) {
+                let c = sanitize_str(raw_c, MAX_STATIC_FIELD_CHARS);
                 if !c.is_empty() && seen_entry_concepts.insert(c.clone()) {
                     concepts.insert(c.clone());
                     clean_concepts.push(c);
@@ -268,11 +289,24 @@ impl CoreStorage {
                     }
                 }
             }
-            normalized.concepts = clean_concepts;
 
-            if !normalized.industry_l3.is_empty() {
-                industries.insert(normalized.industry_l3.clone());
+            if !industry_l3.is_empty() {
+                industries.insert(industry_l3.clone());
             }
+
+            let normalized = StaticStockDictEntry {
+                code: norm_code,
+                name: sanitize_str(&entry.name, 64),
+                board: entry.board,
+                is_st: entry.is_st,
+                industry_l1: sanitize_str(&entry.industry_l1, MAX_STATIC_FIELD_CHARS),
+                industry_l2: sanitize_str(&entry.industry_l2, MAX_STATIC_FIELD_CHARS),
+                industry_l3,
+                concepts: clean_concepts,
+                province: sanitize_str(&entry.province, 64),
+                city: sanitize_str(&entry.city, 64),
+                float_mkt_cap_yi,
+            };
             let blob = encode_zstd(&normalized, DEFAULT_ZSTD_LEVEL)?;
             encoded_rows.push((normalized.code, blob));
         }
@@ -375,16 +409,17 @@ impl CoreStorage {
         date: &str,
         time: &str,
     ) -> StorageResult<usize> {
-        let entries: Vec<StaticStockDictEntry> =
-            decode_zstd(zstd_blob, MAX_STATIC_DICT_DECOMPRESSED_BYTES)?;
-        if entries.len() > MAX_STATIC_DICT_IMPORT_STOCKS {
-            return Err(StorageError::InvalidArchiveFormat {
-                reason: format!(
-                    "static dict import exceeded max stocks ({} > {MAX_STATIC_DICT_IMPORT_STOCKS})",
-                    entries.len()
-                ),
-            });
-        }
+        let BoundedStaticDictVec(entries) =
+            decode_zstd(zstd_blob, MAX_STATIC_DICT_DECOMPRESSED_BYTES).map_err(|err| match err {
+                StorageError::MsgPackDecode(inner)
+                    if inner.to_string().contains("exceeds max") =>
+                {
+                    StorageError::InvalidArchiveFormat {
+                        reason: inner.to_string(),
+                    }
+                }
+                other => other,
+            })?;
         let status = self.save_static_dict(&entries, date, time)?;
         Ok(status.stock_count as usize)
     }
