@@ -1,0 +1,246 @@
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #0B0D10;
+  --bg-pane: #101318;
+  --bg-toolbar: #151920;
+  --bg-hover: #1B212B;
+  --bg-selected: #1F2735;
+
+  --border-subtle: #212731;
+  --border-strong: #2D3644;
+
+  --text-primary: #E6EBF2;
+  --text-secondary: #8C97A8;
+  --text-muted: #5C6677;
+
+  --accent-up: #EE3F4D;
+  --accent-up-soft: rgba(238, 63, 77, 0.14);
+  --accent-down: #18A058;
+  --accent-down-soft: rgba(24, 160, 88, 0.14);
+  --accent-warn: #F59E0B;
+  --accent-warn-soft: rgba(245, 158, 11, 0.14);
+  --accent-focus: #38BDF8;
+  --accent-focus-soft: rgba(56, 189, 248, 0.14);
+
+  --radius-control: 4px;
+  --font-sans: 'SF Pro Text', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', 'SF Mono', 'Cascadia Mono', 'Consolas', 'Menlo', ui-monospace, monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root,
+#mini-hud-root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+::selection {
+  background-color: rgba(56, 189, 248, 0.28);
+  color: var(--text-primary);
+}
+
+:focus-visible {
+  outline: 1px solid var(--accent-focus);
+  outline-offset: -1px;
+}
+
+.mono-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1, "zero" 1;
+}
+
+.hairline-r {
+  border-right: 1px solid var(--border-subtle);
+}
+
+.hairline-l {
+  border-left: 1px solid var(--border-subtle);
+}
+
+.hairline-t {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.hairline-b {
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.hairline-all {
+  border: 1px solid var(--border-subtle);
+}
+
+.piranha-scroll {
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: #2D3644 #0B0D10;
+}
+
+.piranha-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.piranha-scroll::-webkit-scrollbar-track {
+  background: var(--bg-canvas);
+}
+
+.piranha-scroll::-webkit-scrollbar-thumb {
+  background: #2D3644;
+  border-radius: 3px;
+}
+
+.piranha-scroll::-webkit-scrollbar-thumb:hover {
+  background: #3E4A5D;
+}
+
+.piranha-scroll-x {
+  overflow-x: auto;
+  scrollbar-width: thin;
+  scrollbar-color: #2D3644 #0B0D10;
+}
+
+.piranha-scroll-x::-webkit-scrollbar {
+  height: 5px;
+}
+
+.piranha-scroll-x::-webkit-scrollbar-track {
+  background: var(--bg-canvas);
+}
+
+.piranha-scroll-x::-webkit-scrollbar-thumb {
+  background: #2D3644;
+  border-radius: 3px;
+}
+
+.piranha-input {
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-control);
+  color: var(--text-primary);
+  font-size: 12px;
+  padding: 4px 8px;
+  height: 26px;
+  transition: border-color 120ms ease;
+}
+
+.piranha-input:focus {
+  border-color: var(--accent-focus);
+  outline: none;
+}
+
+.piranha-input::placeholder {
+  color: var(--text-muted);
+}
+
+.piranha-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-toolbar);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+
+.piranha-btn:hover:not(:disabled) {
+  background-color: var(--bg-hover);
+  border-color: #3E4A5D;
+}
+
+.piranha-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.piranha-btn-primary {
+  background-color: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #38BDF8;
+}
+
+.piranha-btn-primary:hover:not(:disabled) {
+  background-color: rgba(56, 189, 248, 0.22);
+  border-color: #38BDF8;
+}
+
+.piranha-btn-danger {
+  background-color: rgba(238, 63, 77, 0.12);
+  border-color: rgba(238, 63, 77, 0.42);
+  color: #EE3F4D;
+}
+
+.piranha-btn-danger:hover:not(:disabled) {
+  background-color: rgba(238, 63, 77, 0.22);
+  border-color: #EE3F4D;
+}
+
+.piranha-btn-warn {
+  background-color: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.42);
+  color: #F59E0B;
+}
+
+.piranha-btn-warn:hover:not(:disabled) {
+  background-color: rgba(245, 158, 11, 0.22);
+  border-color: #F59E0B;
+}
+
+/* Custom compact range slider for Time-Machine and MiniHUD opacity */
+input[type="range"].piranha-range {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].piranha-range::-webkit-slider-runnable-track {
+  height: 3px;
+  background: #2D3644;
+  border-radius: 2px;
+}
+
+input[type="range"].piranha-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 10px;
+  height: 10px;
+  margin-top: -3.5px;
+  border-radius: 2px;
+  background: #38BDF8;
+  border: 1px solid #0B0D10;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

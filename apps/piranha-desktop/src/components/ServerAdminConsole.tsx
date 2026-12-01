@@ -1,0 +1,898 @@
+import { useEffect, useState } from 'react';
+import {
+  Activity,
+  Database,
+  Download,
+  Gauge,
+  HardDrive,
+  KeyRound,
+  LogOut,
+  Plus,
+  Radio,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Server,
+  Shield,
+  Sliders,
+  Trash2,
+  Upload,
+  Wifi,
+  X,
+} from 'lucide-react';
+import { useWorkstationStore } from '../stores/useWorkstationStore';
+import type { EngineWorkMode, RunMode, StrategyConfig } from '../types/piranha';
+
+function formatUptime(secs: number): string {
+  const days = Math.floor(secs / 86400);
+  const hours = Math.floor((secs % 86400) / 3600);
+  const mins = Math.floor((secs % 3600) / 60);
+  return `${days}d ${hours}h ${mins}m`;
+}
+
+export function ServerAdminConsole() {
+  const connectionState = useWorkstationStore((s) => s.connectionState);
+  const adminOverview = useWorkstationStore((s) => s.adminOverview);
+  const adminBusy = useWorkstationStore((s) => s.adminBusy);
+  const refreshAdminOverview = useWorkstationStore((s) => s.refreshAdminOverview);
+  const runAdminCommand = useWorkstationStore((s) => s.runAdminCommand);
+  const handleConnectCloud = useWorkstationStore((s) => s.handleConnectCloud);
+  const handleDisconnectCloud = useWorkstationStore((s) => s.handleDisconnectCloud);
+  const handleRunModeChange = useWorkstationStore((s) => s.handleRunModeChange);
+  const handleSyncLocalDictToCloud = useWorkstationStore(
+    (s) => s.handleSyncLocalDictToCloud,
+  );
+
+  // Top binary TCP connection bar form state
+  const [addr, setAddr] = useState(connectionState?.cloud_addr ?? '47.101.88.12:19888');
+  const [username, setUsername] = useState('admin');
+  const [password, setPassword] = useState('');
+  const [deviceName] = useState('Piranha-Desktop');
+
+  // Panel 3: THS cookie input
+  const [thsCookieInput, setThsCookieInput] = useState('');
+
+  // Panel 5: Strategy config local draft
+  const [strategyDraft, setStrategyDraft] = useState<StrategyConfig | null>(null);
+  const [newStopword, setNewStopword] = useState('');
+  const [newHoliday, setNewHoliday] = useState('');
+
+  // Panel 6: Change credentials form
+  const [newUsername, setNewUsername] = useState('');
+  const [oldPassword, setOldPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+
+  useEffect(() => {
+    if (!adminOverview) {
+      void refreshAdminOverview();
+    }
+  }, [adminOverview, refreshAdminOverview]);
+
+  useEffect(() => {
+    if (adminOverview?.strategy) {
+      setStrategyDraft(adminOverview.strategy);
+    }
+  }, [adminOverview?.strategy]);
+
+  const currentRunMode: RunMode = connectionState?.run_mode ?? 'CloudPreferred';
+
+  const onLoginSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    void handleConnectCloud({
+      addr,
+      username,
+      password,
+      device_name: deviceName,
+    });
+  };
+
+  const addStopword = () => {
+    const word = newStopword.trim();
+    if (!word || !strategyDraft) return;
+    if (!strategyDraft.stopwords.includes(word)) {
+      setStrategyDraft({
+        ...strategyDraft,
+        stopwords: [...strategyDraft.stopwords, word],
+      });
+    }
+    setNewStopword('');
+  };
+
+  const removeStopword = (word: string) => {
+    if (!strategyDraft) return;
+    setStrategyDraft({
+      ...strategyDraft,
+      stopwords: strategyDraft.stopwords.filter((w) => w !== word),
+    });
+  };
+
+  const addHoliday = () => {
+    const d = newHoliday.trim();
+    if (!d || !strategyDraft) return;
+    if (!strategyDraft.holiday_dates.includes(d)) {
+      setStrategyDraft({
+        ...strategyDraft,
+        holiday_dates: [...strategyDraft.holiday_dates, d],
+      });
+    }
+    setNewHoliday('');
+  };
+
+  const removeHoliday = (dateStr: string) => {
+    if (!strategyDraft) return;
+    setStrategyDraft({
+      ...strategyDraft,
+      holiday_dates: strategyDraft.holiday_dates.filter((d) => d !== dateStr),
+    });
+  };
+
+  return (
+    <div
+      className="flex-1 min-w-0 flex flex-col bg-[#0B0D10] h-full overflow-hidden"
+      data-testid="server-admin-console"
+    >
+      {/* Inline Top Connection & Binary TCP PRNH Auth Bar */}
+      <form
+        onSubmit={onLoginSubmit}
+        className="shrink-0 bg-[#151920] hairline-b px-3 py-2 flex flex-wrap items-center justify-between gap-2"
+        data-testid="admin-connection-bar"
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[#E6EBF2] pr-2 hairline-r">
+            <Server className="w-3.5 h-3.5 text-[#38BDF8]" strokeWidth={1.5} />
+            <span>PRNH 二进制 TCP 加密直连</span>
+          </div>
+
+          <input
+            type="text"
+            value={addr}
+            onChange={(e) => setAddr(e.target.value)}
+            placeholder="服务器 IP:端口"
+            aria-label="服务器地址"
+            data-testid="admin-addr-input"
+            className="piranha-input mono-num w-[170px]"
+          />
+          <input
+            type="text"
+            value={username}
+            onChange={(e) => setUsername(e.target.value)}
+            placeholder="管理员账号"
+            aria-label="管理员账号"
+            data-testid="admin-username-input"
+            className="piranha-input w-[110px]"
+          />
+          <input
+            type="password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            placeholder="管理员密码"
+            aria-label="管理员密码"
+            data-testid="admin-password-input"
+            className="piranha-input w-[125px]"
+          />
+
+          <select
+            value={currentRunMode}
+            onChange={(e) => void handleRunModeChange(e.target.value as RunMode)}
+            aria-label="运行模式"
+            data-testid="admin-runmode-select"
+            className="piranha-input w-[150px]"
+          >
+            <option value="CloudPreferred">云端优先自动容灾</option>
+            <option value="LocalOnly">强制本地独立</option>
+            <option value="CloudOnly">仅云端模式</option>
+          </select>
+
+          <button
+            type="submit"
+            disabled={adminBusy}
+            data-testid="admin-connect-btn"
+            className="piranha-btn piranha-btn-primary"
+          >
+            <Wifi className="w-3.5 h-3.5" strokeWidth={1.5} />
+            <span>连接登录</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={adminBusy}
+            onClick={() => void handleDisconnectCloud()}
+            data-testid="admin-disconnect-btn"
+            className="piranha-btn"
+          >
+            <LogOut className="w-3.5 h-3.5" strokeWidth={1.5} />
+            <span>断开</span>
+          </button>
+        </div>
+
+        <button
+          type="button"
+          disabled={adminBusy}
+          onClick={() => void refreshAdminOverview()}
+          data-testid="admin-refresh-btn"
+          className="piranha-btn"
+        >
+          <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.5} />
+          <span>刷新遥测</span>
+        </button>
+      </form>
+
+      {/* 6 Structured 1px-Hairline Operational Panels */}
+      <div className="flex-1 min-h-0 piranha-scroll p-3">
+        {!adminOverview ? (
+          <div className="py-12 text-center text-[#8C97A8]">
+            正在通过加密通道读取服务端 6 维管理遥测...
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
+            {/* Panel 1: Host Telemetry & Online Sessions */}
+            <section
+              className="rounded-[4px] border border-[#212731] bg-[#101318] flex flex-col"
+              data-testid="admin-panel-telemetry"
+            >
+              <div className="h-[32px] px-3 bg-[#151920] hairline-b flex items-center justify-between">
+                <div className="flex items-center gap-1.5 font-semibold text-[#E6EBF2]">
+                  <Activity className="w-3.5 h-3.5 text-[#38BDF8]" strokeWidth={1.5} />
+                  <span>1. 主机遥测与在线会话</span>
+                </div>
+                <span className="mono-num text-[11px] text-[#8C97A8]">
+                  {adminOverview.session_phase} · 运行 {formatUptime(adminOverview.uptime_secs)}
+                </span>
+              </div>
+
+              <div className="p-3 space-y-3">
+                <div className="grid grid-cols-4 gap-2">
+                  <div className="p-2 rounded-[4px] bg-[#0B0D10] border border-[#212731]">
+                    <div className="text-[10px] text-[#5C6677]">CPU 占用</div>
+                    <div className="mono-num text-[15px] font-semibold text-[#E6EBF2]">
+                      {adminOverview.cpu_usage_pct.toFixed(1)}%
+                    </div>
+                  </div>
+                  <div className="p-2 rounded-[4px] bg-[#0B0D10] border border-[#212731]">
+                    <div className="text-[10px] text-[#5C6677]">内存</div>
+                    <div className="mono-num text-[14px] font-semibold text-[#E6EBF2]">
+                      {adminOverview.mem_used_mb}/{adminOverview.mem_total_mb}M
+                    </div>
+                  </div>
+                  <div className="p-2 rounded-[4px] bg-[#0B0D10] border border-[#212731]">
+                    <div className="text-[10px] text-[#5C6677]">磁盘剩余</div>
+                    <div className="mono-num text-[15px] font-semibold text-[#18A058]">
+                      {adminOverview.disk_free_gb.toFixed(1)}G
+                    </div>
+                  </div>
+                  <div className="p-2 rounded-[4px] bg-[#0B0D10] border border-[#212731]">
+                    <div className="text-[10px] text-[#5C6677]">在线端数</div>
+                    <div className="mono-num text-[15px] font-semibold text-[#38BDF8]">
+                      {adminOverview.sessions.length}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Engine Work Mode Switcher */}
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-[#8C97A8]">云端引擎调度模式</span>
+                  <div className="flex items-center gap-1">
+                    {(
+                      [
+                        { mode: 'Auto', label: '自动调度' },
+                        { mode: 'ForceWake', label: '强制唤醒测试' },
+                        { mode: 'ForceSleep', label: '强制休眠' },
+                      ] as { mode: EngineWorkMode; label: string }[]
+                    ).map((item) => (
+                      <button
+                        key={item.mode}
+                        type="button"
+                        disabled={adminBusy}
+                        onClick={() =>
+                          void runAdminCommand({
+                            SetEngineWorkMode: { mode: item.mode },
+                          })
+                        }
+                        data-testid={`workmode-btn-${item.mode}`}
+                        className={`px-2 py-1 rounded-[4px] border text-[11px] cursor-pointer ${
+                          adminOverview.engine_work_mode === item.mode
+                            ? 'bg-[#1F2735] border-[#38BDF8] text-[#38BDF8] font-medium'
+                            : 'bg-[#0B0D10] border-[#212731] text-[#8C97A8] hover:text-[#E6EBF2]'
+                        }`}
+                      >
+                        {item.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Online Sessions Table */}
+                <div className="rounded-[4px] border border-[#212731] overflow-hidden">
+                  <table className="w-full text-[11px] border-collapse">
+                    <thead className="bg-[#0B0D10] text-[#5C6677]">
+                      <tr className="hairline-b">
+                        <th className="py-1 px-2 text-left font-medium">设备 / 账号</th>
+                        <th className="py-1 px-2 text-left font-medium">远端 IP</th>
+                        <th className="py-1 px-2 text-right font-medium">RTT</th>
+                        <th className="py-1 px-2 text-right font-medium">操作</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#212731]">
+                      {adminOverview.sessions.map((sess) => (
+                        <tr key={sess.session_id} className="hover:bg-[#1B212B]">
+                          <td className="py-1.5 px-2">
+                            <span className="text-[#E6EBF2] font-medium">
+                              {sess.device_name}
+                            </span>
+                            <span className="text-[#5C6677] ml-1.5 mono-num">
+                              {sess.username}
+                            </span>
+                          </td>
+                          <td className="py-1.5 px-2 mono-num text-[#8C97A8]">
+                            {sess.remote_ip}
+                          </td>
+                          <td className="py-1.5 px-2 text-right mono-num text-[#18A058]">
+                            {sess.latency_ms}ms
+                          </td>
+                          <td className="py-1.5 px-2 text-right">
+                            <button
+                              type="button"
+                              disabled={adminBusy}
+                              onClick={() =>
+                                void runAdminCommand({
+                                  KickSession: { session_id: sess.session_id },
+                                })
+                              }
+                              data-testid={`kick-session-${sess.session_id}`}
+                              className="px-1.5 py-0.5 rounded-[3px] border border-[#EE3F4D]/40 bg-[#EE3F4D]/10 text-[#EE3F4D] hover:bg-[#EE3F4D]/20 cursor-pointer"
+                            >
+                              强制下线
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </section>
+
+            {/* Panel 2: Free Data Provider Speedtest & Primary Control */}
+            <section
+              className="rounded-[4px] border border-[#212731] bg-[#101318] flex flex-col"
+              data-testid="admin-panel-providers"
+            >
+              <div className="h-[32px] px-3 bg-[#151920] hairline-b flex items-center justify-between">
+                <div className="flex items-center gap-1.5 font-semibold text-[#E6EBF2]">
+                  <Gauge className="w-3.5 h-3.5 text-[#F59E0B]" strokeWidth={1.5} />
+                  <span>2. 免费数据源测速与主备控制</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={adminBusy}
+                    onClick={() =>
+                      void runAdminCommand({
+                        SetTelegraphEnabled: {
+                          enabled: !adminOverview.telegraph_enabled,
+                        },
+                      })
+                    }
+                    data-testid="toggle-telegraph-btn"
+                    className={`piranha-btn h-[22px] text-[11px] ${
+                      adminOverview.telegraph_enabled
+                        ? 'piranha-btn-primary'
+                        : 'piranha-btn-warn'
+                    }`}
+                  >
+                    <Radio className="w-3 h-3" strokeWidth={1.5} />
+                    <span>
+                      电报流: {adminOverview.telegraph_enabled ? '运行中' : '已暂停'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={adminBusy}
+                    onClick={() => void runAdminCommand('RunProviderSpeedtest')}
+                    data-testid="run-speedtest-btn"
+                    className="piranha-btn h-[22px] text-[11px]"
+                  >
+                    一键全节点测速择优
+                  </button>
+                </div>
+              </div>
+
+              <div className="p-3">
+                <div className="rounded-[4px] border border-[#212731] overflow-hidden">
+                  <table className="w-full text-[11px] border-collapse">
+                    <thead className="bg-[#0B0D10] text-[#5C6677]">
+                      <tr className="hairline-b">
+                        <th className="py-1.5 px-2 text-left font-medium">行情节点</th>
+                        <th className="py-1.5 px-2 text-right font-medium">延迟</th>
+                        <th className="py-1.5 px-2 text-right font-medium">异常次数</th>
+                        <th className="py-1.5 px-2 text-right font-medium">状态 / 切换</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#212731]">
+                      {adminOverview.providers.map((prov) => (
+                        <tr key={prov.provider_id} className="hover:bg-[#1B212B]">
+                          <td className="py-1.5 px-2">
+                            <div className="text-[#E6EBF2] font-medium">{prov.name}</div>
+                            <div className="mono-num text-[10px] text-[#5C6677]">
+                              {prov.provider_id} · {prov.last_ok_time}
+                            </div>
+                          </td>
+                          <td className="py-1.5 px-2 text-right mono-num text-[#18A058] font-medium">
+                            {prov.latency_ms}ms
+                          </td>
+                          <td className="py-1.5 px-2 text-right mono-num text-[#8C97A8]">
+                            {prov.error_count}
+                          </td>
+                          <td className="py-1.5 px-2 text-right">
+                            {prov.is_active_primary ? (
+                              <span className="px-1.5 py-0.5 rounded-[3px] border border-[#18A058]/45 bg-[#18A058]/15 text-[#18A058] font-medium">
+                                当前主源
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={adminBusy}
+                                onClick={() =>
+                                  void runAdminCommand({
+                                    SwitchPrimaryProvider: {
+                                      category: prov.category,
+                                      provider_id: prov.provider_id,
+                                    },
+                                  })
+                                }
+                                data-testid={`switch-provider-${prov.provider_id}`}
+                                className="px-1.5 py-0.5 rounded-[3px] border border-[#2D3644] bg-[#0B0D10] text-[#E6EBF2] hover:border-[#38BDF8] cursor-pointer"
+                              >
+                                设为主源
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </section>
+
+            {/* Panel 3: Static Gene Dictionary & Residential IP Sync */}
+            <section
+              className="rounded-[4px] border border-[#212731] bg-[#101318] flex flex-col"
+              data-testid="admin-panel-dict"
+            >
+              <div className="h-[32px] px-3 bg-[#151920] hairline-b flex items-center justify-between">
+                <div className="flex items-center gap-1.5 font-semibold text-[#E6EBF2]">
+                  <Database className="w-3.5 h-3.5 text-[#38BDF8]" strokeWidth={1.5} />
+                  <span>3. 静态基因字典与住宅IP补采</span>
+                </div>
+                <span className="mono-num text-[11px] text-[#8C97A8]">
+                  最近同步 {adminOverview.dict_status.last_sync_date}{' '}
+                  {adminOverview.dict_status.last_sync_time}
+                </span>
+              </div>
+
+              <div className="p-3 space-y-3">
+                <div className="grid grid-cols-3 gap-2">
+                  <div className="p-2 rounded-[4px] bg-[#0B0D10] border border-[#212731]">
+                    <div className="text-[10px] text-[#5C6677]">全A股字典</div>
+                    <div className="mono-num text-[15px] font-semibold text-[#E6EBF2]">
+                      {adminOverview.dict_status.stock_count}
+                    </div>
+                  </div>
+                  <div className="p-2 rounded-[4px] bg-[#0B0D10] border border-[#212731]">
+                    <div className="text-[10px] text-[#5C6677]">申万三级行业</div>
+                    <div className="mono-num text-[15px] font-semibold text-[#E6EBF2]">
+                      {adminOverview.dict_status.industry_l3_count}
+                    </div>
+                  </div>
+                  <div className="p-2 rounded-[4px] bg-[#0B0D10] border border-[#212731]">
+                    <div className="text-[10px] text-[#5C6677]">概念题材库</div>
+                    <div className="mono-num text-[15px] font-semibold text-[#E6EBF2]">
+                      {adminOverview.dict_status.concept_count}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={adminBusy}
+                    onClick={() => void runAdminCommand('TriggerStaticSync')}
+                    data-testid="trigger-static-sync-btn"
+                    className="piranha-btn"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.5} />
+                    <span>云端立即重同步</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={adminBusy}
+                    onClick={() => void handleSyncLocalDictToCloud()}
+                    data-testid="sync-residential-dict-btn"
+                    className="piranha-btn piranha-btn-primary"
+                  >
+                    <Upload className="w-3.5 h-3.5" strokeWidth={1.5} />
+                    <span>本机住宅IP补采并上传云端</span>
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <input
+                    type="password"
+                    value={thsCookieInput}
+                    onChange={(e) => setThsCookieInput(e.target.value)}
+                    placeholder={
+                      adminOverview.dict_status.ths_cookie_configured
+                        ? '同花顺 Cookie 已配置（输入新值覆盖）'
+                        : '粘贴同花顺问财 Cookie'
+                    }
+                    aria-label="同花顺 Cookie"
+                    data-testid="ths-cookie-input"
+                    className="piranha-input flex-1"
+                  />
+                  <button
+                    type="button"
+                    disabled={adminBusy || !thsCookieInput.trim()}
+                    onClick={() => {
+                      void runAdminCommand({
+                        UpdateThsCookie: { cookie: thsCookieInput },
+                      });
+                      setThsCookieInput('');
+                    }}
+                    data-testid="update-ths-cookie-btn"
+                    className="piranha-btn"
+                  >
+                    更新同花顺 Cookie
+                  </button>
+                </div>
+              </div>
+            </section>
+
+            {/* Panel 4: Time-Machine Replay Storage Management */}
+            <section
+              className="rounded-[4px] border border-[#212731] bg-[#101318] flex flex-col"
+              data-testid="admin-panel-replay"
+            >
+              <div className="h-[32px] px-3 bg-[#151920] hairline-b flex items-center justify-between">
+                <div className="flex items-center gap-1.5 font-semibold text-[#E6EBF2]">
+                  <HardDrive className="w-3.5 h-3.5 text-[#18A058]" strokeWidth={1.5} />
+                  <span>4. 时间机器录像存储管理</span>
+                </div>
+                <span className="mono-num text-[11px] text-[#8C97A8]">
+                  {adminOverview.replay_days.length} 个交易日归档
+                </span>
+              </div>
+
+              <div className="p-3">
+                <div className="rounded-[4px] border border-[#212731] overflow-hidden">
+                  <table className="w-full text-[11px] border-collapse">
+                    <thead className="bg-[#0B0D10] text-[#5C6677]">
+                      <tr className="hairline-b">
+                        <th className="py-1.5 px-2 text-left font-medium">交易日期</th>
+                        <th className="py-1.5 px-2 text-right font-medium">快照帧数</th>
+                        <th className="py-1.5 px-2 text-right font-medium">Zstd 体积</th>
+                        <th className="py-1.5 px-2 text-right font-medium">操作</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#212731]">
+                      {adminOverview.replay_days.map((day) => (
+                        <tr key={day.trading_date} className="hover:bg-[#1B212B]">
+                          <td className="py-1.5 px-2 mono-num text-[#E6EBF2] font-medium">
+                            {day.trading_date}
+                          </td>
+                          <td className="py-1.5 px-2 text-right mono-num text-[#8C97A8]">
+                            {day.frame_count}
+                          </td>
+                          <td className="py-1.5 px-2 text-right mono-num text-[#E6EBF2]">
+                            {(day.compressed_bytes / (1024 * 1024)).toFixed(1)} MB
+                          </td>
+                          <td className="py-1.5 px-2 text-right">
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={adminBusy}
+                                onClick={() =>
+                                  void runAdminCommand({
+                                    ExportReplayDay: { trading_date: day.trading_date },
+                                  })
+                                }
+                                data-testid={`export-replay-${day.trading_date}`}
+                                className="px-1.5 py-0.5 rounded-[3px] border border-[#2D3644] bg-[#0B0D10] text-[#E6EBF2] hover:border-[#38BDF8] cursor-pointer inline-flex items-center gap-1"
+                              >
+                                <Download className="w-3 h-3" strokeWidth={1.5} />
+                                导出到本地
+                              </button>
+                              <button
+                                type="button"
+                                disabled={adminBusy}
+                                onClick={() =>
+                                  void runAdminCommand({
+                                    DeleteReplayDay: { trading_date: day.trading_date },
+                                  })
+                                }
+                                data-testid={`delete-replay-${day.trading_date}`}
+                                className="px-1.5 py-0.5 rounded-[3px] border border-[#EE3F4D]/40 bg-[#EE3F4D]/10 text-[#EE3F4D] hover:bg-[#EE3F4D]/20 cursor-pointer inline-flex items-center gap-1"
+                              >
+                                <Trash2 className="w-3 h-3" strokeWidth={1.5} />
+                                删除
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </section>
+
+            {/* Panel 5: Global Strategy Thresholds & Stopwords Hot-Sync */}
+            <section
+              className="rounded-[4px] border border-[#212731] bg-[#101318] flex flex-col"
+              data-testid="admin-panel-strategy"
+            >
+              <div className="h-[32px] px-3 bg-[#151920] hairline-b flex items-center justify-between">
+                <div className="flex items-center gap-1.5 font-semibold text-[#E6EBF2]">
+                  <Sliders className="w-3.5 h-3.5 text-[#F59E0B]" strokeWidth={1.5} />
+                  <span>5. 全局策略阈值与停用词同步</span>
+                </div>
+                <button
+                  type="button"
+                  disabled={adminBusy || !strategyDraft}
+                  onClick={() => {
+                    if (strategyDraft) {
+                      void runAdminCommand({ UpdateStrategyConfig: strategyDraft });
+                    }
+                  }}
+                  data-testid="save-strategy-btn"
+                  className="piranha-btn piranha-btn-primary h-[22px] text-[11px]"
+                >
+                  <Save className="w-3 h-3" strokeWidth={1.5} />
+                  <span>保存并全端热更新</span>
+                </button>
+              </div>
+
+              {strategyDraft && (
+                <div className="p-3 space-y-3 text-[11px]">
+                  <div className="grid grid-cols-3 gap-2">
+                    <label className="space-y-1">
+                      <span className="text-[#8C97A8] block">3秒撤单预警阈值 (%)</span>
+                      <input
+                        type="number"
+                        step="1"
+                        min="5"
+                        max="95"
+                        value={Math.round(strategyDraft.seal_drop_ratio_threshold * 100)}
+                        onChange={(e) =>
+                          setStrategyDraft({
+                            ...strategyDraft,
+                            seal_drop_ratio_threshold: Number(e.target.value) / 100,
+                          })
+                        }
+                        className="piranha-input mono-num w-full"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-[#8C97A8] block">最小安全封单 (万元)</span>
+                      <input
+                        type="number"
+                        step="100"
+                        min="100"
+                        value={Math.round(strategyDraft.seal_min_safe_yuan / 10000)}
+                        onChange={(e) =>
+                          setStrategyDraft({
+                            ...strategyDraft,
+                            seal_min_safe_yuan: Number(e.target.value) * 10000,
+                          })
+                        }
+                        className="piranha-input mono-num w-full"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-[#8C97A8] block">录像保留天数</span>
+                      <input
+                        type="number"
+                        step="1"
+                        min="1"
+                        max="365"
+                        value={strategyDraft.replay_retention_days}
+                        onChange={(e) =>
+                          setStrategyDraft({
+                            ...strategyDraft,
+                            replay_retention_days: Number(e.target.value),
+                          })
+                        }
+                        className="piranha-input mono-num w-full"
+                      />
+                    </label>
+                  </div>
+
+                  {/* Inline Stopwords tag editor */}
+                  <div className="space-y-1.5">
+                    <div className="text-[#8C97A8]">噪音停用词字典（热更新至全端）</div>
+                    <div className="flex flex-wrap gap-1">
+                      {strategyDraft.stopwords.map((word) => (
+                        <span
+                          key={word}
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[3px] bg-[#0B0D10] border border-[#2D3644] text-[#E6EBF2]"
+                        >
+                          <span>{word}</span>
+                          <button
+                            type="button"
+                            onClick={() => removeStopword(word)}
+                            aria-label={`移除停用词 ${word}`}
+                            className="text-[#8C97A8] hover:text-[#EE3F4D] cursor-pointer"
+                          >
+                            <X className="w-2.5 h-2.5" strokeWidth={1.5} />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={newStopword}
+                        onChange={(e) => setNewStopword(e.target.value)}
+                        placeholder="新增停用词，如 科技"
+                        className="piranha-input flex-1"
+                      />
+                      <button
+                        type="button"
+                        onClick={addStopword}
+                        className="piranha-btn"
+                      >
+                        <Plus className="w-3 h-3" strokeWidth={1.5} />
+                        添加
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Holiday calendar dates */}
+                  <div className="space-y-1.5">
+                    <div className="text-[#8C97A8]">法定休市日历</div>
+                    <div className="flex flex-wrap gap-1">
+                      {strategyDraft.holiday_dates.map((d) => (
+                        <span
+                          key={d}
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[3px] bg-[#0B0D10] border border-[#212731] mono-num text-[#8C97A8]"
+                        >
+                          <span>{d}</span>
+                          <button
+                            type="button"
+                            onClick={() => removeHoliday(d)}
+                            aria-label={`移除休市日 ${d}`}
+                            className="hover:text-[#EE3F4D] cursor-pointer"
+                          >
+                            <X className="w-2.5 h-2.5" strokeWidth={1.5} />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={newHoliday}
+                        onChange={(e) => setNewHoliday(e.target.value)}
+                        placeholder="YYYY-MM-DD"
+                        className="piranha-input mono-num flex-1"
+                      />
+                      <button type="button" onClick={addHoliday} className="piranha-btn">
+                        <Plus className="w-3 h-3" strokeWidth={1.5} />
+                        添加休市日
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </section>
+
+            {/* Panel 6: Security Audit Logs, Password Change & Engine Control */}
+            <section
+              className="rounded-[4px] border border-[#212731] bg-[#101318] flex flex-col"
+              data-testid="admin-panel-security"
+            >
+              <div className="h-[32px] px-3 bg-[#151920] hairline-b flex items-center justify-between">
+                <div className="flex items-center gap-1.5 font-semibold text-[#E6EBF2]">
+                  <Shield className="w-3.5 h-3.5 text-[#EE3F4D]" strokeWidth={1.5} />
+                  <span>6. 安全审计日志、改密与引擎控制</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={adminBusy}
+                    onClick={() => void runAdminCommand('ClearBannedIps')}
+                    data-testid="clear-banned-ips-btn"
+                    className="piranha-btn h-[22px] text-[11px]"
+                  >
+                    清空封禁IP
+                  </button>
+                  <button
+                    type="button"
+                    disabled={adminBusy}
+                    onClick={() => void runAdminCommand('SoftRestartEngine')}
+                    data-testid="soft-restart-engine-btn"
+                    className="piranha-btn piranha-btn-danger h-[22px] text-[11px]"
+                  >
+                    <RotateCcw className="w-3 h-3" strokeWidth={1.5} />
+                    软重启云端采集引擎
+                  </button>
+                </div>
+              </div>
+
+              <div className="p-3 space-y-3">
+                {/* Inline Change Credentials Form */}
+                <div className="grid grid-cols-1 md:grid-cols-4 gap-1.5">
+                  <input
+                    type="text"
+                    value={newUsername}
+                    onChange={(e) => setNewUsername(e.target.value)}
+                    placeholder="新账号(可选)"
+                    className="piranha-input"
+                  />
+                  <input
+                    type="password"
+                    value={oldPassword}
+                    onChange={(e) => setOldPassword(e.target.value)}
+                    placeholder="原密码"
+                    className="piranha-input"
+                  />
+                  <input
+                    type="password"
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    placeholder="新密码"
+                    className="piranha-input"
+                  />
+                  <button
+                    type="button"
+                    disabled={adminBusy || !oldPassword || !newPassword}
+                    onClick={() => {
+                      void runAdminCommand({
+                        ChangePassword: {
+                          new_username: newUsername.trim() ? newUsername.trim() : null,
+                          old_password: oldPassword,
+                          new_password: newPassword,
+                        },
+                      });
+                      setOldPassword('');
+                      setNewPassword('');
+                    }}
+                    data-testid="change-password-btn"
+                    className="piranha-btn piranha-btn-warn"
+                  >
+                    <KeyRound className="w-3.5 h-3.5" strokeWidth={1.5} />
+                    修改账号/密码
+                  </button>
+                </div>
+
+                {/* Live Redacted Audit Logs */}
+                <div className="rounded-[4px] border border-[#212731] bg-[#0B0D10] max-h-[152px] piranha-scroll divide-y divide-[#212731] text-[11px]">
+                  {adminOverview.recent_logs.map((log, idx) => (
+                    <div
+                      key={`${log.ts_ms}-${idx}`}
+                      className="px-2 py-1 flex items-start gap-2"
+                    >
+                      <span className="mono-num text-[#5C6677] shrink-0">
+                        {log.time_str}
+                      </span>
+                      <span
+                        className={`mono-num font-semibold shrink-0 w-[38px] ${
+                          log.level === 'WARN' || log.level === 'ERROR'
+                            ? 'text-[#F59E0B]'
+                            : 'text-[#38BDF8]'
+                        }`}
+                      >
+                        {log.level}
+                      </span>
+                      <span className="text-[#E6EBF2] break-all">{log.message}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </section>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
