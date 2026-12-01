@@ -16,3 +16,7 @@ smallvec = { version = "1.13", features = ["serde", "const_generics", "union"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 chrono-tz = "0.10"
 thiserror = "2.0"
+tokio = { version = "1.42", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip"] }
+encoding_rs = "0.8"
+flate2 = "1.0"

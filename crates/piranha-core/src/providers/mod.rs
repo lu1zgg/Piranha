@@ -1,0 +1,589 @@
+//! Multi-source free A-share market data providers and `ProviderCoordinator`
+//! (automatic `2.5s` failover, health/error telemetry, node speedtest, and manual switching).
+
+pub mod http_quote;
+pub mod limit_pools;
+pub mod static_sync;
+pub mod tdx_quote;
+pub mod telegraph;
+
+pub use http_quote::*;
+pub use limit_pools::*;
+pub use static_sync::*;
+pub use tdx_quote::*;
+pub use telegraph::*;
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant};
+
+use piranha_proto::{
+    ProviderHealthStatus, StaticStockDictEntry, StockTickSnapshot, TelegraphItem,
+};
+use thiserror::Error;
+
+use crate::aggregator::IntradayPoolMeta;
+use crate::calendar::{format_shanghai_date, format_shanghai_time};
+
+/// Default per-provider timeout before triggering automatic same-tick failover (`2,500 ms`).
+pub const PROVIDER_FAILOVER_TIMEOUT: Duration = Duration::from_millis(2_500);
+
+/// Boxed `Send` future alias for pluggable async `ProviderBackend` implementations.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Errors emitted by upstream market/pool/static/telegraph providers and `ProviderCoordinator`.
+#[derive(Debug, Error)]
+pub enum ProviderError {
+    #[error("network / io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("http request error: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("json parse error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("provider `{provider_id}` timed out after {timeout_ms}ms")]
+    Timeout { provider_id: String, timeout_ms: u64 },
+    #[error("protocol error ({provider}): {reason}")]
+    Protocol { provider: &'static str, reason: String },
+    #[error("upstream rejected ({provider}): {reason}")]
+    UpstreamRejected { provider: &'static str, reason: String },
+    #[error("unknown provider `{provider_id}` in category `{category}`")]
+    UnknownProvider { category: String, provider_id: String },
+    #[error("all providers failed in category `{category}` (last error: {last_error})")]
+    AllProvidersFailed { category: String, last_error: String },
+}
+
+/// Normalized result of a batch Level-1 quote sweep.
+#[derive(Debug, Clone)]
+pub struct QuoteBatchResult {
+    pub provider_id: String,
+    pub ticks: Vec<StockTickSnapshot>,
+    pub float_caps_yi: HashMap<String, f32>,
+}
+
+/// Pluggable upstream transport trait enabling live network clients in production and
+/// deterministic zero-network injection in `cargo test`.
+pub trait ProviderBackend: Send + Sync {
+    fn probe_tdx_node<'a>(&'a self, addr: &'a str, timeout: Duration) -> BoxFuture<'a, Result<u32, ProviderError>>;
+    fn probe_provider<'a>(&'a self, provider_id: &'a str, date_yyyymmdd: &'a str, ths_cookie: Option<&'a str>) -> BoxFuture<'a, Result<u32, ProviderError>>;
+    fn fetch_quotes<'a>(&'a self, provider_id: &'a str, tdx_addr: &'a str, codes: &'a [String], name_map: Option<&'a HashMap<String, String>>, ts_ms: i64) -> BoxFuture<'a, Result<QuoteBatchResult, ProviderError>>;
+    fn fetch_pools<'a>(&'a self, provider_id: &'a str, date_yyyymmdd: &'a str, ths_cookie: Option<&'a str>) -> BoxFuture<'a, Result<HashMap<String, IntradayPoolMeta>, ProviderError>>;
+    fn fetch_telegraphs<'a>(&'a self, provider_id: &'a str) -> BoxFuture<'a, Result<Vec<TelegraphItem>, ProviderError>>;
+    fn fetch_static_dict<'a>(&'a self, ths_cookie: Option<&'a str>) -> BoxFuture<'a, Result<Vec<StaticStockDictEntry>, ProviderError>>;
+}
+
+/// Production `ProviderBackend` backed by `TdxQuoteClient`, `HttpQuoteClient`,
+/// `LimitPoolClient`, `StaticSyncClient`, and `TelegraphClient`.
+#[derive(Debug, Clone, Default)]
+pub struct LiveProviderBackend {
+    tdx: TdxQuoteClient,
+    http_quote: HttpQuoteClient,
+    pools: LimitPoolClient,
+    static_sync: StaticSyncClient,
+    telegraph: TelegraphClient,
+}
+
+impl LiveProviderBackend {
+    /// Creates a new `LiveProviderBackend` with `2.5s` real-time failover timeouts.
+    pub fn new() -> Self {
+        Self {
+            tdx: TdxQuoteClient::new(PROVIDER_FAILOVER_TIMEOUT),
+            http_quote: HttpQuoteClient::new(PROVIDER_FAILOVER_TIMEOUT),
+            pools: LimitPoolClient::new(PROVIDER_FAILOVER_TIMEOUT),
+            static_sync: StaticSyncClient::new(Duration::from_millis(6_000)),
+            telegraph: TelegraphClient::new(PROVIDER_FAILOVER_TIMEOUT),
+        }
+    }
+}
+
+impl ProviderBackend for LiveProviderBackend {
+    fn probe_tdx_node<'a>(&'a self, addr: &'a str, timeout: Duration) -> BoxFuture<'a, Result<u32, ProviderError>> {
+        Box::pin(async move { measure_node_latency(addr, timeout).await })
+    }
+
+    fn probe_provider<'a>(&'a self, provider_id: &'a str, date_yyyymmdd: &'a str, ths_cookie: Option<&'a str>) -> BoxFuture<'a, Result<u32, ProviderError>> {
+        Box::pin(async move {
+            match provider_id {
+                "tencent_http" => self.http_quote.measure_tencent_latency().await,
+                "sina_http" => self.http_quote.measure_sina_latency().await,
+                "ths_limit_pool" => self.pools.measure_ths_latency(date_yyyymmdd, ths_cookie).await,
+                "eastmoney_pool" => self.pools.measure_eastmoney_latency(date_yyyymmdd).await,
+                "eastmoney_static" => self.static_sync.measure_eastmoney_static_latency().await,
+                "ths_static" => self.static_sync.measure_ths_static_latency(ths_cookie).await,
+                "cls_telegraph" => self.telegraph.measure_cls_latency().await,
+                "eastmoney_telegraph" => self.telegraph.measure_eastmoney_latency().await,
+                _ => Err(ProviderError::UnknownProvider { category: "probe".into(), provider_id: provider_id.into() }),
+            }
+        })
+    }
+
+    fn fetch_quotes<'a>(&'a self, provider_id: &'a str, tdx_addr: &'a str, codes: &'a [String], name_map: Option<&'a HashMap<String, String>>, ts_ms: i64) -> BoxFuture<'a, Result<QuoteBatchResult, ProviderError>> {
+        Box::pin(async move {
+            match provider_id {
+                "tdx_tcp" => {
+                    let ticks = self.tdx.fetch_quotes_from_node(tdx_addr, codes, name_map, ts_ms).await?;
+                    Ok(QuoteBatchResult { provider_id: provider_id.into(), ticks, float_caps_yi: HashMap::new() })
+                }
+                "tencent_http" => {
+                    let pairs = self.http_quote.fetch_tencent_batch(codes, ts_ms).await?;
+                    let mut ticks = Vec::with_capacity(pairs.len());
+                    let mut float_caps_yi = HashMap::new();
+                    for (snap, cap_opt) in pairs {
+                        if let Some(cap) = cap_opt {
+                            float_caps_yi.insert(snap.code.clone(), cap);
+                        }
+                        ticks.push(snap);
+                    }
+                    Ok(QuoteBatchResult { provider_id: provider_id.into(), ticks, float_caps_yi })
+                }
+                "sina_http" => {
+                    let ticks = self.http_quote.fetch_sina_batch(codes, ts_ms).await?;
+                    Ok(QuoteBatchResult { provider_id: provider_id.into(), ticks, float_caps_yi: HashMap::new() })
+                }
+                _ => Err(ProviderError::UnknownProvider { category: "quote".into(), provider_id: provider_id.into() }),
+            }
+        })
+    }
+
+    fn fetch_pools<'a>(&'a self, provider_id: &'a str, date_yyyymmdd: &'a str, ths_cookie: Option<&'a str>) -> BoxFuture<'a, Result<HashMap<String, IntradayPoolMeta>, ProviderError>> {
+        Box::pin(async move {
+            match provider_id {
+                "ths_limit_pool" => self.pools.fetch_ths_pools(date_yyyymmdd, ths_cookie).await,
+                "eastmoney_pool" => self.pools.fetch_eastmoney_pools(date_yyyymmdd).await,
+                _ => Err(ProviderError::UnknownProvider { category: "pool".into(), provider_id: provider_id.into() }),
+            }
+        })
+    }
+
+    fn fetch_telegraphs<'a>(&'a self, provider_id: &'a str) -> BoxFuture<'a, Result<Vec<TelegraphItem>, ProviderError>> {
+        Box::pin(async move {
+            match provider_id {
+                "cls_telegraph" => self.telegraph.fetch_cls_telegraphs(20).await,
+                "eastmoney_telegraph" => self.telegraph.fetch_eastmoney_telegraphs(20).await,
+                _ => Err(ProviderError::UnknownProvider { category: "telegraph".into(), provider_id: provider_id.into() }),
+            }
+        })
+    }
+
+    fn fetch_static_dict<'a>(&'a self, ths_cookie: Option<&'a str>) -> BoxFuture<'a, Result<Vec<StaticStockDictEntry>, ProviderError>> {
+        Box::pin(async move { self.static_sync.sync_full_market_static_dict(ths_cookie).await })
+    }
+}
+
+fn init_status(id: &str, category: &str, name: impl Into<String>, primary: bool) -> ProviderHealthStatus {
+    ProviderHealthStatus {
+        provider_id: id.to_string(),
+        category: category.to_string(),
+        name: name.into(),
+        enabled: true,
+        is_active_primary: primary,
+        healthy: true,
+        latency_ms: 0,
+        error_count: 0,
+        last_ok_time: String::new(),
+    }
+}
+
+struct CoordinatorInner {
+    providers: Vec<ProviderHealthStatus>,
+    active_tdx_node: TdxNodeSpec,
+    telegraph_enabled: bool,
+}
+
+/// Multi-source coordinator managing health telemetry, `2.5s` automatic failover,
+/// speedtesting, and admin manual provider switching across `"quote"`, `"pool"`,
+/// `"static"`, and `"telegraph"`.
+pub struct ProviderCoordinator {
+    inner: RwLock<CoordinatorInner>,
+    backend: Arc<dyn ProviderBackend>,
+    failover_timeout: Duration,
+}
+
+impl Default for ProviderCoordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProviderCoordinator {
+    /// Creates a `ProviderCoordinator` backed by live TCP/HTTP upstream clients.
+    pub fn new() -> Self {
+        Self::with_backend(Arc::new(LiveProviderBackend::new()), PROVIDER_FAILOVER_TIMEOUT)
+    }
+
+    /// Creates a `ProviderCoordinator` with a custom `ProviderBackend` and per-provider timeout.
+    pub fn with_backend(backend: Arc<dyn ProviderBackend>, failover_timeout: Duration) -> Self {
+        let node = DEFAULT_TDX_NODES[0];
+        let providers = vec![
+            init_status("tdx_tcp", "quote", format!("通达信TCP ({})", node.name), true),
+            init_status("tencent_http", "quote", "腾讯行情HTTP (qt.gtimg.cn)", false),
+            init_status("sina_http", "quote", "新浪行情HTTP (hq.sinajs.cn)", false),
+            init_status("ths_limit_pool", "pool", "同花顺涨停池 (10jqka)", true),
+            init_status("eastmoney_pool", "pool", "东方财富涨停池 (push2ex)", false),
+            init_status("eastmoney_static", "static", "东方财富静态基因库 (clist)", true),
+            init_status("ths_static", "static", "同花顺概念基因库", false),
+            init_status("cls_telegraph", "telegraph", "财联社7×24电报", true),
+            init_status("eastmoney_telegraph", "telegraph", "东方财富7×24快讯", false),
+        ];
+        Self {
+            inner: RwLock::new(CoordinatorInner { providers, active_tdx_node: node, telegraph_enabled: true }),
+            backend,
+            failover_timeout,
+        }
+    }
+
+    fn read_inner(&self) -> RwLockReadGuard<'_, CoordinatorInner> {
+        match self.inner.read() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn write_inner(&self) -> RwLockWriteGuard<'_, CoordinatorInner> {
+        match self.inner.write() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Returns a snapshot of all tracked `ProviderHealthStatus` records.
+    pub fn health_snapshot(&self) -> Vec<ProviderHealthStatus> {
+        self.read_inner().providers.clone()
+    }
+
+    /// Returns the currently selected TDX `:7709` broker node.
+    pub fn active_tdx_node(&self) -> TdxNodeSpec {
+        self.read_inner().active_tdx_node
+    }
+
+    /// Returns whether 7×24 telegraph polling is currently enabled.
+    pub fn is_telegraph_enabled(&self) -> bool {
+        self.read_inner().telegraph_enabled
+    }
+
+    /// Enables or disables 7×24 telegraph stream polling at runtime.
+    pub fn set_telegraph_enabled(&self, enabled: bool) {
+        let mut guard = self.write_inner();
+        guard.telegraph_enabled = enabled;
+        for p in &mut guard.providers {
+            if p.category == "telegraph" {
+                p.enabled = enabled;
+            }
+        }
+    }
+
+    /// Switches the active primary provider for `category` (`"quote"`, `"pool"`, `"static"`, `"telegraph"`).
+    pub fn switch_primary(&self, category: &str, provider_id: &str) -> Result<(), ProviderError> {
+        let mut guard = self.write_inner();
+        let mut target_id = provider_id.trim().to_string();
+        if category == "quote" {
+            if let Some(&node) = DEFAULT_TDX_NODES.iter().find(|n| n.id == target_id) {
+                guard.active_tdx_node = node;
+                target_id = "tdx_tcp".to_string();
+                if let Some(tdx_p) = guard.providers.iter_mut().find(|p| p.provider_id == "tdx_tcp") {
+                    tdx_p.name = format!("通达信TCP ({})", node.name);
+                }
+            }
+        }
+        if !guard.providers.iter().any(|p| p.category == category && p.provider_id == target_id) {
+            return Err(ProviderError::UnknownProvider { category: category.into(), provider_id: provider_id.into() });
+        }
+        for p in &mut guard.providers {
+            if p.category == category {
+                p.is_active_primary = p.provider_id == target_id;
+                if p.is_active_primary {
+                    p.enabled = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn ordered_candidates(&self, category: &str) -> (Vec<String>, String) {
+        let guard = self.read_inner();
+        let mut ordered = Vec::new();
+        for want_primary in [true, false] {
+            for p in &guard.providers {
+                if p.category == category && p.enabled && p.is_active_primary == want_primary {
+                    ordered.push(p.provider_id.clone());
+                }
+            }
+        }
+        (ordered, guard.active_tdx_node.addr.to_string())
+    }
+
+    fn record_success(&self, category: &str, provider_id: &str, latency_ms: u32, ts_ms: i64) {
+        let time_str = format_shanghai_time(ts_ms);
+        let mut guard = self.write_inner();
+        for p in &mut guard.providers {
+            if p.category == category {
+                p.is_active_primary = p.provider_id == provider_id;
+                if p.is_active_primary {
+                    p.healthy = true;
+                    p.latency_ms = latency_ms.max(1);
+                    p.last_ok_time = time_str.clone();
+                }
+            }
+        }
+    }
+
+    fn record_failure(&self, provider_id: &str) {
+        let mut guard = self.write_inner();
+        if let Some(p) = guard.providers.iter_mut().find(|p| p.provider_id == provider_id) {
+            p.healthy = false;
+            p.error_count = p.error_count.saturating_add(1);
+        }
+    }
+
+    async fn execute_with_failover<'a, T, F>(&'a self, category: &'static str, ts_ms: i64, mut call_fn: F) -> Result<T, ProviderError>
+    where
+        F: FnMut(String, String) -> BoxFuture<'a, Result<T, ProviderError>>,
+    {
+        let (candidates, tdx_addr) = self.ordered_candidates(category);
+        let timeout_ms = self.failover_timeout.as_millis() as u64;
+        let mut last_err = format!("no enabled `{category}` providers");
+
+        for pid in candidates {
+            let started = Instant::now();
+            match tokio::time::timeout(self.failover_timeout, call_fn(pid.clone(), tdx_addr.clone())).await {
+                Ok(Ok(val)) => {
+                    let ms = started.elapsed().as_millis().max(1).min(u128::from(u32::MAX)) as u32;
+                    self.record_success(category, &pid, ms, ts_ms);
+                    return Ok(val);
+                }
+                Ok(Err(e)) => {
+                    self.record_failure(&pid);
+                    last_err = e.to_string();
+                }
+                Err(_) => {
+                    self.record_failure(&pid);
+                    last_err = format!("provider `{pid}` timed out after {timeout_ms}ms");
+                }
+            }
+        }
+        Err(ProviderError::AllProvidersFailed { category: category.into(), last_error: last_err })
+    }
+
+    /// Fetches Level-1 batch quotes with automatic same-tick failover (`tdx_tcp` -> `tencent_http` -> `sina_http`).
+    pub async fn fetch_quotes(&self, codes: &[String], name_map: Option<&HashMap<String, String>>, ts_ms: i64) -> Result<QuoteBatchResult, ProviderError> {
+        if codes.is_empty() {
+            return Ok(QuoteBatchResult { provider_id: "none".into(), ticks: Vec::new(), float_caps_yi: HashMap::new() });
+        }
+        self.execute_with_failover("quote", ts_ms, |pid, tdx_addr| {
+            Box::pin(async move { self.backend.fetch_quotes(&pid, &tdx_addr, codes, name_map, ts_ms).await })
+        }).await
+    }
+
+    /// Fetches intraday limit-up / broken-board pools with automatic same-tick failover (`ths_limit_pool` <-> `eastmoney_pool`).
+    pub async fn fetch_pools(&self, ths_cookie: Option<&str>, ts_ms: i64) -> Result<HashMap<String, IntradayPoolMeta>, ProviderError> {
+        let date_yyyymmdd = format_shanghai_date(ts_ms).replace('-', "");
+        self.execute_with_failover("pool", ts_ms, |pid, _| {
+            let date_copy = date_yyyymmdd.clone();
+            Box::pin(async move { self.backend.fetch_pools(&pid, &date_copy, ths_cookie).await })
+        }).await
+    }
+
+    /// Fetches 7×24 breaking telegraphs (`cls_telegraph` <-> `eastmoney_telegraph`), returning empty when disabled.
+    pub async fn fetch_telegraphs(&self, ts_ms: i64) -> Result<Vec<TelegraphItem>, ProviderError> {
+        if !self.is_telegraph_enabled() {
+            return Ok(Vec::new());
+        }
+        self.execute_with_failover("telegraph", ts_ms, |pid, _| {
+            Box::pin(async move { self.backend.fetch_telegraphs(&pid).await })
+        }).await
+    }
+
+    /// Synchronizes full-market static stock gene dictionary (`08:50` pre-market or manual trigger).
+    pub async fn fetch_static_dict(&self, ths_cookie: Option<&str>, ts_ms: i64) -> Result<Vec<StaticStockDictEntry>, ProviderError> {
+        let started = Instant::now();
+        match self.backend.fetch_static_dict(ths_cookie).await {
+            Ok(entries) => {
+                let ms = started.elapsed().as_millis().max(1).min(u128::from(u32::MAX)) as u32;
+                self.record_success("static", "eastmoney_static", ms, ts_ms);
+                Ok(entries)
+            }
+            Err(e) => {
+                self.record_failure("eastmoney_static");
+                Err(e)
+            }
+        }
+    }
+
+    /// Measures real-time latency across all TDX `:7709` broker nodes, Tencent, Sina,
+    /// THS, Eastmoney, and CLS, promoting the fastest healthy quote node automatically.
+    pub async fn run_speedtest(&self, ths_cookie: Option<&str>, now_ts_ms: i64) -> Vec<ProviderHealthStatus> {
+        let date_yyyymmdd = format_shanghai_date(now_ts_ms).replace('-', "");
+        let now_str = format_shanghai_time(now_ts_ms);
+
+        let mut best_tdx: Option<(TdxNodeSpec, u32)> = None;
+        for &node in DEFAULT_TDX_NODES {
+            if let Ok(ms) = self.backend.probe_tdx_node(node.addr, self.failover_timeout).await {
+                if best_tdx.map_or(true, |(_, prev_ms)| ms < prev_ms) {
+                    best_tdx = Some((node, ms));
+                }
+            }
+        }
+
+        let probe_ids = [
+            "tencent_http", "sina_http", "ths_limit_pool", "eastmoney_pool",
+            "eastmoney_static", "ths_static", "cls_telegraph", "eastmoney_telegraph",
+        ];
+        let mut probe_results: HashMap<&str, Result<u32, ProviderError>> = HashMap::new();
+        for pid in probe_ids {
+            let res = tokio::time::timeout(self.failover_timeout, self.backend.probe_provider(pid, &date_yyyymmdd, ths_cookie))
+                .await
+                .unwrap_or_else(|_| Err(ProviderError::Timeout { provider_id: pid.into(), timeout_ms: self.failover_timeout.as_millis() as u64 }));
+            probe_results.insert(pid, res);
+        }
+
+        let mut guard = self.write_inner();
+        if let Some((win_node, ms)) = best_tdx {
+            guard.active_tdx_node = win_node;
+            if let Some(p) = guard.providers.iter_mut().find(|p| p.provider_id == "tdx_tcp") {
+                p.name = format!("通达信TCP ({})", win_node.name);
+                p.healthy = true;
+                p.latency_ms = ms.max(1);
+                p.last_ok_time = now_str.clone();
+            }
+        } else if let Some(p) = guard.providers.iter_mut().find(|p| p.provider_id == "tdx_tcp") {
+            p.healthy = false;
+            p.error_count = p.error_count.saturating_add(1);
+        }
+
+        for p in &mut guard.providers {
+            if let Some(res) = probe_results.get(p.provider_id.as_str()) {
+                match res {
+                    Ok(ms) => {
+                        p.healthy = true;
+                        p.latency_ms = (*ms).max(1);
+                        p.last_ok_time = now_str.clone();
+                    }
+                    Err(_) => {
+                        p.healthy = false;
+                        p.error_count = p.error_count.saturating_add(1);
+                    }
+                }
+            }
+        }
+
+        let fastest_quote = guard
+            .providers
+            .iter()
+            .filter(|p| p.category == "quote" && p.enabled && p.healthy && p.latency_ms > 0)
+            .min_by_key(|p| p.latency_ms)
+            .map(|p| p.provider_id.clone());
+        if let Some(win_quote) = fastest_quote {
+            for p in &mut guard.providers {
+                if p.category == "quote" {
+                    p.is_active_primary = p.provider_id == win_quote;
+                }
+            }
+        }
+        guard.providers.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use piranha_proto::{BoardType, FiveLevelBook};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct SimulatedFailoverBackend {
+        tdx_fail: AtomicBool,
+        ths_fail: AtomicBool,
+        cls_calls: AtomicUsize,
+    }
+
+    impl ProviderBackend for SimulatedFailoverBackend {
+        fn probe_tdx_node<'a>(&'a self, addr: &'a str, _t: Duration) -> BoxFuture<'a, Result<u32, ProviderError>> {
+            Box::pin(async move { Ok(if addr.starts_with("221.231") { 12 } else { 45 }) })
+        }
+        fn probe_provider<'a>(&'a self, pid: &'a str, _d: &'a str, _c: Option<&'a str>) -> BoxFuture<'a, Result<u32, ProviderError>> {
+            Box::pin(async move { Ok(if pid == "tencent_http" { 28 } else { 36 }) })
+        }
+        fn fetch_quotes<'a>(&'a self, pid: &'a str, _a: &'a str, codes: &'a [String], _n: Option<&'a HashMap<String, String>>, ts_ms: i64) -> BoxFuture<'a, Result<QuoteBatchResult, ProviderError>> {
+            Box::pin(async move {
+                if pid == "tdx_tcp" && self.tdx_fail.load(Ordering::SeqCst) {
+                    return Err(ProviderError::Protocol { provider: "tdx_tcp", reason: "reset".into() });
+                }
+                let ticks = codes.iter().map(|c| StockTickSnapshot {
+                    code: c.clone(), name: "中光学".into(), board: BoardType::Main10, is_st: false,
+                    ts_ms, prev_close_cents: 1736, open_cents: 1780, high_cents: 1910, low_cents: 1775,
+                    last_cents: 1910, volume_lots: 100_000, turnover_yuan: 190_000_000.0, vwap_cents: 1900,
+                    book: FiveLevelBook::default(),
+                }).collect();
+                Ok(QuoteBatchResult { provider_id: pid.into(), ticks, float_caps_yi: HashMap::new() })
+            })
+        }
+        fn fetch_pools<'a>(&'a self, pid: &'a str, _d: &'a str, _c: Option<&'a str>) -> BoxFuture<'a, Result<HashMap<String, IntradayPoolMeta>, ProviderError>> {
+            Box::pin(async move {
+                if pid == "ths_limit_pool" && self.ths_fail.load(Ordering::SeqCst) {
+                    return Err(ProviderError::UpstreamRejected { provider: "ths_limit_pool", reason: "429".into() });
+                }
+                let mut m = HashMap::new();
+                m.insert("002189".into(), IntradayPoolMeta {
+                    code: "002189".into(), continuous_boards: 2, first_seal_time: "09:30:08".into(),
+                    last_seal_time: "09:30:08".into(), open_count: 0, reasons: vec!["光学光电子".into()],
+                    ever_touched_limit_up: true,
+                });
+                Ok(m)
+            })
+        }
+        fn fetch_telegraphs<'a>(&'a self, pid: &'a str) -> BoxFuture<'a, Result<Vec<TelegraphItem>, ProviderError>> {
+            Box::pin(async move {
+                if pid == "cls_telegraph" {
+                    self.cls_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(vec![TelegraphItem {
+                    id: "cls:1".into(), ts_ms: 1_732_930_500_000, time_str: "09:35:00".into(),
+                    title: "快讯".into(), content: "内容".into(), is_red_alert: true, source: "财联社".into(),
+                    matched_themes: Vec::new(), matched_dragons: Vec::new(),
+                }])
+            })
+        }
+        fn fetch_static_dict<'a>(&'a self, _c: Option<&'a str>) -> BoxFuture<'a, Result<Vec<StaticStockDictEntry>, ProviderError>> {
+            Box::pin(async move { Ok(builtin_seed_dictionary()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn coordinator_auto_failover_manual_switch_speedtest_and_telegraph_toggle() {
+        let sim = Arc::new(SimulatedFailoverBackend {
+            tdx_fail: AtomicBool::new(true),
+            ths_fail: AtomicBool::new(true),
+            cls_calls: AtomicUsize::new(0),
+        });
+        let coord = ProviderCoordinator::with_backend(sim.clone(), Duration::from_millis(500));
+
+        let batch = coord.fetch_quotes(&["002189".to_string()], None, 1_732_930_500_000).await.unwrap();
+        assert_eq!(batch.provider_id, "tencent_http");
+
+        let snap = coord.health_snapshot();
+        let tdx_st = snap.iter().find(|p| p.provider_id == "tdx_tcp").unwrap();
+        let ten_st = snap.iter().find(|p| p.provider_id == "tencent_http").unwrap();
+        assert_eq!((tdx_st.error_count, tdx_st.healthy, tdx_st.is_active_primary), (1, false, false));
+        assert!(ten_st.is_active_primary);
+
+        let pools = coord.fetch_pools(None, 1_732_930_500_000).await.unwrap();
+        assert!(pools.contains_key("002189"));
+        assert!(coord.health_snapshot().iter().find(|p| p.provider_id == "eastmoney_pool").unwrap().is_active_primary);
+
+        coord.switch_primary("quote", "sina_http").unwrap();
+        assert_eq!(coord.fetch_quotes(&["002189".to_string()], None, 1_732_930_501_000).await.unwrap().provider_id, "sina_http");
+
+        let speed = coord.run_speedtest(None, 1_732_930_502_000).await;
+        assert_eq!(coord.active_tdx_node().id, "tdx_ht_gz");
+        let tdx_after = speed.iter().find(|p| p.provider_id == "tdx_tcp").unwrap();
+        assert_eq!((tdx_after.latency_ms, tdx_after.is_active_primary), (12, true));
+
+        coord.set_telegraph_enabled(false);
+        assert!(coord.fetch_telegraphs(1_732_930_503_000).await.unwrap().is_empty());
+        assert_eq!(sim.cls_calls.load(Ordering::SeqCst), 0);
+
+        coord.set_telegraph_enabled(true);
+        assert_eq!(coord.fetch_telegraphs(1_732_930_504_000).await.unwrap().len(), 1);
+        assert_eq!(sim.cls_calls.load(Ordering::SeqCst), 1);
+    }
+}

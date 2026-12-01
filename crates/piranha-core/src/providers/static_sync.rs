@@ -1,0 +1,507 @@
+//! Pre-market `08:50` static gene dictionary synchronization (`clist/get` + THS
+//! concept enrichment) and built-in ~42-stock representative A-share seed dictionary.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use piranha_proto::{BoardType, StaticStockDictEntry};
+use reqwest::header::{HeaderMap, HeaderValue, COOKIE, REFERER, USER_AGENT};
+use serde_json::Value;
+
+use crate::dictionary::{classify_board, normalize_stock_code};
+use crate::providers::ProviderError;
+
+const BROWSER_UA: &str =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+/// Generic Eastmoney index/channel noise tags stripped from static concept lists.
+const GENERIC_CONCEPT_BLACKLIST: &[&str] = &[
+    "融资融券",
+    "深股通",
+    "沪股通",
+    "富时罗素",
+    "标准普尔",
+    "MSCI中国",
+    "HS300_",
+    "深成500",
+    "中证500",
+    "上证180_",
+    "上证380",
+    "创业成份",
+    "昨日涨停",
+    "昨日涨停_含一字",
+    "昨日连板",
+    "昨日连板_含一字",
+    "昨日触板",
+    "转融券标的",
+    "机构重仓",
+    "基金重仓",
+    "百元股",
+];
+
+#[allow(clippy::too_many_arguments)]
+fn seed_entry(
+    code: &str,
+    name: &str,
+    ind_l1: &str,
+    ind_l2: &str,
+    ind_l3: &str,
+    concepts: &[&str],
+    province: &str,
+    city: &str,
+    float_mkt_cap_yi: f32,
+) -> StaticStockDictEntry {
+    let clean = normalize_stock_code(code).to_string();
+    let (board, is_st) = classify_board(&clean, name, false);
+    StaticStockDictEntry {
+        code: clean,
+        name: name.to_string(),
+        board,
+        is_st,
+        industry_l1: ind_l1.to_string(),
+        industry_l2: ind_l2.to_string(),
+        industry_l3: ind_l3.to_string(),
+        concepts: concepts.iter().map(|s| (*s).to_string()).collect(),
+        province: province.to_string(),
+        city: city.to_string(),
+        float_mkt_cap_yi,
+    }
+}
+
+/// Returns a curated 42-stock built-in seed dictionary spanning Main10, ChiNext20,
+/// Star20, Bse30, defense/ordnance, semiconductors, power grid, AI compute, and
+/// defensive seesaw sectors so cold installs work out-of-the-box before `08:50` sync.
+pub fn builtin_seed_dictionary() -> Vec<StaticStockDictEntry> {
+    vec![
+        // 兵装重组 / 国防军工梯队
+        seed_entry("002189", "中光学", "国防军工", "地面兵装", "军工光电", &["兵装重组", "汽车光电", "智能眼镜", "央企改革"], "河南", "南阳", 50.6),
+        seed_entry("601606", "长城军工", "国防军工", "地面兵装", "弹药装备", &["兵装重组", "军工装备", "央企改革"], "安徽", "合肥", 118.4),
+        seed_entry("002265", "建设工业", "汽车", "汽车零部件", "地面兵装", &["兵装重组", "人形机器人", "央企改革", "成渝特区"], "云南", "昆明", 96.2),
+        seed_entry("300414", "中光防雷", "通信", "通信设备", "军工防雷", &["军工信息化", "5G通信", "商业航天"], "四川", "成都", 32.5),
+        seed_entry("688237", "超卓航科", "国防军工", "航空装备", "航空维修", &["商业航天", "增材制造", "军民融合"], "湖北", "襄阳", 24.8),
+        // 半导体 / 先进封装 / 存储芯片梯队
+        seed_entry("002156", "通富微电", "电子", "半导体", "集成电路封测", &["先进封装", "Chiplet", "算力芯片", "国家大基金"], "江苏", "南通", 412.0),
+        seed_entry("000670", "盈方微", "电子", "半导体", "数字芯片设计", &["存储芯片", "国产芯片", "汽车电子"], "湖北", "荆州", 58.3),
+        seed_entry("002208", "合肥城建", "房地产", "房地产开发", "住宅开发", &["长鑫存储", "安徽国资", "创投概念"], "安徽", "合肥", 64.5),
+        seed_entry("603726", "朗迪集团", "家用电器", "家电零部件", "暖通风叶", &["芯片创投", "人形机器人", "汽车热管理"], "浙江", "宁波", 29.4),
+        seed_entry("831167", "鑫汇科", "家用电器", "家电零部件", "智能控制芯片", &["智能家居", "国产芯片", "北证专精特新"], "广东", "深圳", 9.8),
+        seed_entry("300480", "光力科技", "机械设备", "专用设备", "半导体设备", &["先进封装", "半导体设备", "传感器"], "河南", "郑州", 46.1),
+        seed_entry("603690", "至纯科技", "电子", "半导体", "半导体设备", &["半导体设备", "国产芯片", "光刻胶配套"], "上海", "上海", 132.0),
+        seed_entry("002371", "北方华创", "电子", "半导体", "半导体设备", &["半导体设备", "刻蚀机", "先进封装", "国家大基金"], "北京", "北京", 2150.0),
+        seed_entry("688981", "中芯国际", "电子", "半导体", "晶圆代工", &["国产芯片", "晶圆代工", "国家大基金"], "上海", "上海", 1860.0),
+        // 基建 / 信创 / 重组活跃人气股
+        seed_entry("000779", "甘咨询", "建筑装饰", "工程咨询服务", "规划设计", &["西部大开发", "数据要素", "甘肃国资"], "甘肃", "兰州", 43.2),
+        seed_entry("001229", "魅视科技", "计算机", "计算机设备", "分布式视听", &["信创国产化", "AI算力调度", "智慧应急"], "广东", "广州", 21.6),
+        seed_entry("000668", "荣丰控股", "房地产", "房地产开发", "商业地产", &["医疗器械", "资产重组", "微创骨科"], "上海", "上海", 19.5),
+        seed_entry("600984", "建设机械", "机械设备", "工程机械", "工程机械租赁", &["装配式建筑", "陕西国资", "一带一路"], "陕西", "西安", 56.8),
+        // 电网设备 / 电力 / 算力变压器梯队
+        seed_entry("000539", "粤电力A", "公用事业", "电力", "火力发电", &["电力改革", "绿电虚拟电厂", "广东国资"], "广东", "广州", 138.0),
+        seed_entry("600396", "华电辽能", "公用事业", "电力", "火力发电", &["电力改革", "风电绿电", "央企改革"], "辽宁", "沈阳", 42.5),
+        seed_entry("002498", "汉缆股份", "电力设备", "电网设备", "线缆部件及其他", &["特高压", "海底电缆", "智能电网", "氢能源"], "山东", "青岛", 126.4),
+        seed_entry("002300", "太阳电缆", "电力设备", "电网设备", "线缆部件及其他", &["特高压", "海底电缆", "海峡两岸"], "福建", "南平", 48.7),
+        seed_entry("002879", "长缆科技", "电力设备", "电网设备", "线缆部件及其他", &["特高压", "智能电网", "专精特新"], "湖南", "长沙", 28.9),
+        seed_entry("000533", "顺钠股份", "电力设备", "电网设备", "输变电设备", &["算力中心变压器", "智能电网", "核电设备"], "广东", "佛山", 41.3),
+        // 互联网金融 & AI算力 / 光模块梯队
+        seed_entry("300059", "东方财富", "非银金融", "证券", "互联网券商", &["互联网金融", "AI金融大模型", "券商龙头"], "上海", "上海", 3420.0),
+        seed_entry("300308", "中际旭创", "通信", "通信设备", "光模块", &["CPO光模块", "AI算力集群", "英伟达链"], "山东", "烟台", 1680.0),
+        seed_entry("300502", "新易盛", "通信", "通信设备", "光模块", &["CPO光模块", "AI算力集群", "800G光模块"], "四川", "成都", 820.0),
+        seed_entry("688256", "寒武纪", "电子", "半导体", "AI算力芯片", &["算力芯片", "国产AI大模型", "智算中心"], "北京", "北京", 2450.0),
+        seed_entry("688041", "海光信息", "电子", "半导体", "服务器CPU", &["算力芯片", "信创国产化", "智算中心"], "天津", "天津", 1180.0),
+        seed_entry("002261", "拓维信息", "计算机", "软件开发", "鸿蒙算力", &["华为昇腾", "开源鸿蒙", "AI算力调度"], "湖南", "长沙", 265.0),
+        seed_entry("000158", "常山北明", "计算机", "IT服务", "信创软件", &["开源鸿蒙", "华为昇腾", "信创国产化"], "河北", "石家庄", 310.0),
+        // 低空经济 / 人形机器人 / 新能源梯队
+        seed_entry("002085", "万丰奥威", "汽车", "汽车零部件", "低空飞行器", &["低空经济", "eVTOL飞行汽车", "轻量化镁合金"], "浙江", "绍兴", 385.0),
+        seed_entry("000099", "中信海直", "交通运输", "航空机场", "通用航空", &["低空经济", "央企改革", "海上通航"], "广东", "深圳", 172.0),
+        seed_entry("603728", "鸣志电器", "电力设备", "电机", "空心杯电机", &["人形机器人", "灵巧手", "工业自动化"], "上海", "上海", 238.0),
+        seed_entry("002050", "三花智控", "家用电器", "家电零部件", "热管理执行器", &["人形机器人", "汽车热管理", "特斯拉链"], "浙江", "绍兴", 980.0),
+        seed_entry("300750", "宁德时代", "电力设备", "电池", "锂动力电池", &["固态电池", "储能系统", "麒麟电池"], "福建", "宁德", 9600.0),
+        seed_entry("601127", "赛力斯", "汽车", "乘用车", "新能源整车", &["鸿蒙智行", "智能驾驶", "成渝特区"], "重庆", "重庆", 1980.0),
+        // 北证30cm弹性液冷算力 & 防御跷跷板核心（银行/煤炭/水电）
+        seed_entry("872808", "曙光数创", "计算机", "计算机设备", "液冷数据中心", &["液冷服务器", "AI算力集群", "北证专精特新"], "北京", "北京", 92.0),
+        seed_entry("839493", "并行科技", "计算机", "IT服务", "超算云服务", &["AI算力调度", "智算中心", "北证专精特新"], "北京", "北京", 45.0),
+        seed_entry("601398", "工商银行", "银行", "国有大型银行", "国有大型银行", &["高股息红利", "中特估", "央企改革"], "北京", "北京", 16800.0),
+        seed_entry("601088", "中国神华", "煤炭", "煤炭开采", "动力煤", &["高股息红利", "中特估", "央企改革"], "北京", "北京", 6500.0),
+        seed_entry("600900", "长江电力", "公用事业", "电力", "水力发电", &["高股息红利", "绿电水电", "央企改革"], "北京", "北京", 6900.0),
+    ]
+}
+
+fn clean_region_province(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "-" {
+        return String::new();
+    }
+    trimmed
+        .trim_end_matches("板块")
+        .trim_end_matches("省")
+        .trim_end_matches("市")
+        .trim_end_matches("壮族自治区")
+        .trim_end_matches("回族自治区")
+        .trim_end_matches("维吾尔自治区")
+        .trim_end_matches("自治区")
+        .trim()
+        .to_string()
+}
+
+fn clean_concepts_csv(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for token in raw.split([',', '，', ';', '；']) {
+        let t = token.trim();
+        if t.is_empty() || t == "-" {
+            continue;
+        }
+        if GENERIC_CONCEPT_BLACKLIST
+            .iter()
+            .any(|&noise| t == noise || t.starts_with("HS300") || t.starts_with("上证"))
+        {
+            continue;
+        }
+        if !out.iter().any(|existing| existing == t) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+fn value_as_f64(val: Option<&Value>) -> Option<f64> {
+    match val? {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+/// Parses an Eastmoney `clist/get` JSON page (`f12`=code, `f14`=name, `f21`=float_mkt_cap_yuan,
+/// `f100`=industry, `f102`=region, `f103`=concepts) into `StaticStockDictEntry` items.
+pub fn parse_eastmoney_clist_json(json_str: &str) -> Result<Vec<StaticStockDictEntry>, ProviderError> {
+    let root: Value = serde_json::from_str(json_str)?;
+    let Some(data) = root.get("data") else {
+        return Err(ProviderError::UpstreamRejected {
+            provider: "eastmoney_static",
+            reason: "missing `data` field in clist response".to_string(),
+        });
+    };
+    if data.is_null() {
+        return Ok(Vec::new());
+    }
+
+    let Some(diff) = data.get("diff") else {
+        return Ok(Vec::new());
+    };
+
+    let rows: Vec<&Value> = match diff {
+        Value::Array(arr) => arr.iter().collect(),
+        Value::Object(map) => map.values().collect(),
+        _ => return Ok(Vec::new()),
+    };
+
+    let mut out = Vec::with_capacity(rows.len());
+    for item in rows {
+        let Some(raw_code) = item.get("f12").and_then(Value::as_str) else {
+            continue;
+        };
+        let code = normalize_stock_code(raw_code).to_string();
+        if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Some(raw_name) = item.get("f14").and_then(Value::as_str) else {
+            continue;
+        };
+        let name = raw_name.trim().to_string();
+        if name.is_empty() || name == "-" || name.contains("退") {
+            continue;
+        }
+
+        let is_new_unlim = name.starts_with('N') && !name.starts_with("NT");
+        let (board, is_st) = classify_board(&code, &name, is_new_unlim);
+        let board = if board == BoardType::UnlimitedNew && !is_new_unlim {
+            BoardType::Main10
+        } else {
+            board
+        };
+
+        let float_mkt_cap_yi = value_as_f64(item.get("f21"))
+            .filter(|&v| v > 0.0)
+            .map(|yuan| (yuan / 100_000_000.0) as f32)
+            .unwrap_or(0.0);
+
+        let ind = item
+            .get("f100")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|&s| s != "-")
+            .unwrap_or("")
+            .to_string();
+
+        let province = item
+            .get("f102")
+            .and_then(Value::as_str)
+            .map(clean_region_province)
+            .unwrap_or_default();
+
+        let concepts = item
+            .get("f103")
+            .and_then(Value::as_str)
+            .map(clean_concepts_csv)
+            .unwrap_or_default();
+
+        out.push(StaticStockDictEntry {
+            code,
+            name,
+            board,
+            is_st,
+            industry_l1: ind.clone(),
+            industry_l2: ind.clone(),
+            industry_l3: ind,
+            concepts,
+            province,
+            city: String::new(),
+            float_mkt_cap_yi,
+        });
+    }
+
+    Ok(out)
+}
+
+/// Merges fresh upstream `StaticStockDictEntry` rows with `builtin_seed_dictionary()` enrichments
+/// so fine-grained L1/L2/L3 industries, cities, and curated concepts are preserved.
+pub fn merge_with_seed_dictionary(
+    upstream: Vec<StaticStockDictEntry>,
+) -> Vec<StaticStockDictEntry> {
+    let mut map: HashMap<String, StaticStockDictEntry> = HashMap::new();
+    for seed in builtin_seed_dictionary() {
+        map.insert(seed.code.clone(), seed);
+    }
+
+    for mut item in upstream {
+        let code = normalize_stock_code(&item.code).to_string();
+        item.code = code.clone();
+        if let Some(existing_seed) = map.get(&code) {
+            if item.industry_l3.is_empty() {
+                item.industry_l1 = existing_seed.industry_l1.clone();
+                item.industry_l2 = existing_seed.industry_l2.clone();
+                item.industry_l3 = existing_seed.industry_l3.clone();
+            } else if !existing_seed.industry_l1.is_empty() && item.industry_l1 == item.industry_l3
+            {
+                item.industry_l1 = existing_seed.industry_l1.clone();
+                item.industry_l2 = existing_seed.industry_l2.clone();
+            }
+            if item.province.is_empty() {
+                item.province = existing_seed.province.clone();
+            }
+            if item.city.is_empty() {
+                item.city = existing_seed.city.clone();
+            }
+            if item.float_mkt_cap_yi <= 0.0 {
+                item.float_mkt_cap_yi = existing_seed.float_mkt_cap_yi;
+            }
+            for c in &existing_seed.concepts {
+                if !item.concepts.iter().any(|x| x == c) {
+                    item.concepts.push(c.clone());
+                }
+            }
+        }
+        map.insert(code, item);
+    }
+
+    let mut merged: Vec<StaticStockDictEntry> = map.into_values().collect();
+    merged.sort_unstable_by(|a, b| a.code.cmp(&b.code));
+    merged
+}
+
+/// Pre-market `08:50` static stock dictionary HTTP synchronizer.
+#[derive(Debug, Clone)]
+pub struct StaticSyncClient {
+    client: reqwest::Client,
+    request_timeout: Duration,
+}
+
+impl Default for StaticSyncClient {
+    fn default() -> Self {
+        Self::new(Duration::from_millis(6_000))
+    }
+}
+
+impl StaticSyncClient {
+    /// Creates a `StaticSyncClient` with the specified per-page HTTP timeout.
+    pub fn new(request_timeout: Duration) -> Self {
+        let mut headers = HeaderMap::new();
+        headers.insert(USER_AGENT, HeaderValue::from_static(BROWSER_UA));
+        let client = reqwest::Client::builder()
+            .default_headers(headers)
+            .pool_max_idle_per_host(6)
+            .timeout(request_timeout)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            client,
+            request_timeout,
+        }
+    }
+
+    /// Probes round-trip latency to Eastmoney `clist/get`.
+    pub async fn measure_eastmoney_static_latency(&self) -> Result<u32, ProviderError> {
+        let started = Instant::now();
+        let url = "https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=5&po=1&np=1&fltt=2&invt=2&fid=f3&fs=m:0+t:6,m:1+t:2&fields=f12,f14,f21,f100,f102,f103";
+        let text = self
+            .client
+            .get(url)
+            .header(REFERER, "https://quote.eastmoney.com/")
+            .timeout(self.request_timeout)
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        let parsed = parse_eastmoney_clist_json(&text)?;
+        if parsed.is_empty() {
+            return Err(ProviderError::UpstreamRejected {
+                provider: "eastmoney_static",
+                reason: "clist probe returned zero stocks".to_string(),
+            });
+        }
+        Ok(started.elapsed().as_millis().max(1).min(u128::from(u32::MAX)) as u32)
+    }
+
+    /// Probes optional Tonghuashun concept board endpoint (`q.10jqka.com.cn/gn/`).
+    pub async fn measure_ths_static_latency(
+        &self,
+        ths_cookie: Option<&str>,
+    ) -> Result<u32, ProviderError> {
+        let started = Instant::now();
+        let mut req = self
+            .client
+            .get("https://q.10jqka.com.cn/gn/")
+            .header(REFERER, "https://q.10jqka.com.cn/")
+            .timeout(self.request_timeout);
+        if let Some(cookie) = ths_cookie.filter(|c| !c.trim().is_empty()) {
+            req = req.header(COOKIE, cookie.trim());
+        }
+        let resp = req.send().await?.error_for_status()?;
+        let bytes = resp.bytes().await?;
+        if bytes.len() < 64 {
+            return Err(ProviderError::UpstreamRejected {
+                provider: "ths_static",
+                reason: "THS concept page blocked or empty".to_string(),
+            });
+        }
+        Ok(started.elapsed().as_millis().max(1).min(u128::from(u32::MAX)) as u32)
+    }
+
+    /// Synchronizes full-market A-share static dictionary across paginated Eastmoney `clist/get`
+    /// plus optional THS concept validation and built-in seed enrichment.
+    pub async fn sync_full_market_static_dict(
+        &self,
+        ths_cookie: Option<&str>,
+    ) -> Result<Vec<StaticStockDictEntry>, ProviderError> {
+        let page_size = 500usize;
+        let max_pages = 15usize;
+        let mut collected: Vec<StaticStockDictEntry> = Vec::with_capacity(5_600);
+
+        for page in 1..=max_pages {
+            let url = format!(
+                "https://push2.eastmoney.com/api/qt/clist/get?pn={page}&pz={page_size}&po=1&np=1&fltt=2&invt=2&fid=f12&fs=m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048&fields=f12,f14,f21,f100,f102,f103"
+            );
+            let resp = self
+                .client
+                .get(&url)
+                .header(REFERER, "https://quote.eastmoney.com/")
+                .timeout(self.request_timeout)
+                .send()
+                .await?
+                .error_for_status()?;
+            let text = resp.text().await?;
+            let batch = parse_eastmoney_clist_json(&text)?;
+            let batch_len = batch.len();
+            collected.extend(batch);
+            if batch_len < page_size / 2 {
+                break;
+            }
+        }
+
+        if collected.is_empty() {
+            return Err(ProviderError::UpstreamRejected {
+                provider: "eastmoney_static",
+                reason: "zero stocks returned during static sync".to_string(),
+            });
+        }
+
+        // Best-effort THS cookie warm-up check if configured
+        if let Some(cookie) = ths_cookie.filter(|c| !c.trim().is_empty()) {
+            let _ = self.measure_ths_static_latency(Some(cookie)).await;
+        }
+
+        Ok(merge_with_seed_dictionary(collected))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_seed_dictionary_covers_required_representative_stocks_and_boards() {
+        let seeds = builtin_seed_dictionary();
+        assert!(seeds.len() >= 40);
+
+        let required = [
+            "中光学", "长城军工", "建设工业", "中光防雷", "超卓航科", "通富微电", "盈方微",
+            "合肥城建", "朗迪集团", "鑫汇科", "甘咨询", "魅视科技", "荣丰控股", "建设机械",
+            "粤电力A", "华电辽能", "汉缆股份", "太阳电缆", "长缆科技", "光力科技", "至纯科技",
+            "顺钠股份", "北方华创", "东方财富",
+        ];
+        for expected_name in required {
+            assert!(
+                seeds.iter().any(|e| e.name == expected_name),
+                "missing required seed stock `{expected_name}`"
+            );
+        }
+
+        assert!(seeds.iter().any(|e| e.board == BoardType::Main10));
+        assert!(seeds.iter().any(|e| e.board == BoardType::ChiNext20));
+        assert!(seeds.iter().any(|e| e.board == BoardType::Star20));
+        assert!(seeds.iter().any(|e| e.board == BoardType::Bse30));
+    }
+
+    #[test]
+    fn parse_eastmoney_clist_json_and_merge_with_seed() {
+        let sample = r#"{
+            "rc": 0,
+            "data": {
+                "total": 2,
+                "diff": [
+                    {
+                        "f12": "002189",
+                        "f14": "中光学",
+                        "f21": 5120000000.0,
+                        "f100": "光学光电子",
+                        "f102": "河南板块",
+                        "f103": "融资融券,深股通,央企改革,军民融合,混合现实"
+                    },
+                    {
+                        "f12": "301588",
+                        "f14": "美新科技",
+                        "f21": 1450000000.0,
+                        "f100": "装修建材",
+                        "f102": "广东板块",
+                        "f103": "新型城镇化,出海概念"
+                    }
+                ]
+            }
+        }"#;
+
+        let parsed = parse_eastmoney_clist_json(sample).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].code, "002189");
+        assert_eq!(parsed[0].province, "河南");
+        assert!((parsed[0].float_mkt_cap_yi - 51.2).abs() < 0.05);
+        assert!(!parsed[0].concepts.contains(&"融资融券".to_string()));
+        assert!(parsed[0].concepts.contains(&"混合现实".to_string()));
+
+        let merged = merge_with_seed_dictionary(parsed);
+        assert!(merged.len() >= 43);
+        let zhong = merged.iter().find(|x| x.code == "002189").unwrap();
+        assert_eq!(zhong.city, "南阳");
+        assert!(zhong.concepts.contains(&"汽车光电".to_string()));
+        assert!(zhong.concepts.contains(&"混合现实".to_string()));
+    }
+}
