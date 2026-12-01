@@ -1,0 +1,99 @@
+//! Zero-WebUI `piranha-server` daemon entrypoint for the Guangzhou Volcengine 4C4G Linux VPS.
+
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use piranha_core::{CoreEngineRuntime, CoreStorage};
+use piranha_proto::{EngineSourceBadge, PROTOCOL_VERSION};
+use piranha_server::{AuthManager, PiranhaTcpServer, ServerConfig, DEFAULT_BIND_ADDR};
+
+const DEFAULT_DB_PATH: &str = "./piranha-cloud.db";
+const DEFAULT_NODE_NAME: &str = "广州火山云";
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run_daemon().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("[piranha-server] 守护进程启动失败: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_daemon() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let bind_addr = std::env::var("PIRANHA_BIND_ADDR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_BIND_ADDR.to_string());
+    let db_path = std::env::var("PIRANHA_DB_PATH")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_DB_PATH.to_string());
+    let node_name = std::env::var("PIRANHA_NODE_NAME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_NODE_NAME.to_string());
+
+    let storage = Arc::new(CoreStorage::open(&db_path)?);
+    let auth = Arc::new(AuthManager::load_or_init(storage.clone())?);
+    let runtime = CoreEngineRuntime::start(
+        storage,
+        EngineSourceBadge::CloudConnected {
+            latency_ms: 1,
+            node_name: node_name.clone(),
+        },
+    )
+    .await?;
+
+    let server = PiranhaTcpServer::bind(
+        ServerConfig::new(bind_addr, node_name.clone()),
+        runtime.clone(),
+        auth.clone(),
+    )
+    .await?;
+
+    eprintln!(
+        "[piranha-server] Zero-WebUI PRNH v{} 量化守护进程已就绪 | 节点={} | 监听={} | 数据库={} | 管理员账号={}",
+        PROTOCOL_VERSION,
+        node_name,
+        server.local_addr(),
+        db_path,
+        auth.admin_username()
+    );
+
+    wait_for_shutdown_signal().await;
+
+    eprintln!("[piranha-server] 收到退出信号，正在平滑关闭会话与量化引擎...");
+    runtime.log_audit("INFO", "收到系统终止信号，守护进程正在平滑下线");
+    server.shutdown().await;
+    runtime.shutdown();
+    eprintln!("[piranha-server] 已安全退出");
+    Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}

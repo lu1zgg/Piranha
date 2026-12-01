@@ -648,6 +648,33 @@ impl CoreStorage {
         }
         Ok(out)
     }
+
+    /// Reads a generic string metadata value from `kv_meta` by `key`.
+    pub fn get_kv(&self, key: &str) -> StorageResult<Option<String>> {
+        let conn = self.lock_conn()?;
+        get_kv_conn(&conn, key)
+    }
+
+    /// Upserts a generic string metadata value into `kv_meta`.
+    pub fn set_kv(&self, key: &str, val: &str) -> StorageResult<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO kv_meta (key, val) VALUES (?1, ?2);",
+            params![key, val],
+        )?;
+        Ok(())
+    }
+
+    /// Atomically upserts multiple `(key, val)` pairs into `kv_meta` inside a single SQLite transaction.
+    pub fn set_kvs(&self, pairs: &[(&str, &str)]) -> StorageResult<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        for &(key, val) in pairs {
+            set_kv_in_tx(&tx, key, val)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 fn get_kv_conn(conn: &Connection, key: &str) -> StorageResult<Option<String>> {

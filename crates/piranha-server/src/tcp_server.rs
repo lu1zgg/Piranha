@@ -1,0 +1,1166 @@
+//! Zero-HTTP `PRNH` encrypted binary TCP server, X25519 ephemeral forward-secret
+//! handshake, monotonic directional ChaCha20-Poly1305 framing, live `RadarFrame`
+//! streaming, and 6-module Server Admin RPC handler.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use piranha_core::{shanghai_ts_ms, CoreEngineRuntime};
+use piranha_proto::{
+    decode_frame_len, decode_handshake_header, decode_handshake_payload, encode_handshake_packet,
+    verify_magic_prefix, AdminCommand, AdminResponse, AuthErrorCode, ClientEnvelope,
+    DirectionalCipher, EngineSourceBadge, HandshakePacketKind, RadarFrame, ServerEnvelope,
+    ServerHandshake, SessionClientInfo, WireError, HANDSHAKE_HEADER_LEN,
+};
+use rand_core::{OsRng, RngCore};
+use sysinfo::{CpuRefreshKind, Disks, MemoryRefreshKind, RefreshKind, System};
+use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{broadcast, mpsc, watch, Semaphore};
+use tokio::task::JoinHandle;
+
+use crate::auth::{AuthFailure, AuthManager};
+
+/// Default TCP bind address for `piranha-server` on the Volcengine Guangzhou VPS.
+pub const DEFAULT_BIND_ADDR: &str = "0.0.0.0:39527";
+
+/// Default cloud node display badge name.
+pub const DEFAULT_NODE_NAME: &str = "广州火山云";
+
+/// Default timeout to receive the initial 4-byte `"PRNH"` magic prefix (`3000ms`).
+pub const DEFAULT_MAGIC_TIMEOUT: Duration = Duration::from_millis(3_000);
+
+/// Default timeout to complete the unencrypted X25519 `ClientHello` -> `ServerChallenge` exchange (`5s`).
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default timeout for the first encrypted `ClientEnvelope::Login` packet (`10s`).
+pub const DEFAULT_LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default idle read timeout on authenticated sessions (`120s`).
+pub const DEFAULT_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Per-frame socket write timeout to prevent half-open dead peers from stalling writer tasks (`10s`).
+const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Outbound per-session RPC reply channel capacity.
+const SESSION_REPLY_QUEUE_CAP: usize = 64;
+
+/// Minimum interval between `sysinfo` kernel refreshes when `GetOverview` is polled rapidly.
+const TELEMETRY_MIN_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Errors returned when binding or operating `PiranhaTcpServer`.
+#[derive(Debug, Error)]
+pub enum ServerError {
+    #[error("TCP 监听绑定失败 ({addr}): {source}")]
+    BindFailed {
+        addr: String,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("读取本地监听地址失败: {0}")]
+    LocalAddrFailed(#[source] std::io::Error),
+}
+
+/// Configuration for `PiranhaTcpServer`.
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub bind_addr: String,
+    pub node_name: String,
+    pub magic_timeout: Duration,
+    pub handshake_timeout: Duration,
+    pub login_timeout: Duration,
+    pub idle_read_timeout: Duration,
+    pub max_connections: usize,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            bind_addr: DEFAULT_BIND_ADDR.to_string(),
+            node_name: DEFAULT_NODE_NAME.to_string(),
+            magic_timeout: DEFAULT_MAGIC_TIMEOUT,
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            login_timeout: DEFAULT_LOGIN_TIMEOUT,
+            idle_read_timeout: DEFAULT_IDLE_READ_TIMEOUT,
+            max_connections: 256,
+        }
+    }
+}
+
+impl ServerConfig {
+    /// Creates a `ServerConfig` with explicit `bind_addr` and `node_name`.
+    pub fn new(bind_addr: impl Into<String>, node_name: impl Into<String>) -> Self {
+        Self {
+            bind_addr: bind_addr.into(),
+            node_name: node_name.into(),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RadarSubscription {
+    subscribed: bool,
+    filter_st: bool,
+    velocity_window_secs: u16,
+}
+
+impl Default for RadarSubscription {
+    fn default() -> Self {
+        Self {
+            subscribed: false,
+            filter_st: true,
+            velocity_window_secs: 60,
+        }
+    }
+}
+
+struct ActiveSessionEntry {
+    session_id: String,
+    username: String,
+    device_name: String,
+    remote_ip: String,
+    connected_at_ms: i64,
+    latency_ms: Arc<AtomicU32>,
+    kick_tx: watch::Sender<bool>,
+}
+
+impl ActiveSessionEntry {
+    fn snapshot_info(&self) -> SessionClientInfo {
+        SessionClientInfo {
+            session_id: self.session_id.clone(),
+            username: self.username.clone(),
+            device_name: self.device_name.clone(),
+            remote_ip: self.remote_ip.clone(),
+            connected_at_ms: self.connected_at_ms,
+            latency_ms: self.latency_ms.load(Ordering::Relaxed).max(1),
+        }
+    }
+}
+
+struct HostTelemetrySampler {
+    system: System,
+    disks: Disks,
+    last_refresh: Instant,
+    cached: (f32, u64, u64, f32),
+}
+
+impl HostTelemetrySampler {
+    fn new() -> Self {
+        let refresh_kind = RefreshKind::new()
+            .with_cpu(CpuRefreshKind::everything())
+            .with_memory(MemoryRefreshKind::everything());
+        let mut system = System::new_with_specifics(refresh_kind);
+        system.refresh_cpu_usage();
+        system.refresh_memory();
+        let disks = Disks::new_with_refreshed_list();
+        let initial = compute_metrics(&system, &disks);
+        Self {
+            system,
+            disks,
+            last_refresh: Instant::now()
+                .checked_sub(TELEMETRY_MIN_REFRESH_INTERVAL)
+                .unwrap_or_else(Instant::now),
+            cached: initial,
+        }
+    }
+
+    fn sample(&mut self) -> (f32, u64, u64, f32) {
+        if self.last_refresh.elapsed() >= TELEMETRY_MIN_REFRESH_INTERVAL {
+            self.system.refresh_cpu_usage();
+            self.system.refresh_memory();
+            self.disks.refresh();
+            self.cached = compute_metrics(&self.system, &self.disks);
+            self.last_refresh = Instant::now();
+        }
+        self.cached
+    }
+}
+
+fn compute_metrics(system: &System, disks: &Disks) -> (f32, u64, u64, f32) {
+    let cpu_pct = system.global_cpu_usage().clamp(0.0, 100.0);
+    let total_mb = (system.total_memory() / (1024 * 1024)).max(1);
+    let used_mb = (system.used_memory() / (1024 * 1024)).min(total_mb);
+
+    let cwd = std::env::current_dir().ok();
+    let best_avail_bytes = select_relevant_disk_free_bytes(disks, cwd.as_deref());
+    let disk_free_gb = (best_avail_bytes as f64 / (1024.0 * 1024.0 * 1024.0)) as f32;
+    (cpu_pct, used_mb, total_mb, disk_free_gb.max(0.0))
+}
+
+fn select_relevant_disk_free_bytes(disks: &Disks, cwd: Option<&Path>) -> u64 {
+    if let Some(dir) = cwd {
+        let mut best_match: Option<(usize, u64)> = None;
+        for disk in disks.list() {
+            let mount = disk.mount_point();
+            if dir.starts_with(mount) {
+                let depth = mount.as_os_str().len();
+                if best_match.map_or(true, |(best_depth, _)| depth > best_depth) {
+                    best_match = Some((depth, disk.available_space()));
+                }
+            }
+        }
+        if let Some((_, avail)) = best_match {
+            return avail;
+        }
+    }
+    disks
+        .list()
+        .iter()
+        .map(|d| d.available_space())
+        .max()
+        .unwrap_or(0)
+}
+
+struct SharedServerContext {
+    config: ServerConfig,
+    runtime: CoreEngineRuntime,
+    auth: Arc<AuthManager>,
+    sessions: RwLock<HashMap<String, ActiveSessionEntry>>,
+    telemetry: Mutex<HostTelemetrySampler>,
+    started_at: Instant,
+    session_seq: AtomicU64,
+    conn_limiter: Arc<Semaphore>,
+}
+
+impl SharedServerContext {
+    fn read_sessions(&self) -> RwLockReadGuard<'_, HashMap<String, ActiveSessionEntry>> {
+        match self.sessions.read() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn write_sessions(&self) -> RwLockWriteGuard<'_, HashMap<String, ActiveSessionEntry>> {
+        match self.sessions.write() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn lock_telemetry(&self) -> MutexGuard<'_, HostTelemetrySampler> {
+        match self.telemetry.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn snapshot_sessions(&self) -> Vec<SessionClientInfo> {
+        let guard = self.read_sessions();
+        let mut list: Vec<SessionClientInfo> =
+            guard.values().map(ActiveSessionEntry::snapshot_info).collect();
+        list.sort_by(|a, b| {
+            a.connected_at_ms
+                .cmp(&b.connected_at_ms)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        list
+    }
+
+    fn next_session_id(&self) -> String {
+        let n = self.session_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut rand4 = [0u8; 4];
+        OsRng.fill_bytes(&mut rand4);
+        let suffix = u32::from_be_bytes(rand4);
+        format!("sess-{n:04}-{suffix:08x}")
+    }
+}
+
+/// Zero-WebUI, Zero-HTTP `PRNH` encrypted binary TCP server handle.
+pub struct PiranhaTcpServer {
+    local_addr: SocketAddr,
+    ctx: Arc<SharedServerContext>,
+    shutdown_tx: watch::Sender<bool>,
+    accept_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl PiranhaTcpServer {
+    /// Binds the TCP listener and spawns the asynchronous `PRNH` accept loop.
+    pub async fn bind(
+        config: ServerConfig,
+        runtime: CoreEngineRuntime,
+        auth: Arc<AuthManager>,
+    ) -> Result<Self, ServerError> {
+        let listener = TcpListener::bind(&config.bind_addr)
+            .await
+            .map_err(|source| ServerError::BindFailed {
+                addr: config.bind_addr.clone(),
+                source,
+            })?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(ServerError::LocalAddrFailed)?;
+
+        let max_conns = config.max_connections.max(1);
+        let ctx = Arc::new(SharedServerContext {
+            config,
+            runtime,
+            auth,
+            sessions: RwLock::new(HashMap::new()),
+            telemetry: Mutex::new(HostTelemetrySampler::new()),
+            started_at: Instant::now(),
+            session_seq: AtomicU64::new(0),
+            conn_limiter: Arc::new(Semaphore::new(max_conns)),
+        });
+
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let accept_ctx = ctx.clone();
+
+        let accept_handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    accept_res = listener.accept() => {
+                        match accept_res {
+                            Ok((stream, peer_addr)) => {
+                                let _ = stream.set_nodelay(true);
+                                let Ok(permit) = accept_ctx.conn_limiter.clone().try_acquire_owned() else {
+                                    drop(stream);
+                                    continue;
+                                };
+                                let conn_ctx = accept_ctx.clone();
+                                let conn_shutdown = shutdown_rx.clone();
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    handle_connection(stream, peer_addr, conn_ctx, conn_shutdown).await;
+                                });
+                            }
+                            Err(_) => {
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            local_addr,
+            ctx,
+            shutdown_tx,
+            accept_handle: Mutex::new(Some(accept_handle)),
+        })
+    }
+
+    /// Returns the bound `SocketAddr` (useful when binding `127.0.0.1:0` in ephemeral tests).
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Returns the number of currently authenticated active client sessions.
+    pub fn active_session_count(&self) -> usize {
+        self.ctx.read_sessions().len()
+    }
+
+    /// Returns a reference to the server's `AuthManager`.
+    pub fn auth(&self) -> &Arc<AuthManager> {
+        &self.ctx.auth
+    }
+
+    /// Returns a reference to the server's `CoreEngineRuntime`.
+    pub fn runtime(&self) -> &CoreEngineRuntime {
+        &self.ctx.runtime
+    }
+
+    /// Gracefully stops accepting new connections, closes active sessions, and awaits listener exit.
+    pub async fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        let kicks: Vec<watch::Sender<bool>> = {
+            let mut sessions = self.ctx.write_sessions();
+            sessions.drain().map(|(_, s)| s.kick_tx).collect()
+        };
+        for kick in kicks {
+            let _ = kick.send(true);
+        }
+        let handle_opt = match self.accept_handle.lock() {
+            Ok(mut g) => g.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(handle) = handle_opt {
+            let _ = handle.await;
+        }
+    }
+}
+
+#[derive(Debug)]
+enum SessionWireError {
+    Io,
+    Wire,
+    SeqOverflow,
+}
+
+impl From<std::io::Error> for SessionWireError {
+    fn from(_: std::io::Error) -> Self {
+        Self::Io
+    }
+}
+
+impl From<WireError> for SessionWireError {
+    fn from(_: WireError) -> Self {
+        Self::Wire
+    }
+}
+
+async fn handle_connection(
+    mut stream: TcpStream,
+    peer_addr: SocketAddr,
+    ctx: Arc<SharedServerContext>,
+    mut server_shutdown_rx: watch::Receiver<bool>,
+) {
+    let peer_ip = canonical_socket_ip(peer_addr.ip());
+
+    // Phase 1: Zero-HTTP / Zero-WebUI Anti-Probe Gate (3000ms timeout, 0 response bytes on failure).
+    let mut magic4 = [0u8; 4];
+    let magic_read = tokio::select! {
+        _ = server_shutdown_rx.changed() => return,
+        res = tokio::time::timeout(ctx.config.magic_timeout, stream.read_exact(&mut magic4)) => res,
+    };
+    match magic_read {
+        Ok(Ok(_)) => {}
+        Ok(Err(_)) | Err(_) => {
+            drop(stream);
+            return;
+        }
+    }
+
+    if verify_magic_prefix(&magic4).is_err() {
+        let probe_kind = classify_probe_prefix(&magic4);
+        ctx.runtime.log_audit(
+            "WARN",
+            format!("拦截非PRNH探测包 ({probe_kind}) 来源 {peer_ip}，已静默丢弃"),
+        );
+        // Close with clean 0-byte TCP FIN (draining buffered probe bytes so the kernel
+        // emits clean EOF `Ok(0)` rather than `ECONNRESET` while sending 0 payload bytes).
+        silent_zero_byte_close(stream).await;
+        return;
+    }
+
+    // Phase 2: Ephemeral X25519 Handshake (`ClientHello` -> `ServerChallenge`, 5s timeout).
+    let handshake_res = tokio::time::timeout(ctx.config.handshake_timeout, async {
+        let mut header8 = [0u8; HANDSHAKE_HEADER_LEN];
+        header8[..4].copy_from_slice(&magic4);
+        stream.read_exact(&mut header8[4..HANDSHAKE_HEADER_LEN]).await?;
+        let (kind, payload_len) = decode_handshake_header(&header8)?;
+        if kind != HandshakePacketKind::ClientHello {
+            return Err(SessionWireError::Wire);
+        }
+        let mut payload = vec![0u8; payload_len];
+        stream.read_exact(&mut payload).await?;
+        let hello = decode_handshake_payload(kind, &payload)?;
+        let (challenge, session_cipher) = ServerHandshake::respond(&hello)?;
+        let challenge_bytes = encode_handshake_packet(&challenge);
+        stream.write_all(&challenge_bytes).await?;
+        stream.flush().await?;
+        Ok::<_, SessionWireError>(session_cipher)
+    })
+    .await;
+
+    let session_cipher = match handshake_res {
+        Ok(Ok(cipher)) => cipher,
+        Ok(Err(_)) | Err(_) => {
+            ctx.runtime.log_audit(
+                "WARN",
+                format!("来源 {peer_ip} PRNH X25519 握手异常或超时，已断开连接"),
+            );
+            silent_zero_byte_close(stream).await;
+            return;
+        }
+    };
+
+    let (tx_cipher, rx_cipher) = session_cipher.split();
+    let (mut reader, mut writer) = stream.into_split();
+    let mut rx_seq: u64 = 1;
+    let mut tx_seq: u64 = 1;
+
+    // Phase 3: Mandatory First-Frame Argon2id Login Gate.
+    let first_frame = match tokio::time::timeout(
+        ctx.config.login_timeout,
+        read_encrypted_envelope(&mut reader, &rx_cipher, &mut rx_seq),
+    )
+    .await
+    {
+        Ok(Ok(env)) => env,
+        Ok(Err(_)) | Err(_) => {
+            let _ = writer.shutdown().await;
+            return;
+        }
+    };
+
+    let (username, password, device_name) = match first_frame {
+        ClientEnvelope::Login {
+            username,
+            password,
+            device_name,
+        } => (username, password, device_name),
+        _ => {
+            ctx.runtime.log_audit(
+                "WARN",
+                format!("来源 {peer_ip} 未鉴权提前发送业务帧，已拒绝并断开"),
+            );
+            let err_env = ServerEnvelope::AuthErr {
+                code: AuthErrorCode::Unauthorized,
+                message: "未登录会话禁止访问，首帧必须为 Login".to_string(),
+            };
+            let _ = write_encrypted_envelope(&mut writer, &tx_cipher, &mut tx_seq, &err_env).await;
+            let _ = writer.shutdown().await;
+            return;
+        }
+    };
+
+    let now_ms = now_epoch_ms();
+    if let Err(failure) = ctx.auth.verify_login(peer_ip, &username, &password, now_ms) {
+        let (code, msg) = match failure {
+            AuthFailure::IpTemporarilyBanned { remaining_secs } => {
+                ctx.runtime.log_audit(
+                    "WARN",
+                    format!("拦截已临时封禁 IP {peer_ip} 登录尝试（剩余 {remaining_secs} 秒）"),
+                );
+                (
+                    AuthErrorCode::IpTemporarilyBanned,
+                    format!("登录失败次数过多，当前 IP 已临时封禁（剩余 {remaining_secs} 秒）"),
+                )
+            }
+            AuthFailure::InvalidCredentials { attempts_remaining } => {
+                let safe_user = sanitize_display_label(&username, 32, "unknown");
+                ctx.runtime.log_audit(
+                    "WARN",
+                    format!(
+                        "来源 {peer_ip} 登录鉴权失败（账号 `{safe_user}`，剩余 {attempts_remaining} 次机会）"
+                    ),
+                );
+                (
+                    AuthErrorCode::InvalidCredentials,
+                    format!("管理员账号或口令错误（剩余 {attempts_remaining} 次尝试机会）"),
+                )
+            }
+        };
+        let err_env = ServerEnvelope::AuthErr { code, message: msg };
+        let _ = write_encrypted_envelope(&mut writer, &tx_cipher, &mut tx_seq, &err_env).await;
+        let _ = writer.shutdown().await;
+        return;
+    }
+    // Explicitly drop raw password immediately after Argon2id verification completes.
+    drop(password);
+
+    let session_id = ctx.next_session_id();
+    let clean_user = sanitize_display_label(&username, 64, "admin");
+    let clean_device = sanitize_display_label(&device_name, 64, "Piranha-Desktop");
+    let latency_ms = Arc::new(AtomicU32::new(1));
+    let (kick_tx, kick_rx) = watch::channel(false);
+
+    // Register session BEFORE sending `AuthOk` so any immediate `GetOverview` RPC sees this session.
+    {
+        let mut sessions = ctx.write_sessions();
+        sessions.insert(
+            session_id.clone(),
+            ActiveSessionEntry {
+                session_id: session_id.clone(),
+                username: clean_user.clone(),
+                device_name: clean_device.clone(),
+                remote_ip: peer_ip.to_string(),
+                connected_at_ms: now_ms,
+                latency_ms: latency_ms.clone(),
+                kick_tx,
+            },
+        );
+    }
+
+    let auth_ok = ServerEnvelope::AuthOk {
+        session_id: session_id.clone(),
+        server_version: env!("CARGO_PKG_VERSION").to_string(),
+        node_name: ctx.config.node_name.clone(),
+    };
+    if write_encrypted_envelope(&mut writer, &tx_cipher, &mut tx_seq, &auth_ok)
+        .await
+        .is_err()
+    {
+        ctx.write_sessions().remove(&session_id);
+        let _ = writer.shutdown().await;
+        return;
+    }
+
+    ctx.runtime.log_audit(
+        "INFO",
+        format!(
+            "终端会话上线: session={session_id}, user={clean_user}, device={clean_device}, ip={peer_ip}"
+        ),
+    );
+
+    // Phase 4: Authenticated Full-Duplex Session Loop (Strict Single-Owner `tx_seq` Writer Task).
+    let (reply_tx, reply_rx) = mpsc::channel::<ServerEnvelope>(SESSION_REPLY_QUEUE_CAP);
+    let (sub_tx, sub_rx) = watch::channel(RadarSubscription::default());
+    let (close_tx, close_rx) = watch::channel(false);
+
+    let writer_fut = run_session_writer(
+        writer,
+        tx_cipher,
+        tx_seq,
+        reply_rx,
+        sub_rx,
+        ctx.runtime.subscribe_frames(),
+        kick_rx.clone(),
+        server_shutdown_rx.clone(),
+        close_tx.clone(),
+        close_rx.clone(),
+        latency_ms.clone(),
+        ctx.config.node_name.clone(),
+    );
+
+    let reader_fut = run_session_reader(
+        reader,
+        rx_cipher,
+        rx_seq,
+        session_id.clone(),
+        clean_device.clone(),
+        ctx.clone(),
+        reply_tx,
+        sub_tx,
+        kick_rx,
+        server_shutdown_rx,
+        close_tx,
+        close_rx,
+        latency_ms,
+    );
+
+    tokio::join!(reader_fut, writer_fut);
+
+    let removed = ctx.write_sessions().remove(&session_id);
+    if removed.is_some() {
+        ctx.runtime.log_audit(
+            "INFO",
+            format!("终端会话下线: session={session_id}, device={clean_device}, ip={peer_ip}"),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_session_writer(
+    mut writer: OwnedWriteHalf,
+    tx_cipher: DirectionalCipher,
+    mut tx_seq: u64,
+    mut reply_rx: mpsc::Receiver<ServerEnvelope>,
+    mut sub_rx: watch::Receiver<RadarSubscription>,
+    mut radar_rx: broadcast::Receiver<RadarFrame>,
+    mut kick_rx: watch::Receiver<bool>,
+    mut server_shutdown_rx: watch::Receiver<bool>,
+    close_tx: watch::Sender<bool>,
+    mut close_rx: watch::Receiver<bool>,
+    latency_ms: Arc<AtomicU32>,
+    node_name: String,
+) {
+    let mut sub_state = *sub_rx.borrow_and_update();
+
+    loop {
+        if *kick_rx.borrow() {
+            let kicked_msg = ServerEnvelope::AuthErr {
+                code: AuthErrorCode::SessionKicked,
+                message: "当前会话已被管理员强制断开".to_string(),
+            };
+            let _ = write_encrypted_envelope(&mut writer, &tx_cipher, &mut tx_seq, &kicked_msg).await;
+            break;
+        }
+        if *server_shutdown_rx.borrow() || *close_rx.borrow() {
+            break;
+        }
+
+        tokio::select! {
+            biased;
+
+            changed = kick_rx.changed() => {
+                if changed.is_err() || *kick_rx.borrow() {
+                    let kicked_msg = ServerEnvelope::AuthErr {
+                        code: AuthErrorCode::SessionKicked,
+                        message: "当前会话已被管理员强制断开".to_string(),
+                    };
+                    let _ = write_encrypted_envelope(&mut writer, &tx_cipher, &mut tx_seq, &kicked_msg).await;
+                    break;
+                }
+            }
+            changed = server_shutdown_rx.changed() => {
+                if changed.is_err() || *server_shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            changed = close_rx.changed() => {
+                if changed.is_err() || *close_rx.borrow() {
+                    break;
+                }
+            }
+            maybe_reply = reply_rx.recv() => {
+                match maybe_reply {
+                    Some(envelope) => {
+                        if write_encrypted_envelope(&mut writer, &tx_cipher, &mut tx_seq, &envelope)
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            changed = sub_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                sub_state = *sub_rx.borrow_and_update();
+            }
+            radar_res = radar_rx.recv(), if sub_state.subscribed => {
+                match radar_res {
+                    Ok(frame) => {
+                        let rtt = latency_ms.load(Ordering::Relaxed).max(1);
+                        let tailored = stamp_frame_for_session(frame, sub_state, rtt, &node_name);
+                        let push_env = ServerEnvelope::RadarPush(Box::new(tailored));
+                        if write_encrypted_envelope(&mut writer, &tx_cipher, &mut tx_seq, &push_env)
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+
+    let _ = close_tx.send(true);
+    let _ = writer.shutdown().await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_session_reader(
+    mut reader: OwnedReadHalf,
+    rx_cipher: DirectionalCipher,
+    mut rx_seq: u64,
+    session_id: String,
+    device_name: String,
+    ctx: Arc<SharedServerContext>,
+    reply_tx: mpsc::Sender<ServerEnvelope>,
+    sub_tx: watch::Sender<RadarSubscription>,
+    mut kick_rx: watch::Receiver<bool>,
+    mut server_shutdown_rx: watch::Receiver<bool>,
+    close_tx: watch::Sender<bool>,
+    mut close_rx: watch::Receiver<bool>,
+    latency_ms: Arc<AtomicU32>,
+) {
+    loop {
+        if *kick_rx.borrow() || *server_shutdown_rx.borrow() || *close_rx.borrow() {
+            break;
+        }
+
+        let read_res = tokio::select! {
+            _ = kick_rx.changed() => break,
+            _ = server_shutdown_rx.changed() => break,
+            _ = close_rx.changed() => break,
+            res = tokio::time::timeout(
+                ctx.config.idle_read_timeout,
+                read_encrypted_envelope(&mut reader, &rx_cipher, &mut rx_seq),
+            ) => res,
+        };
+
+        let envelope = match read_res {
+            Ok(Ok(env)) => env,
+            Ok(Err(_)) | Err(_) => break,
+        };
+
+        let maybe_reply = match envelope {
+            ClientEnvelope::SubscribeRadar {
+                filter_st,
+                velocity_window_secs,
+            } => {
+                let sub = RadarSubscription {
+                    subscribed: true,
+                    filter_st,
+                    velocity_window_secs,
+                };
+                let _ = sub_tx.send(sub);
+                ctx.runtime.latest_frame().map(|latest| {
+                    let rtt = latency_ms.load(Ordering::Relaxed).max(1);
+                    let tailored =
+                        stamp_frame_for_session(latest, sub, rtt, &ctx.config.node_name);
+                    ServerEnvelope::RadarPush(Box::new(tailored))
+                })
+            }
+            ClientEnvelope::UnsubscribeRadar => {
+                let _ = sub_tx.send(RadarSubscription {
+                    subscribed: false,
+                    ..RadarSubscription::default()
+                });
+                None
+            }
+            ClientEnvelope::QueryStockInspector { req_id, code } => {
+                let detail = ctx.runtime.inspect_stock(&code).map(Box::new);
+                Some(ServerEnvelope::StockInspectorReply { req_id, detail })
+            }
+            ClientEnvelope::QueryTimeMachineDays { req_id } => {
+                let days = ctx.runtime.storage().list_replay_days().unwrap_or_default();
+                Some(ServerEnvelope::TimeMachineDaysReply { req_id, days })
+            }
+            ClientEnvelope::QueryTimeMachineFrame {
+                req_id,
+                trading_date,
+                time_hhmmss,
+                ts_ms,
+            } => {
+                let frame = resolve_replay_query_ts_ms(&trading_date, &time_hhmmss, ts_ms)
+                    .and_then(|target_ts| ctx.runtime.query_time_machine(&trading_date, target_ts))
+                    .map(Box::new);
+                Some(ServerEnvelope::TimeMachineFrameReply { req_id, frame })
+            }
+            ClientEnvelope::UploadStaticDict {
+                req_id,
+                sync_date,
+                entries,
+            } => match ctx.runtime.import_static_dict_entries(&sync_date, &entries) {
+                Ok(count) => {
+                    ctx.runtime.log_audit(
+                        "INFO",
+                        format!(
+                            "客户端 `{device_name}` ({session_id}) 上传静态基因字典：验收 {count} 只标的"
+                        ),
+                    );
+                    Some(ServerEnvelope::StaticDictUploadReply {
+                        req_id,
+                        accepted_count: count as u32,
+                        message: format!("静态基因字典上传生效，共验收 {count} 只标的"),
+                    })
+                }
+                Err(err) => Some(ServerEnvelope::StaticDictUploadReply {
+                    req_id,
+                    accepted_count: 0,
+                    message: format!("静态基因字典上传失败: {err}"),
+                }),
+            },
+            ClientEnvelope::Ping { client_ts_ms } => {
+                let server_ts_ms = now_epoch_ms();
+                if server_ts_ms >= client_ts_ms && (server_ts_ms - client_ts_ms) <= 60_000 {
+                    let est_ms = (server_ts_ms - client_ts_ms).clamp(1, 5_000) as u32;
+                    latency_ms.store(est_ms, Ordering::Relaxed);
+                }
+                Some(ServerEnvelope::Pong {
+                    client_ts_ms,
+                    server_ts_ms,
+                })
+            }
+            ClientEnvelope::AdminRpc { req_id, command } => {
+                let response = execute_server_admin_rpc(&ctx, &session_id, command).await;
+                Some(ServerEnvelope::AdminReply { req_id, response })
+            }
+            ClientEnvelope::Login { .. } => Some(ServerEnvelope::AuthErr {
+                code: AuthErrorCode::Unauthorized,
+                message: "当前会话已完成登录鉴权，无需重复发送 Login".to_string(),
+            }),
+        };
+
+        if let Some(reply) = maybe_reply {
+            if reply_tx.send(reply).await.is_err() {
+                break;
+            }
+        }
+    }
+
+    let _ = close_tx.send(true);
+}
+
+async fn execute_server_admin_rpc(
+    ctx: &SharedServerContext,
+    caller_session_id: &str,
+    command: AdminCommand,
+) -> AdminResponse {
+    match command {
+        AdminCommand::GetOverview => {
+            let sessions = ctx.snapshot_sessions();
+            let (cpu_usage_pct, mem_used_mb, mem_total_mb, disk_free_gb) =
+                ctx.lock_telemetry().sample();
+            let uptime_secs = ctx.started_at.elapsed().as_secs();
+            match ctx
+                .runtime
+                .execute_admin_command(AdminCommand::GetOverview, sessions)
+                .await
+            {
+                AdminResponse::Overview(mut ov) => {
+                    ov.cpu_usage_pct = cpu_usage_pct;
+                    ov.mem_used_mb = mem_used_mb;
+                    ov.mem_total_mb = mem_total_mb;
+                    ov.disk_free_gb = disk_free_gb;
+                    ov.uptime_secs = uptime_secs;
+                    AdminResponse::Overview(ov)
+                }
+                other => other,
+            }
+        }
+        AdminCommand::KickSession { session_id } => {
+            let removed = ctx.write_sessions().remove(&session_id);
+            match removed {
+                Some(target) => {
+                    let _ = target.kick_tx.send(true);
+                    ctx.runtime.log_audit(
+                        "INFO",
+                        format!(
+                            "会话 `{caller_session_id}` 强制踢出终端 `{}` ({}, IP: {})",
+                            target.session_id, target.device_name, target.remote_ip
+                        ),
+                    );
+                    AdminResponse::Ok {
+                        message: format!(
+                            "已强制断开会话 {} ({})",
+                            target.session_id, target.device_name
+                        ),
+                    }
+                }
+                None => AdminResponse::Err {
+                    message: format!("未找到在线会话 `{session_id}`"),
+                },
+            }
+        }
+        AdminCommand::ChangePassword {
+            new_username,
+            old_password,
+            new_password,
+        } => {
+            let res = ctx
+                .auth
+                .change_credentials(new_username, &old_password, &new_password);
+            drop(old_password);
+            drop(new_password);
+            match res {
+                Ok(()) => {
+                    let active_admin = ctx.auth.admin_username();
+                    ctx.runtime.log_audit(
+                        "INFO",
+                        format!(
+                            "会话 `{caller_session_id}` 已更新管理员凭据（当前账号 `{active_admin}`，Argon2id 已持久化）"
+                        ),
+                    );
+                    AdminResponse::Ok {
+                        message: format!("管理员凭据已更新生效（当前账号: {active_admin}）"),
+                    }
+                }
+                Err(err) => {
+                    ctx.runtime.log_audit(
+                        "WARN",
+                        format!("会话 `{caller_session_id}` 修改管理员凭据被拒绝: {err}"),
+                    );
+                    AdminResponse::Err {
+                        message: err.to_string(),
+                    }
+                }
+            }
+        }
+        AdminCommand::ClearBannedIps => {
+            let cleared = ctx.auth.clear_banned_ips();
+            ctx.runtime.log_audit(
+                "INFO",
+                format!("会话 `{caller_session_id}` 已清空 IP 封禁列表（释放 {cleared} 条记录）"),
+            );
+            AdminResponse::Ok {
+                message: format!("已清空 IP 临时封禁与失败记录（共清理 {cleared} 条）"),
+            }
+        }
+        engine_cmd => {
+            let sessions = ctx.snapshot_sessions();
+            ctx.runtime.execute_admin_command(engine_cmd, sessions).await
+        }
+    }
+}
+
+async fn read_encrypted_envelope(
+    reader: &mut OwnedReadHalf,
+    rx_cipher: &DirectionalCipher,
+    rx_seq: &mut u64,
+) -> Result<ClientEnvelope, SessionWireError> {
+    let mut len_bytes = [0u8; 4];
+    reader.read_exact(&mut len_bytes).await?;
+    let frame_len = decode_frame_len(len_bytes)?;
+    let mut ciphertext = vec![0u8; frame_len];
+    reader.read_exact(&mut ciphertext).await?;
+    let seq = *rx_seq;
+    *rx_seq = rx_seq
+        .checked_add(1)
+        .ok_or(SessionWireError::SeqOverflow)?;
+    let env = rx_cipher.decode_payload(seq, &ciphertext)?;
+    Ok(env)
+}
+
+async fn write_encrypted_envelope(
+    writer: &mut OwnedWriteHalf,
+    tx_cipher: &DirectionalCipher,
+    tx_seq: &mut u64,
+    envelope: &ServerEnvelope,
+) -> Result<(), SessionWireError> {
+    let seq = *tx_seq;
+    *tx_seq = tx_seq
+        .checked_add(1)
+        .ok_or(SessionWireError::SeqOverflow)?;
+    let encoded = tx_cipher.encode_frame(seq, envelope)?;
+    tokio::time::timeout(SOCKET_WRITE_TIMEOUT, async {
+        writer.write_all(&encoded).await?;
+        writer.flush().await?;
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .map_err(|_| SessionWireError::Io)??;
+    Ok(())
+}
+
+fn stamp_frame_for_session(
+    mut frame: RadarFrame,
+    sub: RadarSubscription,
+    latency_ms: u32,
+    node_name: &str,
+) -> RadarFrame {
+    frame.source_badge = EngineSourceBadge::CloudConnected {
+        latency_ms,
+        node_name: node_name.to_string(),
+    };
+    if sub.filter_st {
+        frame.velocity_stocks.retain(|r| !r.is_st);
+        frame.seal_stocks.retain(|r| !r.is_st);
+        frame.limit_up_cards.retain(|r| !r.is_st);
+        frame.auction_rows.retain(|r| !r.is_st);
+        frame.mini_hud.sealed_pool.retain(|r| !r.is_st);
+        frame.mini_hud.broken_pool.retain(|r| !r.is_st);
+        frame.mini_hud.retreat_pool.retain(|r| !r.is_st);
+        for tier in &mut frame.board_ladder {
+            tier.stocks.retain(|r| !r.is_st);
+        }
+        frame.board_ladder.retain(|tier| !tier.stocks.is_empty());
+    }
+    if matches!(sub.velocity_window_secs, 10 | 30 | 60 | 180) {
+        frame.velocity_stocks.sort_by(|a, b| {
+            let va = match sub.velocity_window_secs {
+                10 => a.velocity_10s_pct,
+                30 => a.velocity_30s_pct,
+                180 => a.velocity_3m_pct,
+                _ => a.velocity_1m_pct,
+            };
+            let vb = match sub.velocity_window_secs {
+                10 => b.velocity_10s_pct,
+                30 => b.velocity_30s_pct,
+                180 => b.velocity_3m_pct,
+                _ => b.velocity_1m_pct,
+            };
+            vb.total_cmp(&va).then_with(|| a.code.cmp(&b.code))
+        });
+    }
+    frame
+}
+
+fn resolve_replay_query_ts_ms(
+    trading_date: &str,
+    time_hhmmss: &str,
+    ts_ms: Option<i64>,
+) -> Option<i64> {
+    if let Some(explicit) = ts_ms {
+        return Some(explicit);
+    }
+    let mut d_parts = trading_date.trim().split('-');
+    let year: i32 = d_parts.next()?.parse().ok()?;
+    let month: u32 = d_parts.next()?.parse().ok()?;
+    let day: u32 = d_parts.next()?.parse().ok()?;
+    if d_parts.next().is_some() {
+        return None;
+    }
+
+    let trimmed_time = time_hhmmss.trim();
+    if trimmed_time.is_empty() {
+        return shanghai_ts_ms(year, month, day, 15, 30, 0, 999);
+    }
+    let parts: Vec<&str> = trimmed_time.split(':').collect();
+    match parts.len() {
+        2 => {
+            let h: u32 = parts[0].parse().ok()?;
+            let m: u32 = parts[1].parse().ok()?;
+            shanghai_ts_ms(year, month, day, h, m, 59, 999)
+        }
+        3 => {
+            let h: u32 = parts[0].parse().ok()?;
+            let m: u32 = parts[1].parse().ok()?;
+            let s: u32 = parts[2].parse().ok()?;
+            shanghai_ts_ms(year, month, day, h, m, s, 999)
+        }
+        _ => None,
+    }
+}
+
+fn classify_probe_prefix(magic4: &[u8; 4]) -> &'static str {
+    if matches!(
+        magic4,
+        b"GET " | b"POST" | b"HEAD" | b"PUT " | b"HTTP" | b"OPTI" | b"DELE" | b"CONN"
+    ) {
+        "HTTP探测"
+    } else if magic4[0] == 0x16 {
+        "TLS握手探测"
+    } else {
+        "未知端口扫描"
+    }
+}
+
+/// Closes `stream` after sending `0` application bytes (`SHUT_WR` -> clean TCP `FIN` EOF)
+/// while draining up to 16 KiB of unread probe bytes from `SO_RCVBUF` so BSD/Linux TCP stacks
+/// emit clean `EOF` (`0` bytes) instead of `RST`.
+async fn silent_zero_byte_close(mut stream: TcpStream) {
+    let mut discard = [0u8; 1024];
+    let mut drained = 0usize;
+    while drained < 16 * 1024 {
+        match stream.try_read(&mut discard) {
+            Ok(0) => break,
+            Ok(n) => drained += n,
+            Err(_) => break,
+        }
+    }
+    let _ = stream.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_millis(50), async {
+        while drained < 16 * 1024 {
+            match stream.read(&mut discard).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => drained += n,
+            }
+        }
+    })
+    .await;
+}
+
+fn sanitize_display_label(raw: &str, max_chars: usize, fallback: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect();
+    if cleaned.is_empty() {
+        fallback.to_string()
+    } else {
+        cleaned
+    }
+}
+
+#[inline]
+fn canonical_socket_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+    }
+}
+
+#[inline]
+fn now_epoch_ms() -> i64 {
+    Utc::now().timestamp_millis()
+}

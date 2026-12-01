@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Piranha Zero-WebUI Daemon Installer — Volcengine Guangzhou 4C4G Linux VPS
+# Target OS: Ubuntu 22.04/24.04 LTS or Debian 12+
+# Security Architecture:
+#   1. Kernel-level `ipset` (`cn_ipv4`) + `iptables` (`INPUT` rule #1) drops
+#      overseas SYN packets to TCP 39527 before user-space sees them, persisted
+#      across reboots via `/etc/piranha/apply-cn-firewall.sh` + systemd.
+#   2. User-space `piranha-server` enforces 4-byte `PRNH` magic gate (0-byte drop
+#      on HTTP/TLS scanners), ephemeral X25519 AEAD, and Argon2id + IP lockout.
+#   3. Preserves active SSH port prior to enabling UFW so operators are never
+#      locked out.
+# ==============================================================================
+set -euo pipefail
+
+PIRANHA_PORT="${PIRANHA_PORT:-39527}"
+PIRANHA_USER="piranha"
+PIRANHA_GROUP="piranha"
+PIRANHA_DATA_DIR="/var/lib/piranha"
+PIRANHA_ETC_DIR="/etc/piranha"
+PIRANHA_BIN_DST="/usr/local/bin/piranha-server"
+IPSET_NAME="cn_ipv4"
+IPSET_TMP_NAME="cn_ipv4_tmp"
+IPSET_RULES_FILE="${PIRANHA_ETC_DIR}/ipset-cn.rules"
+FIREWALL_APPLY_SCRIPT="${PIRANHA_ETC_DIR}/apply-cn-firewall.sh"
+IPTABLES_CHAIN="PIRANHA_CN_GUARD"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if [[ "${EUID}" -ne 0 ]]; then
+    echo "[ERROR] 请使用 root 权限执行此安装脚本 (sudo bash install-gz-vps.sh)" >&2
+    exit 1
+fi
+
+echo "[1/7] 配置系统时区为 Asia/Shanghai 并安装防火墙依赖..."
+if command -v timedatectl >/dev/null 2>&1; then
+    timedatectl set-timezone Asia/Shanghai || true
+else
+    ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime
+fi
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    ipset \
+    iptables \
+    ufw
+
+echo "[2/7] 创建低权限系统账户与数据目录..."
+if ! getent group "${PIRANHA_GROUP}" >/dev/null 2>&1; then
+    groupadd --system "${PIRANHA_GROUP}"
+fi
+if ! id -u "${PIRANHA_USER}" >/dev/null 2>&1; then
+    useradd --system \
+        --gid "${PIRANHA_GROUP}" \
+        --home-dir "${PIRANHA_DATA_DIR}" \
+        --no-create-home \
+        --shell /usr/sbin/nologin \
+        "${PIRANHA_USER}"
+fi
+
+install -d -m 0750 -o "${PIRANHA_USER}" -g "${PIRANHA_GROUP}" "${PIRANHA_DATA_DIR}"
+install -d -m 0750 -o root -g "${PIRANHA_GROUP}" "${PIRANHA_ETC_DIR}"
+
+echo "[3/7] 安装 piranha-server 二进制文件与安全环境变量..."
+BIN_SRC="${PIRANHA_BIN_SRC:-}"
+if [[ -z "${BIN_SRC}" ]]; then
+    if [[ -x "${SCRIPT_DIR}/piranha-server" ]]; then
+        BIN_SRC="${SCRIPT_DIR}/piranha-server"
+    elif [[ -x "${SCRIPT_DIR}/../../target/release/piranha-server" ]]; then
+        BIN_SRC="${SCRIPT_DIR}/../../target/release/piranha-server"
+    fi
+fi
+
+if [[ -n "${BIN_SRC}" && -f "${BIN_SRC}" ]]; then
+    install -m 0755 -o root -g root "${BIN_SRC}" "${PIRANHA_BIN_DST}"
+    echo "      已安装二进制文件 -> ${PIRANHA_BIN_DST}"
+elif [[ ! -x "${PIRANHA_BIN_DST}" ]]; then
+    echo "[ERROR] 未找到 piranha-server 二进制文件，请先编译 release 或设置 PIRANHA_BIN_SRC" >&2
+    exit 1
+fi
+
+ENV_FILE="${PIRANHA_ETC_DIR}/piranha-server.env"
+if [[ ! -f "${ENV_FILE}" ]]; then
+    INIT_PASS="$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 16 || true)"
+    if [[ "${#INIT_PASS}" -lt 16 ]]; then
+        echo "[ERROR] 生成初始随机强口令失败" >&2
+        exit 1
+    fi
+    umask 0027
+    cat >"${ENV_FILE}" <<EOF
+PIRANHA_BIND_ADDR=0.0.0.0:${PIRANHA_PORT}
+PIRANHA_DB_PATH=${PIRANHA_DATA_DIR}/piranha-cloud.db
+PIRANHA_NODE_NAME=广州火山云
+PIRANHA_ADMIN_USER=admin
+PIRANHA_ADMIN_PASS=${INIT_PASS}
+EOF
+    chown root:"${PIRANHA_GROUP}" "${ENV_FILE}"
+    chmod 0640 "${ENV_FILE}"
+    echo "      已生成初始凭据配置文件: ${ENV_FILE} (权限 0640，请登录后及时通过 F4 控制台修改口令)"
+fi
+
+echo "[4/7] 拉取中国大陆 IPv4 地址段并原子构建 ipset (${IPSET_NAME})..."
+TMP_CIDR_FILE="$(mktemp)"
+cleanup_tmp() {
+    rm -f "${TMP_CIDR_FILE}"
+}
+trap cleanup_tmp EXIT
+
+CN_SOURCES=(
+    "https://www.ipdeny.com/ipblocks/data/countries/cn.zone"
+    "https://raw.githubusercontent.com/17mon/china_ip_list/master/china_ip_list.txt"
+)
+
+DOWNLOAD_OK=0
+for url in "${CN_SOURCES[@]}"; do
+    if curl -fsSL --connect-timeout 10 --max-time 30 "${url}" -o "${TMP_CIDR_FILE}"; then
+        VALID_COUNT="$(grep -Ec '^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$' "${TMP_CIDR_FILE}" || true)"
+        if [[ "${VALID_COUNT}" -ge 1000 ]]; then
+            DOWNLOAD_OK=1
+            echo "      成功加载 ${VALID_COUNT} 条中国大陆 IPv4 CIDR (${url})"
+            break
+        fi
+    fi
+done
+
+if [[ "${DOWNLOAD_OK}" -ne 1 ]]; then
+    echo "[ERROR] 中国大陆 CIDR 列表下载或校验失败 (<1000 条)，为防止误封国内连接已中止防火墙变更" >&2
+    exit 1
+fi
+
+ipset create "${IPSET_TMP_NAME}" hash:net family inet hashsize 4096 maxelem 65536 -exist
+ipset flush "${IPSET_TMP_NAME}"
+
+# 始终放行回环与内网网段，保障本地健康巡检及云内网运维不断连
+for private_cidr in 127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10; do
+    ipset add "${IPSET_TMP_NAME}" "${private_cidr}" -exist
+done
+
+grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$' "${TMP_CIDR_FILE}" |
+    awk -v setname="${IPSET_TMP_NAME}" '{ print "add " setname " " $1 " -exist" }' |
+    ipset restore
+
+ipset create "${IPSET_NAME}" hash:net family inet hashsize 4096 maxelem 65536 -exist
+ipset swap "${IPSET_TMP_NAME}" "${IPSET_NAME}"
+ipset destroy "${IPSET_TMP_NAME}"
+ipset save "${IPSET_NAME}" >"${IPSET_RULES_FILE}"
+chmod 0640 "${IPSET_RULES_FILE}"
+
+echo "[5/7] 配置SSH防锁死规则与持久化 iptables / UFW 境外流量内核级丢弃..."
+DETECTED_SSH_PORT=""
+if command -v sshd >/dev/null 2>&1; then
+    DETECTED_SSH_PORT="$(sshd -T 2>/dev/null | awk '/^port / { print $2; exit }' || true)"
+fi
+if [[ -z "${DETECTED_SSH_PORT}" && -f /etc/ssh/sshd_config ]]; then
+    DETECTED_SSH_PORT="$(awk '/^[[:space:]]*Port[[:space:]]+[0-9]+/ { print $2; exit }' /etc/ssh/sshd_config || true)"
+fi
+SSH_PORT="${SSH_PORT:-${DETECTED_SSH_PORT:-22}}"
+
+# 先放行当前 SSH 端口再启用 UFW，杜绝锁死风险；39527 端口交由 INPUT 顶层 PIRANHA_CN_GUARD 精确接管
+ufw allow "${SSH_PORT}/tcp" comment "SSH anti-lockout" >/dev/null
+ufw delete allow "${PIRANHA_PORT}/tcp" >/dev/null 2>&1 || true
+ufw --force enable >/dev/null
+
+cat >"${FIREWALL_APPLY_SCRIPT}" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+
+ipset restore -exist -f "${IPSET_RULES_FILE}"
+
+iptables -N "${IPTABLES_CHAIN}" 2>/dev/null || iptables -F "${IPTABLES_CHAIN}"
+iptables -A "${IPTABLES_CHAIN}" -i lo -j ACCEPT
+iptables -A "${IPTABLES_CHAIN}" -p tcp --dport "${PIRANHA_PORT}" -m set --match-set "${IPSET_NAME}" src -j ACCEPT
+iptables -A "${IPTABLES_CHAIN}" -p tcp --dport "${PIRANHA_PORT}" -j DROP
+
+while iptables -C INPUT -p tcp --dport "${PIRANHA_PORT}" -j "${IPTABLES_CHAIN}" 2>/dev/null; do
+    iptables -D INPUT -p tcp --dport "${PIRANHA_PORT}" -j "${IPTABLES_CHAIN}"
+done
+iptables -I INPUT 1 -p tcp --dport "${PIRANHA_PORT}" -j "${IPTABLES_CHAIN}"
+
+if command -v ip6tables >/dev/null 2>&1; then
+    while ip6tables -C INPUT -i lo -p tcp --dport "${PIRANHA_PORT}" -j ACCEPT 2>/dev/null; do
+        ip6tables -D INPUT -i lo -p tcp --dport "${PIRANHA_PORT}" -j ACCEPT || true
+    done
+    while ip6tables -C INPUT -p tcp --dport "${PIRANHA_PORT}" -j DROP 2>/dev/null; do
+        ip6tables -D INPUT -p tcp --dport "${PIRANHA_PORT}" -j DROP || true
+    done
+    ip6tables -I INPUT 1 -p tcp --dport "${PIRANHA_PORT}" -j DROP || true
+    ip6tables -I INPUT 1 -i lo -p tcp --dport "${PIRANHA_PORT}" -j ACCEPT || true
+fi
+EOF
+chmod 0750 "${FIREWALL_APPLY_SCRIPT}"
+"${FIREWALL_APPLY_SCRIPT}"
+
+cat >/etc/systemd/system/piranha-ipset.service <<EOF
+[Unit]
+Description=Restore Piranha Mainland China IPv4 ipset & Kernel Guard (${IPSET_NAME})
+After=ufw.service network-online.target
+Before=piranha-server.service
+Wants=ufw.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=${FIREWALL_APPLY_SCRIPT}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+echo "[6/7] 安装并启用 systemd 守护服务..."
+install -m 0644 "${SCRIPT_DIR}/piranha-server.service" /etc/systemd/system/piranha-server.service
+systemctl daemon-reload
+systemctl enable piranha-ipset.service >/dev/null
+systemctl enable --now piranha-server.service
+
+echo "[7/7] 部署完成！服务运行状态摘要："
+systemctl status --no-pager -l piranha-server.service || true
+echo "=============================================================================="
+echo "Piranha 广州火山云节点已启动 (TCP ${PIRANHA_PORT} | SSH 端口 ${SSH_PORT} 已放行 | 境外非CN流量已内核级丢弃)"
+echo "初始管理员凭据文件: ${ENV_FILE} (root 只读)"
+echo "=============================================================================="

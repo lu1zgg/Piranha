@@ -198,6 +198,34 @@ impl CoreEngineRuntime {
         Ok(count)
     }
 
+    /// Imports residential-IP static stock dictionary entries directly into SQLite + live memory.
+    pub fn import_static_dict_entries(
+        &self,
+        sync_date: &str,
+        entries: &[StaticStockDictEntry],
+    ) -> Result<usize, String> {
+        let has_valid = entries
+            .iter()
+            .any(|e| !normalize_stock_code(&e.code).is_empty());
+        if !has_valid {
+            return Err("上传的静态基因字典不包含有效股票代码".to_string());
+        }
+        let now_ms = now_epoch_ms();
+        let date_str = if sync_date.trim().is_empty() {
+            format_shanghai_date(now_ms)
+        } else {
+            sync_date.trim().to_string()
+        };
+        let status = self
+            .storage
+            .save_static_dict(entries, &date_str, &format_shanghai_time(now_ms))
+            .map_err(|e| e.to_string())?;
+        let count = status.stock_count as usize;
+        let (loaded, fresh_status) = self.storage.load_static_dict().map_err(|e| e.to_string())?;
+        self.apply_static_entries(&loaded, fresh_status, now_ms);
+        Ok(count)
+    }
+
     /// Deterministic tick/pool/telegraph ingestion step that updates ring buffers, builds a new
     /// `RadarFrame`, broadcasts it to subscribers, and records 1-second Time-Machine snapshots.
     pub fn ingest_market_batch(

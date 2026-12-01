@@ -1,0 +1,23 @@
+[package]
+name = "piranha-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-WebUI PRNH encrypted binary TCP daemon, Argon2id auth & IP lockout, and 6-module Admin RPC server for Piranha"
+
+[[bin]]
+name = "piranha-server"
+path = "src/main.rs"
+
+[dependencies]
+piranha-proto = { path = "../piranha-proto" }
+piranha-core = { path = "../piranha-core" }
+tokio = { version = "1.42", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util", "signal"] }
+argon2 = "0.5"
+password-hash = { version = "0.5", features = ["rand_core"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+sha2 = "0.10"
+subtle = "2.5"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+sysinfo = { version = "0.32", default-features = false, features = ["system", "disk"] }
+thiserror = "2.0"

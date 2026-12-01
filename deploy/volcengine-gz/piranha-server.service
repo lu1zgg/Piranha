@@ -1,0 +1,44 @@
+[Unit]
+Description=Piranha Zero-WebUI PRNH Encrypted A-Share Quant Daemon (Guangzhou Volcengine 4C4G)
+Documentation=https://piranha.local/docs/volcengine-gz
+After=network-online.target piranha-ipset.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=piranha
+Group=piranha
+WorkingDirectory=/var/lib/piranha
+
+# Optional secret overrides (chmod 0640 root:piranha): PIRANHA_ADMIN_USER / PIRANHA_ADMIN_PASS
+EnvironmentFile=-/etc/piranha/piranha-server.env
+Environment="PIRANHA_BIND_ADDR=0.0.0.0:39527"
+Environment="PIRANHA_DB_PATH=/var/lib/piranha/piranha-cloud.db"
+Environment="PIRANHA_NODE_NAME=广州火山云"
+Environment="RUST_BACKTRACE=1"
+
+ExecStart=/usr/local/bin/piranha-server
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+KillSignal=SIGTERM
+
+# 4C4G VPS resource & file-descriptor guardrails
+LimitNOFILE=65535
+MemoryHigh=2800M
+MemoryMax=3200M
+
+# Systemd security sandboxing
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/piranha
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target
