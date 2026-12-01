@@ -20,7 +20,7 @@ piranha/
 │   │   ├── Cargo.toml
 │   │   └── src/
 │   │       ├── lib.rs                                # Public exports
-│   │       ├── market.rs                             # BoardType, StockQuote, RadarFrame, ClusterGroup, LimitUpCard, MiniHudSnapshot
+│   │       ├── market.rs                             # BoardType (Main10 incl. ST with is_st flag, ChiNext20, Star20, Bse30), MarketCyclePhase, SectorLifecycleState (Accumulation/Ignition/Dominance/Retreat), SealQualityGrade, StockGeneScore, StockQuote, RadarFrame, ClusterGroup, LimitUpCard, MiniHudSnapshot
 │   │       ├── admin.rs                              # AdminOverview, ProviderHealth, ReplayDayInfo, StrategyConfig, AdminCommand, AdminResponse
 │   │       └── wire.rs                               # PRNH magic bytes, X25519 handshake packets, ChaCha20-Poly1305 length-prefixed framing
 │   ├── piranha-core/
@@ -30,8 +30,9 @@ piranha/
 │   │       ├── calendar.rs                           # A-share trading session state machine (PreMarket, CallAuction, Trading, Lunch, Closed)
 │   │       ├── dictionary.rs                         # StockStaticProfile, u16 tag interner, 1/2-gram tokenizer + stopword filter
 │   │       ├── ring_buffer.rs                        # 360-slot 500ms TickRingBuffer, velocity (10s/30s/60s/180s), 09:20 auction delta, 3s seal withdrawal FSM
-│   │       ├── aggregator.rs                         # 6-dim clustering, 10cm->20cm/30cm arbitrage matcher, board ladder & sentiment metrics
-│   │       ├── storage.rs                            # SQLite WAL static dictionary persistence + Zstd 1-sec Time-Machine frame archive
+│   │       ├── aggregator.rs                         # 6-dim clustering (leader = 日内龙头), SectorLifecycleState (抢筹/点火/强势/撤退), MarketCyclePhase (冰点/试错/发酵/高潮/退潮), 10cm->20cm/30cm弹性龙头 matcher, board ladder & S/A/B/C seal quality
+│   │       ├── gene_memory.rs                        # 90-day self-calibrating StockGeneScore (担任日内龙头次数, 历史封板胜率/炸板惯犯排雷, 次日溢价率排雷, 严重异动偏离监控)
+│   │       ├── storage.rs                            # SQLite WAL static dictionary + 90-day gene history + Zstd 1-sec Time-Machine frame archive
 │   │       └── providers/
 │   │           ├── mod.rs                            # QuoteProvider, PoolProvider, StaticSyncProvider, TelegraphProvider traits + failover manager
 │   │           ├── tdx_quote.rs                      # Public TDX TCP (:7709) multi-broker connection pool + speedtest
