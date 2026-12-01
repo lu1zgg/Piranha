@@ -1,4 +1,4 @@
-name: Release Cross-Platform (Linux Server + macOS DMG + Windows MSI/EXE)
+name: Release Cross-Platform (Linux Server + macOS Apple Silicon DMG + Windows MSI/EXE)
 
 on:
   push:
@@ -69,8 +69,6 @@ jobs:
         include:
           - target: aarch64-apple-darwin
             arch_label: Apple Silicon
-          - target: x86_64-apple-darwin
-            arch_label: Intel x64
     steps:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
