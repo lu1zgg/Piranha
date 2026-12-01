@@ -207,6 +207,7 @@ pub struct ClusterEntry {
     pub dragon_change_pct: f32,
     pub lifecycle: SectorLifecycleState,
     pub lifecycle_score: f32,
+    pub is_noise: bool,
 }
 
 /// Six-dimensional inverted-index resonance clusters for a radar column.
@@ -234,6 +235,9 @@ pub struct VelocityStockRow {
     pub velocity_1m_pct: f32,
     pub velocity_3m_pct: f32,
     pub industry_l3: String,
+    pub concepts: Vec<String>,
+    pub province: String,
+    pub city: String,
     pub highlight_reasons: Vec<String>,
     pub gene: StockGeneBadges,
 }
@@ -251,6 +255,9 @@ pub struct SealStrengthRow {
     pub withdraw_3s_pct: f32,
     pub grade: SealQualityGrade,
     pub industry_l3: String,
+    pub concepts: Vec<String>,
+    pub province: String,
+    pub city: String,
     pub reasons: Vec<String>,
 }
 
@@ -300,6 +307,7 @@ pub struct CallAuctionRow {
     pub code: String,
     pub name: String,
     pub board: BoardType,
+    pub is_st: bool,
     pub match_price_cents: u32,
     pub open_change_pct: f32,
     pub matched_yuan: f64,
@@ -369,6 +377,7 @@ pub struct MiniHudEntry {
     pub name: String,
     pub industry_short: String,
     pub board: BoardType,
+    pub is_st: bool,
     pub change_pct: f32,
     pub tag: String,
 }
@@ -565,5 +574,97 @@ mod tests {
         let decoded_inspector: StockInspectorDetail =
             rmp_serde::from_slice(&inspector_bytes).unwrap();
         assert_eq!(inspector, decoded_inspector);
+    }
+
+    #[test]
+    fn cluster_noise_flag_cross_column_tags_and_st_flags_roundtrip() {
+        let noise_cluster = ClusterEntry {
+            dimension_key: "股份".to_string(),
+            hit_count: 14,
+            dragon_code: "002246".to_string(),
+            dragon_name: "北化股份".to_string(),
+            dragon_change_pct: 10.01,
+            lifecycle: SectorLifecycleState::Neutral,
+            lifecycle_score: 12.0,
+            is_noise: true,
+        };
+        assert!(noise_cluster.is_noise);
+        let decoded_cluster: ClusterEntry =
+            rmp_serde::from_slice(&rmp_serde::to_vec_named(&noise_cluster).unwrap()).unwrap();
+        assert_eq!(noise_cluster, decoded_cluster);
+
+        let vel_row = VelocityStockRow {
+            code: "300414".to_string(),
+            name: "中光防雷".to_string(),
+            board: BoardType::ChiNext20,
+            is_st: false,
+            last_cents: 1245,
+            change_pct: 14.22,
+            velocity_10s_pct: 2.1,
+            velocity_30s_pct: 4.8,
+            velocity_1m_pct: 6.5,
+            velocity_3m_pct: 9.3,
+            industry_l3: "军工电子".to_string(),
+            concepts: vec!["兵装重组".to_string(), "电磁防护".to_string()],
+            province: "四川".to_string(),
+            city: "成都".to_string(),
+            highlight_reasons: vec!["20cm弹性龙头".to_string()],
+            gene: StockGeneBadges::default(),
+        };
+        let seal_row = SealStrengthRow {
+            code: "002189".to_string(),
+            name: "中光学".to_string(),
+            board: BoardType::Main10,
+            is_st: false,
+            seal_amount_yuan: 186_500_000.0,
+            seal_float_ratio_pct: 3.72,
+            seal_turnover_ratio: 1.85,
+            withdraw_3s_pct: 0.0,
+            grade: SealQualityGrade::GradeA,
+            industry_l3: "光学元件".to_string(),
+            concepts: vec!["兵装重组".to_string(), "智能眼镜".to_string()],
+            province: "河南".to_string(),
+            city: "南阳".to_string(),
+            reasons: vec!["兵装重组".to_string(), "汽车光电".to_string()],
+        };
+        let auction_st = CallAuctionRow {
+            code: "600518".to_string(),
+            name: "ST康美".to_string(),
+            board: BoardType::Main10,
+            is_st: true,
+            match_price_cents: 231,
+            open_change_pct: 10.0,
+            matched_yuan: 15_000_000.0,
+            unmatched_bid_yuan: 8_000_000.0,
+            unmatched_ask_yuan: 0.0,
+            retention_after_0920_pct: 96.0,
+            signal_tag: "竞价抢筹".to_string(),
+        };
+        let hud_st = MiniHudEntry {
+            code: "600518".to_string(),
+            name: "ST康美".to_string(),
+            industry_short: "中药".to_string(),
+            board: BoardType::Main10,
+            is_st: true,
+            change_pct: 10.0,
+            tag: "首板".to_string(),
+        };
+
+        assert_eq!(
+            vel_row,
+            rmp_serde::from_slice(&rmp_serde::to_vec_named(&vel_row).unwrap()).unwrap()
+        );
+        assert_eq!(
+            seal_row,
+            rmp_serde::from_slice(&rmp_serde::to_vec_named(&seal_row).unwrap()).unwrap()
+        );
+        assert_eq!(
+            auction_st,
+            rmp_serde::from_slice(&rmp_serde::to_vec_named(&auction_st).unwrap()).unwrap()
+        );
+        assert_eq!(
+            hud_st,
+            rmp_serde::from_slice(&rmp_serde::to_vec_named(&hud_st).unwrap()).unwrap()
+        );
     }
 }

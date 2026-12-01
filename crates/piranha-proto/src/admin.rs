@@ -11,6 +11,26 @@ pub enum RunMode {
     CloudOnly,
 }
 
+/// Cloud/local engine scheduling override controlled from Admin Module ① (`System & Sessions`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
+pub enum EngineWorkMode {
+    #[default]
+    Auto,
+    ForceWake,
+    ForceSleep,
+}
+
+impl EngineWorkMode {
+    /// Chinese display label for the engine work-mode selector.
+    pub fn label_zh(&self) -> &'static str {
+        match self {
+            Self::Auto => "自动交易时段",
+            Self::ForceWake => "强制唤醒测试",
+            Self::ForceSleep => "强制休眠",
+        }
+    }
+}
+
 /// Real-time engine data source badge displayed in the workstation top command bar.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum EngineSourceBadge {
@@ -36,6 +56,7 @@ pub struct ProviderHealthStatus {
     pub provider_id: String,
     pub category: String,
     pub name: String,
+    pub enabled: bool,
     pub is_active_primary: bool,
     pub healthy: bool,
     pub latency_ms: u32,
@@ -63,10 +84,11 @@ pub struct ReplayDaySummary {
     pub compressed_bytes: u64,
 }
 
-/// Hot-reloadable quant strategy and stopword configuration shared across clients.
+/// Hot-reloadable quant strategy, stopword, and holiday calendar configuration shared across clients.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StrategyConfig {
     pub stopwords: Vec<String>,
+    pub holiday_dates: Vec<String>,
     pub seal_drop_ratio_threshold: f32,
     pub seal_min_safe_yuan: f64,
     pub filter_st_default: bool,
@@ -89,6 +111,7 @@ impl Default for StrategyConfig {
                 "实业".to_string(),
                 "投资".to_string(),
             ],
+            holiday_dates: Vec::new(),
             seal_drop_ratio_threshold: 0.40,
             seal_min_safe_yuan: 20_000_000.0,
             filter_st_default: true,
@@ -116,6 +139,8 @@ pub struct AdminOverview {
     pub disk_free_gb: f32,
     pub uptime_secs: u64,
     pub session_phase: String,
+    pub engine_work_mode: EngineWorkMode,
+    pub telegraph_enabled: bool,
     pub sessions: Vec<SessionClientInfo>,
     pub providers: Vec<ProviderHealthStatus>,
     pub dict_status: StaticDictStatus,
@@ -128,15 +153,36 @@ pub struct AdminOverview {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum AdminCommand {
     GetOverview,
-    KickSession { session_id: String },
+    KickSession {
+        session_id: String,
+    },
+    SetEngineWorkMode {
+        mode: EngineWorkMode,
+    },
     RunProviderSpeedtest,
-    SwitchPrimaryProvider { category: String, provider_id: String },
+    SwitchPrimaryProvider {
+        category: String,
+        provider_id: String,
+    },
+    SetTelegraphEnabled {
+        enabled: bool,
+    },
     TriggerStaticSync,
-    UpdateThsCookie { cookie: String },
+    UpdateThsCookie {
+        cookie: String,
+    },
     UpdateStrategyConfig(StrategyConfig),
-    DeleteReplayDay { trading_date: String },
-    ExportReplayDay { trading_date: String },
-    ChangePassword { old_password: String, new_password: String },
+    DeleteReplayDay {
+        trading_date: String,
+    },
+    ExportReplayDay {
+        trading_date: String,
+    },
+    ChangePassword {
+        new_username: Option<String>,
+        old_password: String,
+        new_password: String,
+    },
     ClearBannedIps,
     SoftRestartEngine,
 }
@@ -157,25 +203,39 @@ mod tests {
     #[test]
     fn admin_commands_and_responses_msgpack_roundtrip() {
         assert_eq!(RunMode::default(), RunMode::CloudPreferred);
-        let default_strategy = StrategyConfig::default();
-        assert!(default_strategy.filter_st_default);
-        assert_eq!(default_strategy.velocity_window_secs, 60);
+        assert_eq!(EngineWorkMode::default(), EngineWorkMode::Auto);
+        assert_eq!(EngineWorkMode::Auto.label_zh(), "自动交易时段");
+        assert_eq!(EngineWorkMode::ForceWake.label_zh(), "强制唤醒测试");
+        assert_eq!(EngineWorkMode::ForceSleep.label_zh(), "强制休眠");
+
+        let mut strategy = StrategyConfig::default();
+        assert!(strategy.filter_st_default);
+        assert!(strategy.holiday_dates.is_empty());
+        assert_eq!(strategy.velocity_window_secs, 60);
+        strategy.holiday_dates = vec!["2026-10-01".to_string(), "2026-10-02".to_string()];
 
         let commands = vec![
             AdminCommand::GetOverview,
             AdminCommand::KickSession {
                 session_id: "sess-42".to_string(),
             },
+            AdminCommand::SetEngineWorkMode {
+                mode: EngineWorkMode::ForceWake,
+            },
+            AdminCommand::SetEngineWorkMode {
+                mode: EngineWorkMode::ForceSleep,
+            },
             AdminCommand::RunProviderSpeedtest,
             AdminCommand::SwitchPrimaryProvider {
                 category: "quote".to_string(),
                 provider_id: "tdx-gz".to_string(),
             },
+            AdminCommand::SetTelegraphEnabled { enabled: false },
             AdminCommand::TriggerStaticSync,
             AdminCommand::UpdateThsCookie {
                 cookie: "v=test_cookie".to_string(),
             },
-            AdminCommand::UpdateStrategyConfig(default_strategy),
+            AdminCommand::UpdateStrategyConfig(strategy),
             AdminCommand::DeleteReplayDay {
                 trading_date: "2026-11-28".to_string(),
             },
@@ -183,6 +243,12 @@ mod tests {
                 trading_date: "2026-11-30".to_string(),
             },
             AdminCommand::ChangePassword {
+                new_username: None,
+                old_password: "old".to_string(),
+                new_password: "new".to_string(),
+            },
+            AdminCommand::ChangePassword {
+                new_username: Some("chief_trader".to_string()),
                 old_password: "old".to_string(),
                 new_password: "new".to_string(),
             },

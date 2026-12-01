@@ -742,8 +742,8 @@ pub fn establish_ephemeral_cipher_pair() -> Result<(SessionCipherPair, SessionCi
 mod tests {
     use super::*;
     use crate::admin::{
-        AdminOverview, AuditLogEntry, EngineSourceBadge, ProviderHealthStatus, SessionClientInfo,
-        StaticDictStatus, StrategyConfig,
+        AdminOverview, AuditLogEntry, EngineSourceBadge, EngineWorkMode, ProviderHealthStatus,
+        SessionClientInfo, StaticDictStatus, StrategyConfig,
     };
     use crate::market::*;
 
@@ -787,13 +787,24 @@ mod tests {
             dragon_change_pct: 10.02,
             lifecycle: SectorLifecycleState::Dominance,
             lifecycle_score: 92.5,
+            is_noise: false,
+        };
+        let noise_ngram = ClusterEntry {
+            dimension_key: "股份".to_string(),
+            hit_count: 18,
+            dragon_code: "002246".to_string(),
+            dragon_name: "北化股份".to_string(),
+            dragon_change_pct: 10.01,
+            lifecycle: SectorLifecycleState::Neutral,
+            lifecycle_score: 10.0,
+            is_noise: true,
         };
         let col = ColumnClusters {
             industries_l3: vec![cluster.clone()],
             concepts: vec![cluster.clone()],
             dark_themes_plus: vec![cluster],
             regions: vec![],
-            ngrams_2: vec![],
+            ngrams_2: vec![noise_ngram],
             ngrams_1: vec![],
         };
 
@@ -845,6 +856,9 @@ mod tests {
                 velocity_1m_pct: 6.5,
                 velocity_3m_pct: 9.3,
                 industry_l3: "军工电子".to_string(),
+                concepts: vec!["军工信息化".to_string(), "电磁防护".to_string()],
+                province: "四川".to_string(),
+                city: "成都".to_string(),
                 highlight_reasons: vec!["20cm弹性龙头".to_string()],
                 gene: gene.clone(),
             }],
@@ -860,6 +874,9 @@ mod tests {
                 withdraw_3s_pct: 0.0,
                 grade: SealQualityGrade::GradeA,
                 industry_l3: "光学元件".to_string(),
+                concepts: vec!["军工信息化".to_string(), "智能眼镜".to_string()],
+                province: "河南".to_string(),
+                city: "南阳".to_string(),
                 reasons: vec!["兵装重组".to_string(), "汽车光电".to_string()],
             }],
             limit_up_col: col,
@@ -879,6 +896,7 @@ mod tests {
                 code: "601606".to_string(),
                 name: "长城军工".to_string(),
                 board: BoardType::Main10,
+                is_st: false,
                 match_price_cents: 1580,
                 open_change_pct: 6.76,
                 matched_yuan: 96_000_000.0,
@@ -898,6 +916,7 @@ mod tests {
                     name: "中光学".to_string(),
                     industry_short: "光学".to_string(),
                     board: BoardType::Main10,
+                    is_st: false,
                     change_pct: 10.02,
                     tag: "2连板".to_string(),
                 }],
@@ -1130,6 +1149,40 @@ mod tests {
             decode_encrypted_frame(&client_cipher, 1, &encoded_radar).unwrap();
         assert_eq!(radar_env, decoded_radar);
 
+        let inspector_detail = StockInspectorDetail {
+            code: "002189".to_string(),
+            name: "中光学".to_string(),
+            board: BoardType::Main10,
+            is_st: false,
+            last_cents: 1910,
+            change_pct: 10.02,
+            float_mkt_cap_yi: 50.1,
+            industry_l3: "光学元件".to_string(),
+            province_city: "河南·南阳".to_string(),
+            reasons: vec!["兵装重组".to_string(), "汽车光电".to_string()],
+            concepts: vec!["军工信息化".to_string(), "智能眼镜".to_string()],
+            book: FiveLevelBook {
+                bid_prices_cents: [1910, 1909, 1908, 1907, 1906],
+                bid_vols_lots: [97_644, 3_200, 1_500, 900, 800],
+                ask_prices_cents: [0, 0, 0, 0, 0],
+                ask_vols_lots: [0, 0, 0, 0, 0],
+            },
+            gene: StockGeneBadges {
+                dragon_lead_count_90d: 3,
+                seal_win_rate_pct: 78.5,
+                next_day_premium_avg_pct: 4.2,
+                is_frequent_breaker: false,
+                is_negative_premium_trap: false,
+                severe_abnormal_warning: false,
+            },
+            points: vec![IntradayPoint {
+                minute_hhmm: "09:31".to_string(),
+                price_cents: 1910,
+                vwap_cents: 1875,
+                vol_lots: 46_000,
+            }],
+        };
+
         let server_messages = vec![
             ServerEnvelope::AuthOk {
                 session_id: "sess-01".to_string(),
@@ -1139,6 +1192,14 @@ mod tests {
             ServerEnvelope::AuthErr {
                 code: AuthErrorCode::IpTemporarilyBanned,
                 message: "连续5次密码错误，IP已临时封禁30分钟".to_string(),
+            },
+            ServerEnvelope::StockInspectorReply {
+                req_id: 11,
+                detail: Some(Box::new(inspector_detail)),
+            },
+            ServerEnvelope::StockInspectorReply {
+                req_id: 110,
+                detail: None,
             },
             ServerEnvelope::TimeMachineDaysReply {
                 req_id: 12,
@@ -1166,6 +1227,8 @@ mod tests {
                     disk_free_gb: 34.5,
                     uptime_secs: 86_400,
                     session_phase: "Trading".to_string(),
+                    engine_work_mode: EngineWorkMode::Auto,
+                    telegraph_enabled: true,
                     sessions: vec![SessionClientInfo {
                         session_id: "sess-01".to_string(),
                         username: "admin".to_string(),
@@ -1178,6 +1241,7 @@ mod tests {
                         provider_id: "tdx-cmschina-sz".to_string(),
                         category: "quote".to_string(),
                         name: "招商深圳主站".to_string(),
+                        enabled: true,
                         is_active_primary: true,
                         healthy: true,
                         latency_ms: 2,
