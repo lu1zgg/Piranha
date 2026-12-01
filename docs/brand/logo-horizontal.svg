@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 200" width="760" height="200" fill="none">
+  <title>Piranha Horizontal Logo</title>
+  <!-- Dark graphite plate matching #0B0D10 canvas -->
+  <rect x="2" y="2" width="756" height="196" rx="28" fill="#0B0D10" stroke="#212731" stroke-width="2" />
+
+  <!-- Piranha Mark -->
+  <g transform="translate(38, 18) scale(0.32)">
+    <path
+      fill="#E5202E"
+      fill-rule="evenodd"
+      d="M 104 256
+         L 40 160
+         L 144 220
+         L 176 184
+         L 208 88
+         L 252 148
+         L 332 144
+         L 446 204
+         L 424 242
+         L 400 212
+         L 374 248
+         L 352 222
+         L 296 266
+         L 248 242
+         L 230 216
+         L 144 252
+         Z
+         M 304 186
+         L 356 174
+         L 340 194
+         L 310 198
+         Z"
+    />
+    <path
+      fill="#8B0A14"
+      d="M 104 256
+         L 144 252
+         L 230 216
+         L 248 242
+         L 296 266
+         L 374 286
+         L 400 250
+         L 424 280
+         L 464 234
+         L 444 312
+         L 364 364
+         L 256 370
+         L 196 426
+         L 188 352
+         L 144 286
+         L 40 352
+         Z"
+    />
+    <path
+      fill="#FF4D5A"
+      d="M 176 184
+         L 208 88
+         L 252 148
+         L 332 144
+         L 446 204
+         L 328 158
+         L 242 166
+         Z"
+    />
+    <path
+      fill="#FF4D5A"
+      d="M 40 160
+         L 144 220
+         L 134 234
+         L 66 188
+         Z"
+    />
+  </g>
+
+  <!-- Custom geometric vector wordmark: PIRANHA (zero external font dependency) -->
+  <g fill="#E6EBF2" fill-rule="evenodd">
+    <!-- P -->
+    <path d="M 248 64 L 290 64 L 302 76 L 302 98 L 290 110 L 262 110 L 262 136 L 248 136 Z M 262 78 L 284 78 L 288 82 L 288 92 L 284 96 L 262 96 Z" />
+    <!-- I -->
+    <path d="M 320 64 L 334 64 L 334 136 L 320 136 Z" />
+    <!-- R -->
+    <path d="M 352 64 L 394 64 L 406 76 L 406 96 L 394 108 L 388 108 L 408 136 L 391 136 L 372 108 L 366 108 L 366 136 L 352 136 Z M 366 78 L 388 78 L 392 82 L 392 90 L 388 94 L 366 94 Z" />
+    <!-- A -->
+    <path d="M 446 64 L 462 64 L 486 136 L 470 136 L 464 118 L 444 118 L 438 136 L 422 136 Z M 447 104 L 461 104 L 454 80 Z" />
+    <!-- N -->
+    <path d="M 502 64 L 518 64 L 544 108 L 544 64 L 558 64 L 558 136 L 542 136 L 516 92 L 516 136 L 502 136 Z" />
+    <!-- H -->
+    <path d="M 576 64 L 590 64 L 590 93 L 616 93 L 616 64 L 630 64 L 630 136 L 616 136 L 616 107 L 590 107 L 590 136 L 576 136 Z" />
+    <!-- A -->
+    <path d="M 670 64 L 686 64 L 710 136 L 694 136 L 688 118 L 668 118 L 662 136 L 646 136 Z M 671 104 L 685 104 L 678 80 Z" />
+  </g>
+</svg>

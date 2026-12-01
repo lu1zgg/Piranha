@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/brand/banner.svg" alt="Piranha — A股超短极速盯盘工作台" width="100%">
+</p>
+
 # Piranha — A股超短极速盯盘工作台 (macOS / Windows + Linux Cloud Daemon)
 
 Piranha 是一套面向 A 股超短线交易者的双模量化盯盘工作台，由三层架构组成：

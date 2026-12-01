@@ -1,0 +1,209 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" fill="none">
+  <title>Piranha GitHub Social Preview</title>
+
+  <!-- Full-bleed dark graphite canvas -->
+  <rect x="0" y="0" width="1280" height="640" fill="#0B0D10" />
+
+  <!-- Subtle architectural terminal grid -->
+  <g stroke="#151920" stroke-width="1">
+    <line x1="0" y1="80" x2="1280" y2="80" />
+    <line x1="0" y1="160" x2="1280" y2="160" />
+    <line x1="0" y1="240" x2="1280" y2="240" />
+    <line x1="0" y1="320" x2="1280" y2="320" />
+    <line x1="0" y1="400" x2="1280" y2="400" />
+    <line x1="0" y1="480" x2="1280" y2="480" />
+    <line x1="0" y1="560" x2="1280" y2="560" />
+    <line x1="160" y1="0" x2="160" y2="640" />
+    <line x1="320" y1="0" x2="320" y2="640" />
+    <line x1="480" y1="0" x2="480" y2="640" />
+    <line x1="640" y1="0" x2="640" y2="640" />
+    <line x1="800" y1="0" x2="800" y2="640" />
+    <line x1="960" y1="0" x2="960" y2="640" />
+    <line x1="1120" y1="0" x2="1120" y2="640" />
+  </g>
+
+  <!-- Inner architectural perimeter frame & flush corner registration ticks -->
+  <rect x="28" y="28" width="1224" height="584" rx="4" stroke="#212731" stroke-width="1.5" />
+  <path d="M 28 54 L 28 28 L 54 28" stroke="#E5202E" stroke-width="2.5" />
+  <path d="M 1226 28 L 1252 28 L 1252 54" stroke="#E5202E" stroke-width="2.5" />
+  <path d="M 28 586 L 28 612 L 54 612" stroke="#8B0A14" stroke-width="2.5" />
+  <path d="M 1226 612 L 1252 612 L 1252 586" stroke="#8B0A14" stroke-width="2.5" />
+
+  <!-- Subtle rising A-share K-line silhouette cleanly tucked in the lower-right zone -->
+  <g opacity="0.24">
+    <line x1="880" y1="528" x2="880" y2="576" stroke="#8B0A14" stroke-width="2" />
+    <rect x="870" y="542" width="20" height="24" rx="1" fill="#8B0A14" />
+
+    <line x1="924" y1="504" x2="924" y2="562" stroke="#8B0A14" stroke-width="2" />
+    <rect x="914" y="516" width="20" height="32" rx="1" fill="#8B0A14" />
+
+    <line x1="968" y1="482" x2="968" y2="540" stroke="#E5202E" stroke-width="2" />
+    <rect x="958" y="494" width="20" height="30" rx="1" fill="#E5202E" />
+
+    <line x1="1012" y1="488" x2="1012" y2="530" stroke="#8B0A14" stroke-width="2" />
+    <rect x="1002" y="498" width="20" height="20" rx="1" fill="#8B0A14" />
+
+    <line x1="1056" y1="436" x2="1056" y2="508" stroke="#E5202E" stroke-width="2" />
+    <rect x="1046" y="448" width="20" height="42" rx="1" fill="#E5202E" />
+
+    <line x1="1100" y1="396" x2="1100" y2="472" stroke="#E5202E" stroke-width="2" />
+    <rect x="1090" y="410" width="20" height="40" rx="1" fill="#E5202E" />
+
+    <line x1="1144" y1="352" x2="1144" y2="430" stroke="#FF4D5A" stroke-width="2" />
+    <rect x="1134" y="364" width="20" height="44" rx="1" fill="#FF4D5A" />
+
+    <line x1="1188" y1="302" x2="1188" y2="388" stroke="#FF4D5A" stroke-width="2" />
+    <rect x="1178" y="314" width="20" height="50" rx="1" fill="#FF4D5A" />
+  </g>
+  <polyline
+    points="836,574 880,548 924,522 968,498 1012,506 1056,452 1100,414 1144,368 1188,318 1226,286"
+    stroke="#E5202E"
+    stroke-opacity="0.45"
+    stroke-width="2.2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <circle cx="1144" cy="368" r="4" fill="#FF4D5A" opacity="0.7" />
+  <circle cx="1188" cy="318" r="4.5" fill="#FF4D5A" opacity="0.85" />
+
+  <!-- Top Status Bar inside safe zone -->
+  <g transform="translate(88, 76)">
+    <rect x="0" y="0" width="10" height="10" rx="1.5" fill="#E5202E" />
+    <text
+      x="22"
+      y="10"
+      fill="#8C97A8"
+      font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace"
+      font-size="14"
+      font-weight="600"
+      letter-spacing="2.4"
+    >PIRANHA WORKSTATION  ·  A-SHARE REAL-TIME ENGINE</text>
+  </g>
+
+  <!-- Main Center-Left Composition -->
+  <!-- Piranha Mark -->
+  <g transform="translate(82, 162) scale(0.60)">
+    <path
+      fill="#E5202E"
+      fill-rule="evenodd"
+      d="M 104 256
+         L 40 160
+         L 144 220
+         L 176 184
+         L 208 88
+         L 252 148
+         L 332 144
+         L 446 204
+         L 424 242
+         L 400 212
+         L 374 248
+         L 352 222
+         L 296 266
+         L 248 242
+         L 230 216
+         L 144 252
+         Z
+         M 304 186
+         L 356 174
+         L 340 194
+         L 310 198
+         Z"
+    />
+    <path
+      fill="#8B0A14"
+      d="M 104 256
+         L 144 252
+         L 230 216
+         L 248 242
+         L 296 266
+         L 374 286
+         L 400 250
+         L 424 280
+         L 464 234
+         L 444 312
+         L 364 364
+         L 256 370
+         L 196 426
+         L 188 352
+         L 144 286
+         L 40 352
+         Z"
+    />
+    <path
+      fill="#FF4D5A"
+      d="M 176 184
+         L 208 88
+         L 252 148
+         L 332 144
+         L 446 204
+         L 328 158
+         L 242 166
+         Z"
+    />
+    <path
+      fill="#FF4D5A"
+      d="M 40 160
+         L 144 220
+         L 134 234
+         L 66 188
+         Z"
+    />
+  </g>
+
+  <!-- Vertical divider -->
+  <line x1="418" y1="172" x2="418" y2="468" stroke="#212731" stroke-width="2" />
+  <rect x="416.5" y="198" width="3" height="44" fill="#E5202E" />
+
+  <!-- Custom geometric vector wordmark: PIRANHA -->
+  <g transform="translate(152, 134) scale(1.26)" fill="#E6EBF2" fill-rule="evenodd">
+    <!-- P -->
+    <path d="M 248 64 L 290 64 L 302 76 L 302 98 L 290 110 L 262 110 L 262 136 L 248 136 Z M 262 78 L 284 78 L 288 82 L 288 92 L 284 96 L 262 96 Z" />
+    <!-- I -->
+    <path d="M 320 64 L 334 64 L 334 136 L 320 136 Z" />
+    <!-- R -->
+    <path d="M 352 64 L 394 64 L 406 76 L 406 96 L 394 108 L 388 108 L 408 136 L 391 136 L 372 108 L 366 108 L 366 136 L 352 136 Z M 366 78 L 388 78 L 392 82 L 392 90 L 388 94 L 366 94 Z" />
+    <!-- A -->
+    <path d="M 446 64 L 462 64 L 486 136 L 470 136 L 464 118 L 444 118 L 438 136 L 422 136 Z M 447 104 L 461 104 L 454 80 Z" />
+    <!-- N -->
+    <path d="M 502 64 L 518 64 L 544 108 L 544 64 L 558 64 L 558 136 L 542 136 L 516 92 L 516 136 L 502 136 Z" />
+    <!-- H -->
+    <path d="M 576 64 L 590 64 L 590 93 L 616 93 L 616 64 L 630 64 L 630 136 L 616 136 L 616 107 L 590 107 L 590 136 L 576 136 Z" />
+    <!-- A -->
+    <path d="M 670 64 L 686 64 L 710 136 L 694 136 L 688 118 L 668 118 L 662 136 L 646 136 Z M 671 104 L 685 104 L 678 80 Z" />
+  </g>
+
+  <!-- Bilingual Product Tagline -->
+  <text
+    x="466"
+    y="358"
+    fill="#E6EBF2"
+    font-family="'PingFang SC', 'Microsoft YaHei UI', -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', sans-serif"
+    font-size="27"
+    font-weight="600"
+    letter-spacing="0.4"
+  >A股超短线极速盯盘工作台</text>
+  <text
+    x="466"
+    y="394"
+    fill="#8C97A8"
+    font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', Arial, sans-serif"
+    font-size="20"
+    font-weight="500"
+    letter-spacing="0.4"
+  >Millisecond A-Share Ultra-Short Workstation</text>
+
+  <!-- Spec Pills -->
+  <g transform="translate(466, 428)">
+    <rect x="0" y="0" width="144" height="34" rx="5" fill="#101318" stroke="#212731" stroke-width="1.2" />
+    <circle cx="16" cy="17" r="3.5" fill="#E5202E" />
+    <text x="28" y="22" fill="#E6EBF2" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, monospace" font-size="13" font-weight="600">Rust + Tauri</text>
+
+    <rect x="158" y="0" width="182" height="34" rx="5" fill="#101318" stroke="#212731" stroke-width="1.2" />
+    <circle cx="174" cy="17" r="3.5" fill="#FF4D5A" />
+    <text x="186" y="22" fill="#E6EBF2" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, monospace" font-size="13" font-weight="600">Sub-ms Tick Feed</text>
+
+    <rect x="354" y="0" width="188" height="34" rx="5" fill="#101318" stroke="#212731" stroke-width="1.2" />
+    <circle cx="370" cy="17" r="3.5" fill="#8C97A8" />
+    <text x="382" y="22" fill="#8C97A8" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, monospace" font-size="13" font-weight="500">macOS · Win · Linux</text>
+  </g>
+</svg>

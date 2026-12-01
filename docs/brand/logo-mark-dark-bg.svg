@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <title>Piranha App Icon (Dark Background)</title>
+  <!-- App icon base plate matching #0B0D10 canvas with crisp hairline framing -->
+  <rect x="4" y="4" width="504" height="504" rx="112" fill="#0B0D10" stroke="#212731" stroke-width="2" />
+  <!-- Identical Piranha mark centered with bold app-icon scale -->
+  <g transform="translate(36, 36) scale(0.859375)">
+    <path
+      fill="#E5202E"
+      fill-rule="evenodd"
+      d="M 104 256
+         L 40 160
+         L 144 220
+         L 176 184
+         L 208 88
+         L 252 148
+         L 332 144
+         L 446 204
+         L 424 242
+         L 400 212
+         L 374 248
+         L 352 222
+         L 296 266
+         L 248 242
+         L 230 216
+         L 144 252
+         Z
+         M 304 186
+         L 356 174
+         L 340 194
+         L 310 198
+         Z"
+    />
+    <path
+      fill="#8B0A14"
+      d="M 104 256
+         L 144 252
+         L 230 216
+         L 248 242
+         L 296 266
+         L 374 286
+         L 400 250
+         L 424 280
+         L 464 234
+         L 444 312
+         L 364 364
+         L 256 370
+         L 196 426
+         L 188 352
+         L 144 286
+         L 40 352
+         Z"
+    />
+    <path
+      fill="#FF4D5A"
+      d="M 176 184
+         L 208 88
+         L 252 148
+         L 332 144
+         L 446 204
+         L 328 158
+         L 242 166
+         Z"
+    />
+    <path
+      fill="#FF4D5A"
+      d="M 40 160
+         L 144 220
+         L 134 234
+         L 66 188
+         Z"
+    />
+  </g>
+</svg>
