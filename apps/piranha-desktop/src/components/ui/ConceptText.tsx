@@ -8,6 +8,8 @@ export interface ConceptTextProps {
   onSelectTag?: (tagName: string) => void;
   emptyText?: string;
   showPct?: boolean;
+  /** Decimals for the inline change %; the tooltip always shows 2. */
+  pctDigits?: number;
   className?: string;
 }
 
@@ -27,6 +29,7 @@ export function ConceptText({
   onSelectTag,
   emptyText = '--',
   showPct = true,
+  pctDigits = 2,
   className = '',
 }: ConceptTextProps) {
   const setActiveTagFilter = useWorkstationStore((s) => s.setActiveTagFilter);
@@ -77,7 +80,7 @@ export function ConceptText({
               <>
                 {' '}
                 <span className={`mono-num ${pctColorClass(concept.change_pct)}`}>
-                  {formatSignedPct(concept.change_pct, 2)}
+                  {formatSignedPct(concept.change_pct, pctDigits)}
                 </span>
               </>
             )}

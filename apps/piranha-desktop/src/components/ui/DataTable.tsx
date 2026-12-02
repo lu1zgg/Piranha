@@ -52,7 +52,9 @@ interface SortState {
 }
 
 function formatTrack(width: number | string): string {
-  return typeof width === 'number' ? `${width}px` : width;
+  if (typeof width === 'number') return `${width}px`;
+  // Bare `Nfr` tracks default to `minmax(auto, Nfr)`, which lets one long cell starve its neighbours.
+  return /^\d*\.?\d+fr$/.test(width.trim()) ? `minmax(0,${width.trim()})` : width;
 }
 
 function alignClass(align: ColumnAlign = 'left'): string {
@@ -232,7 +234,7 @@ export function DataTable<T>({
       <div
         role="row"
         style={{ gridTemplateColumns }}
-        className="sticky top-0 z-10 grid items-center h-[24px] bg-[var(--bg-header)] border-b border-[var(--line)] px-2 gap-x-1.5 text-[length:var(--fs-xs)] text-[var(--text-3)] font-medium"
+        className="sticky top-0 z-10 grid items-center h-[24px] bg-[var(--bg-header)] border-b border-[var(--line)] px-2 gap-x-2 text-[length:var(--fs-xs)] text-[var(--text-3)] font-medium"
       >
         {columns.map((col) => {
           const sortable = Boolean(col.sortValue);
@@ -360,7 +362,7 @@ export function DataTable<T>({
                       setFocusedKey(key);
                       onSelect?.(row);
                     }}
-                    className={`piranha-table-row grid items-center min-h-[var(--row-h)] border-b border-[var(--line)] px-2 gap-x-1.5 text-[length:var(--fs-sm)] text-[var(--text-1)] ${
+                    className={`piranha-table-row grid items-center min-h-[var(--row-h)] border-b border-[var(--line)] px-2 gap-x-2 text-[length:var(--fs-sm)] text-[var(--text-1)] ${
                       onSelect ? 'cursor-pointer' : ''
                     } ${bgClass} ${focusClass} ${isDimmed ? 'opacity-45' : ''} ${extraRowClass}`.trim()}
                   >

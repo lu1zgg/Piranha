@@ -79,17 +79,19 @@ describe('WS-D F1 ResonanceMatrix', () => {
     }
   });
 
-  it('renders velocity table columns, window switching, grab-money emphasis, code in tooltip, and max 2 concepts', () => {
+  it('renders velocity table columns, window switching, grab-money emphasis, code + turnover in tooltip, and top-1 concept before sector', () => {
     render(<ResonanceMatrix />);
     const colVel = screen.getByTestId('col-velocity');
 
-    for (const colHeader of ['名称', '涨速', '涨幅', '抢筹额', '成交额', '板块', '概念']) {
+    for (const colHeader of ['名称', '涨速', '涨幅', '抢筹额', '概念 · 板块']) {
       expect(within(colVel).getByRole('columnheader', { name: colHeader })).toBeInTheDocument();
     }
 
     // Code moves into row title tooltip, not a visible column
     const row300414 = screen.getByTestId('velocity-row-300414');
     expect(row300414).toHaveAttribute('title', expect.stringContaining('300414'));
+    // Day turnover moved from a column into the row tooltip
+    expect(row300414).toHaveAttribute('title', expect.stringContaining('成交额'));
     expect(within(row300414).queryByText('300414')).not.toBeInTheDocument();
     expect(within(row300414).getByText('20cm')).toBeInTheDocument();
 
@@ -103,10 +105,11 @@ describe('WS-D F1 ResonanceMatrix', () => {
     // Velocity >= 2% uses --warn
     expect(within(row300414).getByText('+7.42%').className).toContain('text-[var(--warn)]');
 
-    // Max 2 concepts in velocity row (中光学 lead_concepts: 兵装重组 +6.48%, 军工信息化 +4.92%, 智能眼镜 +3.15%)
+    // Top-1 concept (most related & strongest) then the sector, in one column
+    // (中光学 lead_concepts: 兵装重组 +6.48%, 军工信息化 +4.92%, 智能眼镜 +3.15%)
     const row002189 = screen.getByTestId('velocity-row-002189');
     expect(row002189).toHaveTextContent('兵装重组');
-    expect(row002189).toHaveTextContent('军工信息化');
+    expect(row002189).not.toHaveTextContent('军工信息化');
     expect(row002189).not.toHaveTextContent('智能眼镜');
 
     // Switch velocity window to 10s -> header updates and values update
@@ -182,8 +185,7 @@ describe('WS-D F1 ResonanceMatrix', () => {
       '封流比',
       '封成比',
       '3s撤单',
-      '板块',
-      '概念',
+      '概念 · 板块',
     ]) {
       expect(within(colSeal).getByRole('columnheader', { name: colHeader })).toBeInTheDocument();
     }

@@ -10,6 +10,7 @@ import {
   formatYuan,
   lifecycleLabel,
   type ClusterEntry,
+  type ConceptTag,
   type ElasticArbitragePair,
   type SealQualityGrade,
   type SealStrengthRow,
@@ -174,6 +175,24 @@ function HotspotStrip({
   );
 }
 
+/** Concept first (most related & strongest), sector after it in muted text, one truncating line. */
+function ConceptSector({ concepts, sector }: { concepts: ConceptTag[]; sector: string }) {
+  return (
+    <span className="flex items-baseline min-w-0 gap-1 overflow-hidden whitespace-nowrap">
+      {concepts.length > 0 && (
+        <ConceptText concepts={concepts} maxItems={1} pctDigits={1} className="min-w-[4em] shrink" />
+      )}
+      {sector && (
+        <span className="text-[var(--text-2)] truncate min-w-0 shrink-[100]" title={sector}>
+          {concepts.length > 0 && <span className="text-[var(--text-3)]">· </span>}
+          {sector}
+        </span>
+      )}
+      {concepts.length === 0 && !sector && <span className="text-[var(--text-3)]">--</span>}
+    </span>
+  );
+}
+
 export function ResonanceMatrix() {
   const frame = useWorkstationStore((s) => s.frame);
   const filterNoise = useWorkstationStore((s) => s.filterNoise);
@@ -257,7 +276,7 @@ export function ResonanceMatrix() {
       {
         key: 'name',
         header: '名称',
-        width: '1.75fr',
+        width: 'minmax(86px,0.9fr)',
         align: 'left',
         sortValue: (r) => r.name,
         render: (r) => (
@@ -272,7 +291,7 @@ export function ResonanceMatrix() {
       {
         key: 'velocity',
         header: '涨速',
-        width: 54,
+        width: 52,
         align: 'right',
         sortValue: (r) => getVelocityByWindow(r, velocityWindow),
         render: (r) => {
@@ -309,7 +328,7 @@ export function ResonanceMatrix() {
       {
         key: 'window_amount',
         header: '抢筹额',
-        width: 58,
+        width: 54,
         align: 'right',
         sortValue: (r) => r.window_amount_yuan,
         render: (r) => (
@@ -327,38 +346,12 @@ export function ResonanceMatrix() {
         ),
       },
       {
-        key: 'turnover',
-        header: '成交额',
-        width: 56,
-        align: 'right',
-        sortValue: (r) => r.turnover_yuan,
-        render: (r) => (
-          <span className="mono-num text-[var(--text-3)]">
-            {formatYuan(r.turnover_yuan)}
-          </span>
-        ),
-      },
-      {
-        key: 'industry',
-        header: '板块',
-        width: '0.8fr',
+        key: 'concept_sector',
+        header: '概念 · 板块',
+        width: 'minmax(0,1fr)',
         align: 'left',
-        sortValue: (r) => r.industry_l3,
-        render: (r) => (
-          <span
-            className="text-[var(--text-2)] truncate"
-            title={r.industry_l3 || undefined}
-          >
-            {r.industry_l3 || '--'}
-          </span>
-        ),
-      },
-      {
-        key: 'concepts',
-        header: '概念',
-        width: '1.45fr',
-        align: 'left',
-        render: (r) => <ConceptText concepts={r.lead_concepts} maxItems={2} />,
+        sortValue: (r) => r.lead_concepts[0]?.name ?? r.industry_l3,
+        render: (r) => <ConceptSector concepts={r.lead_concepts} sector={r.industry_l3} />,
       },
     ],
     [velocityWindow, newlyEnteredVelocityCodes],
@@ -369,7 +362,7 @@ export function ResonanceMatrix() {
       {
         key: 'name',
         header: '名称',
-        width: '1.8fr',
+        width: 'minmax(86px,0.9fr)',
         align: 'left',
         sortValue: (r) => r.name,
         render: (r) => (
@@ -392,7 +385,7 @@ export function ResonanceMatrix() {
       {
         key: 'seal_amount',
         header: '封单',
-        width: 54,
+        width: 50,
         align: 'right',
         sortValue: (r) => r.seal_amount_yuan,
         render: (r) => (
@@ -407,7 +400,7 @@ export function ResonanceMatrix() {
       {
         key: 'seal_float_ratio',
         header: '封流比',
-        width: 42,
+        width: 38,
         align: 'right',
         sortValue: (r) => r.seal_float_ratio_pct,
         render: (r) => (
@@ -419,7 +412,7 @@ export function ResonanceMatrix() {
       {
         key: 'seal_turnover_ratio',
         header: '封成比',
-        width: 42,
+        width: 40,
         align: 'right',
         sortValue: (r) => r.seal_turnover_ratio,
         render: (r) => (
@@ -431,7 +424,7 @@ export function ResonanceMatrix() {
       {
         key: 'withdraw_3s',
         header: '3s撤单',
-        width: 48,
+        width: 44,
         align: 'right',
         sortValue: (r) => r.withdraw_3s_pct,
         render: (r) => {
@@ -450,26 +443,12 @@ export function ResonanceMatrix() {
         },
       },
       {
-        key: 'industry',
-        header: '板块',
-        width: '0.75fr',
+        key: 'concept_sector',
+        header: '概念 · 板块',
+        width: 'minmax(0,1fr)',
         align: 'left',
-        sortValue: (r) => r.industry_l3,
-        render: (r) => (
-          <span
-            className="text-[var(--text-2)] truncate"
-            title={r.industry_l3 || undefined}
-          >
-            {r.industry_l3 || '--'}
-          </span>
-        ),
-      },
-      {
-        key: 'concepts',
-        header: '概念',
-        width: '1.25fr',
-        align: 'left',
-        render: (r) => <ConceptText concepts={r.lead_concepts} maxItems={1} />,
+        sortValue: (r) => r.lead_concepts[0]?.name ?? r.industry_l3,
+        render: (r) => <ConceptSector concepts={r.lead_concepts} sector={r.industry_l3} />,
       },
     ],
     [],
@@ -521,21 +500,6 @@ export function ResonanceMatrix() {
         ),
       },
       {
-        key: 'dragon_chg',
-        header: '龙头涨幅',
-        width: 54,
-        align: 'right',
-        sortValue: (e) => e.dragon_change_pct,
-        render: (e) => (
-          <FlashCell
-            value={e.dragon_change_pct}
-            className={pctTextColor(e.dragon_change_pct)}
-          >
-            {formatSignedPct(e.dragon_change_pct, 2)}
-          </FlashCell>
-        ),
-      },
-      {
         key: 'status',
         header: '状态',
         width: 30,
@@ -553,54 +517,6 @@ export function ResonanceMatrix() {
 
   const elasticColumns = useMemo<Column<ElasticArbitragePair>[]>(
     () => [
-      {
-        key: 'theme',
-        header: '主线',
-        width: '0.95fr',
-        align: 'left',
-        sortValue: (p) => p.theme_name,
-        render: (p) => (
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              toggleTagFilter(p.theme_name);
-            }}
-            title={`筛选主线 ${p.theme_name}`}
-            className={`bg-transparent border-0 p-0 m-0 truncate text-left cursor-pointer hover:underline ${
-              activeTagFilter === p.theme_name
-                ? 'text-[var(--focus)] font-semibold'
-                : 'text-[var(--text-2)] hover:text-[var(--text-1)]'
-            }`}
-          >
-            {p.theme_name}
-          </button>
-        ),
-      },
-      {
-        key: 'main_dragon',
-        header: '10cm龙头',
-        width: '1fr',
-        align: 'left',
-        sortValue: (p) => p.main_dragon_name,
-        render: (p) => (
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              void selectStock(p.main_dragon_code);
-            }}
-            title={`${p.main_dragon_name} (${p.main_dragon_code})`}
-            className={`bg-transparent border-0 p-0 m-0 truncate text-left cursor-pointer hover:underline ${
-              selectedStockCode === p.main_dragon_code
-                ? 'text-[var(--focus)] font-semibold'
-                : 'text-[var(--text-2)] hover:text-[var(--text-1)]'
-            }`}
-          >
-            {p.main_dragon_name}
-          </button>
-        ),
-      },
       {
         key: 'elastic_dragon',
         header: '20cm弹性',
@@ -641,22 +557,27 @@ export function ResonanceMatrix() {
         ),
       },
       {
-        key: 'elastic_vel',
-        header: '1分涨速',
-        width: 50,
-        align: 'right',
-        sortValue: (p) => p.elastic_velocity_1m_pct,
+        key: 'main_dragon',
+        header: '对标10cm',
+        width: '1fr',
+        align: 'left',
+        sortValue: (p) => p.main_dragon_name,
         render: (p) => (
-          <FlashCell
-            value={p.elastic_velocity_1m_pct}
-            className={
-              p.elastic_velocity_1m_pct >= 2
-                ? 'text-[var(--warn)] font-medium'
-                : pctTextColor(p.elastic_velocity_1m_pct)
-            }
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              void selectStock(p.main_dragon_code);
+            }}
+            title={`${p.main_dragon_name} (${p.main_dragon_code})`}
+            className={`bg-transparent border-0 p-0 m-0 truncate text-left cursor-pointer hover:underline ${
+              selectedStockCode === p.main_dragon_code
+                ? 'text-[var(--focus)] font-semibold'
+                : 'text-[var(--text-2)] hover:text-[var(--text-1)]'
+            }`}
           >
-            {formatSignedPct(p.elastic_velocity_1m_pct, 2)}
-          </FlashCell>
+            {p.main_dragon_name}
+          </button>
         ),
       },
     ],
@@ -682,7 +603,7 @@ export function ResonanceMatrix() {
 
   return (
     <div
-      className="flex-1 min-w-0 grid grid-cols-1 lg:grid-cols-[minmax(0,34fr)_minmax(0,30fr)_minmax(0,20fr)] bg-[var(--bg-pane)] h-full overflow-hidden"
+      className="flex-1 min-w-0 grid grid-cols-1 lg:grid-cols-[minmax(0,40fr)_minmax(0,40fr)_minmax(0,20fr)] bg-[var(--bg-pane)] h-full overflow-hidden"
       data-testid="resonance-matrix"
     >
       {/* Column 1 (34%): 涨速榜 */}
@@ -734,7 +655,7 @@ export function ResonanceMatrix() {
             })
           }
           rowTitle={(r) =>
-            `${r.name} (${r.code}) · 现价 ${formatPriceCents(r.last_cents)} · ${r.industry_l3}${
+            `${r.name} (${r.code}) · 现价 ${formatPriceCents(r.last_cents)} · 成交额 ${formatYuan(r.turnover_yuan)} · ${r.industry_l3}${
               r.highlight_reasons.length > 0
                 ? ` · ${r.highlight_reasons.join(' + ')}`
                 : ''
@@ -856,7 +777,7 @@ export function ResonanceMatrix() {
               })
             }
             rowTitle={(p) =>
-              `${p.theme_name} (${p.main_board_sealed_count}板) · ${p.main_dragon_name} -> ${p.elastic_dragon_name} (${boardShortLabel(p.elastic_board)})`
+              `主线 ${p.theme_name} (${p.main_board_sealed_count}板) · ${p.main_dragon_name} -> ${p.elastic_dragon_name} (${boardShortLabel(p.elastic_board)}) · 1分涨速 ${formatSignedPct(p.elastic_velocity_1m_pct, 2)}`
             }
             testIdPrefix="elastic-pair-row"
             gridTestId="elastic-pairs-table"
