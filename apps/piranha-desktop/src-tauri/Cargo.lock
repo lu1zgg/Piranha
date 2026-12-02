@@ -2740,7 +2740,7 @@ checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
 
 [[package]]
 name = "piranha-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -2760,7 +2760,7 @@ dependencies = [
 
 [[package]]
 name = "piranha-desktop"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "keyring",
  "piranha-core",
@@ -2777,7 +2777,7 @@ dependencies = [
 
 [[package]]
 name = "piranha-proto"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "chacha20poly1305",
  "ed25519-dalek",
@@ -2792,7 +2792,7 @@ dependencies = [
 
 [[package]]
 name = "piranha-server"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "chrono",
