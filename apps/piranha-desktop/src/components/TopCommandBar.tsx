@@ -1,12 +1,3 @@
-import {
-  Activity,
-  Cloud,
-  Cpu,
-  Radar,
-  Server,
-  ShieldAlert,
-  TrendingUp,
-} from 'lucide-react';
 import { useWorkstationStore } from '../stores/useWorkstationStore';
 import {
   cyclePhaseLabel,
@@ -16,48 +7,88 @@ import {
   type WorkstationTab,
 } from '../types/piranha';
 
-function phaseBadgeClasses(phase: MarketCyclePhase): string {
+function phaseTextClass(phase: MarketCyclePhase): string {
   switch (phase) {
     case 'Climax':
     case 'Fermentation':
-      return 'bg-[#EE3F4D]/15 text-[#EE3F4D] border-[#EE3F4D]/40';
+      return 'text-[var(--up)]';
     case 'Trial':
-      return 'bg-[#F59E0B]/15 text-[#F59E0B] border-[#F59E0B]/40';
+      return 'text-[var(--warn)]';
     case 'IcePoint':
     case 'Retreat':
-      return 'bg-[#18A058]/15 text-[#18A058] border-[#18A058]/40';
+      return 'text-[var(--down)]';
   }
 }
 
-function renderSourceStatus(badge: EngineSourceBadge | undefined) {
+function renderSourceStatus(
+  badge: EngineSourceBadge | undefined,
+  lastError: string | null | undefined,
+) {
   if (!badge) {
     return {
-      label: '初始化引擎',
-      toneClass: 'text-[#8C97A8] border-[#2D3644] bg-[#101318]',
-      icon: Cpu,
+      label: '引擎初始化',
+      dotClass: 'bg-[var(--text-3)]',
+      textClass: 'text-[var(--text-3)]',
     };
   }
   if (badge === 'LocalStandalone') {
+    if (lastError) {
+      return {
+        label: '连接断开',
+        dotClass: 'bg-[var(--up)]',
+        textClass: 'text-[var(--up)]',
+      };
+    }
     return {
-      label: '本机独立模式',
-      toneClass: 'text-[#38BDF8] border-[#38BDF8]/40 bg-[#38BDF8]/10',
-      icon: Cpu,
+      label: '本机独立',
+      dotClass: 'bg-[var(--text-2)]',
+      textClass: 'text-[var(--text-2)]',
     };
   }
   if ('CloudConnected' in badge) {
     const { latency_ms, node_name } = badge.CloudConnected;
     return {
-      label: `云端 ${node_name} ${latency_ms}ms`,
-      toneClass: 'text-[#18A058] border-[#18A058]/40 bg-[#18A058]/10',
-      icon: Cloud,
+      label: `云端·${node_name} ${latency_ms}ms`,
+      dotClass: 'bg-[var(--down)]',
+      textClass: 'text-[var(--text-2)]',
     };
   }
   return {
-    label: '本机兜底容灾',
-    toneClass: 'text-[#F59E0B] border-[#F59E0B]/40 bg-[#F59E0B]/10',
-    icon: ShieldAlert,
+    label: '本机容灾',
+    dotClass: 'bg-[var(--warn)]',
+    textClass: 'text-[var(--warn)]',
   };
 }
+
+function PiranhaMark() {
+  return (
+    <svg
+      viewBox="0 0 512 512"
+      className="w-[16px] h-[16px] shrink-0"
+      aria-hidden="true"
+    >
+      <path
+        fill="#E5202E"
+        fillRule="evenodd"
+        d="M 104 256 L 40 160 L 144 220 L 176 184 L 208 88 L 252 148 L 332 144 L 446 204 L 424 242 L 400 212 L 374 248 L 352 222 L 296 266 L 248 242 L 230 216 L 144 252 Z M 304 186 L 356 174 L 340 194 L 310 198 Z"
+      />
+      <path
+        fill="#8B0A14"
+        d="M 104 256 L 144 252 L 230 216 L 248 242 L 296 266 L 374 286 L 400 250 L 424 280 L 464 234 L 444 312 L 364 364 L 256 370 L 196 426 L 188 352 L 144 286 L 40 352 Z"
+      />
+      <path
+        fill="#FF4D5A"
+        d="M 176 184 L 208 88 L 252 148 L 332 144 L 446 204 L 328 158 L 242 166 Z"
+      />
+    </svg>
+  );
+}
+
+const TABS: { id: WorkstationTab; label: string; keyHint: string }[] = [
+  { id: 'radar', label: '盘中雷达', keyHint: 'F1' },
+  { id: 'ladder_reg', label: '天梯·竞价·监管', keyHint: 'F2' },
+  { id: 'admin', label: '云端控台', keyHint: 'F4' },
+];
 
 export function TopCommandBar() {
   const frame = useWorkstationStore((s) => s.frame);
@@ -68,37 +99,29 @@ export function TopCommandBar() {
 
   const sentiment = frame?.sentiment;
   const sourceBadge = connectionState?.source_badge ?? frame?.source_badge;
-  const statusInfo = renderSourceStatus(sourceBadge);
-  const StatusIcon = statusInfo.icon;
-
-  const tabs: { id: WorkstationTab; label: string; keyHint: string; icon: typeof Radar }[] = [
-    { id: 'radar', label: '盘中共振雷达', keyHint: 'F1', icon: Radar },
-    { id: 'ladder_reg', label: '监管·天梯·竞价', keyHint: 'F2', icon: ShieldAlert },
-    { id: 'admin', label: '云端管控台', keyHint: 'F4', icon: Server },
-  ];
+  const statusInfo = renderSourceStatus(sourceBadge, connectionState?.last_error);
 
   return (
     <header
-      className="h-[38px] shrink-0 bg-[#151920] hairline-b px-2.5 flex items-center justify-between gap-3 select-none"
+      className="h-[36px] shrink-0 bg-[var(--bg-header)] hairline-b px-2.5 flex items-center justify-between gap-3 select-none"
       data-testid="top-command-bar"
     >
-      {/* Left: Brand mark & primary navigation */}
-      <div className="flex items-center gap-3 min-w-0">
-        <div className="flex items-center gap-1.5 shrink-0 pr-2 hairline-r">
-          <Activity className="w-4 h-4 text-[#EE3F4D]" strokeWidth={1.75} />
-          <span className="text-[13px] font-semibold tracking-[0.08em] text-[#E6EBF2]">
+      {/* Left: Brand mark & primary underline navigation */}
+      <div className="flex items-center gap-3 min-w-0 h-full">
+        <div className="flex items-center gap-1.5 shrink-0 pr-2.5 hairline-r h-[20px]">
+          <PiranhaMark />
+          <span className="text-[length:var(--fs-md)] font-semibold tracking-[0.08em] text-[var(--text-1)]">
             PIRANHA
           </span>
           {replayActive && (
-            <span className="px-1.5 py-0.5 text-[10px] font-medium rounded-[4px] bg-[#F59E0B]/15 text-[#F59E0B] border border-[#F59E0B]/40 mono-num">
+            <span className="ml-1 text-[length:var(--fs-xs)] font-semibold text-[var(--warn)] mono-num">
               REPLAY
             </span>
           )}
         </div>
 
-        <nav className="flex items-center gap-1" aria-label="主工作区导航">
-          {tabs.map((tab) => {
-            const Icon = tab.icon;
+        <nav className="flex items-center gap-1 h-full" aria-label="主工作区导航">
+          {TABS.map((tab) => {
             const active = activeTab === tab.id;
             return (
               <button
@@ -107,15 +130,14 @@ export function TopCommandBar() {
                 onClick={() => setActiveTab(tab.id)}
                 data-testid={`nav-tab-${tab.id}`}
                 aria-pressed={active}
-                className={`h-[26px] px-2.5 rounded-[4px] border text-[12px] font-medium flex items-center gap-1.5 cursor-pointer transition-colors ${
+                className={`h-full px-2 text-[length:var(--fs-sm)] font-medium flex items-center gap-1.5 cursor-pointer border-b-2 transition-colors whitespace-nowrap ${
                   active
-                    ? 'bg-[#1F2735] border-[#38BDF8]/55 text-[#E6EBF2]'
-                    : 'bg-transparent border-transparent text-[#8C97A8] hover:bg-[#1B212B] hover:text-[#E6EBF2]'
+                    ? 'border-[var(--focus)] text-[var(--text-1)]'
+                    : 'border-transparent text-[var(--text-2)] hover:text-[var(--text-1)]'
                 }`}
               >
-                <Icon className="w-3.5 h-3.5" strokeWidth={1.5} />
                 <span>{tab.label}</span>
-                <span className="mono-num text-[10px] px-1 py-0.2 rounded-[3px] bg-[#0B0D10] text-[#8C97A8] border border-[#212731]">
+                <span className="mono-num text-[10px] px-1 leading-[14px] rounded-[2px] border border-[var(--line-strong)] text-[var(--text-3)]">
                   {tab.keyHint}
                 </span>
               </button>
@@ -124,94 +146,108 @@ export function TopCommandBar() {
         </nav>
       </div>
 
-      {/* Center: Global Market Sentiment Thermometer */}
+      {/* Center: Global Market Sentiment Strip (plain label-value pairs separated by hairlines) */}
       {sentiment && (
         <div
-          className="hidden xl:flex items-center gap-2.5 text-[11px] min-w-0 overflow-hidden"
+          className="hidden xl:flex items-center divide-x divide-[var(--line)] text-[length:var(--fs-xs)] min-w-0 overflow-hidden"
           data-testid="sentiment-thermometer"
         >
-          <span
-            className={`px-1.5 py-0.5 rounded-[4px] border font-medium ${phaseBadgeClasses(sentiment.cycle_phase)}`}
-          >
-            {cyclePhaseLabel(sentiment.cycle_phase)}
-          </span>
+          <div className="flex items-center gap-1 pr-2 shrink-0">
+            <span className="text-[var(--text-3)]">周期</span>
+            <span className={`font-medium ${phaseTextClass(sentiment.cycle_phase)}`}>
+              {cyclePhaseLabel(sentiment.cycle_phase)}
+            </span>
+          </div>
 
-          <div className="flex items-center gap-1 text-[#8C97A8]">
-            <span>量能</span>
+          <div className="flex items-center gap-1 px-2 shrink-0">
+            <span className="text-[var(--text-3)]">量能</span>
             <span
               className={`mono-num font-medium ${
-                sentiment.est_turnover_diff_pct >= 0 ? 'text-[#EE3F4D]' : 'text-[#18A058]'
+                sentiment.est_turnover_diff_pct >= 0
+                  ? 'text-[var(--up)]'
+                  : 'text-[var(--down)]'
               }`}
             >
               {formatSignedPct(sentiment.est_turnover_diff_pct, 1)}
             </span>
           </div>
 
-          <div className="flex items-center gap-1 text-[#8C97A8]">
-            <span>涨跌停</span>
-            <span className="mono-num text-[#EE3F4D] font-medium">
+          <div className="flex items-center gap-1 px-2 shrink-0">
+            <span className="text-[var(--text-3)]">涨停</span>
+            <span className="mono-num text-[var(--up)] font-medium">
               {sentiment.limit_up_count}
             </span>
-            <span className="text-[#5C6677]">/</span>
-            <span className="mono-num text-[#18A058] font-medium">
+          </div>
+
+          <div className="flex items-center gap-1 px-2 shrink-0">
+            <span className="text-[var(--text-3)]">跌停</span>
+            <span className="mono-num text-[var(--down)] font-medium">
               {sentiment.limit_down_count}
             </span>
           </div>
 
-          <div className="flex items-center gap-1 text-[#8C97A8]">
-            <span>炸板率</span>
+          <div className="flex items-center gap-1 px-2 shrink-0">
+            <span className="text-[var(--text-3)]">炸板率</span>
             <span
               className={`mono-num font-medium ${
-                sentiment.broken_rate_pct >= 30 ? 'text-[#F59E0B]' : 'text-[#E6EBF2]'
+                sentiment.broken_rate_pct >= 30
+                  ? 'text-[var(--warn)]'
+                  : 'text-[var(--text-1)]'
               }`}
             >
               {sentiment.broken_rate_pct.toFixed(1)}%
             </span>
           </div>
 
-          <div className="flex items-center gap-1 text-[#8C97A8]">
-            <span>昨涨停溢价</span>
+          <div className="flex items-center gap-1 px-2 shrink-0">
+            <span className="text-[var(--text-3)]">昨涨停溢价</span>
             <span
               className={`mono-num font-medium ${
-                sentiment.prev_zt_premium_pct >= 0 ? 'text-[#EE3F4D]' : 'text-[#18A058]'
+                sentiment.prev_zt_premium_pct >= 0
+                  ? 'text-[var(--up)]'
+                  : 'text-[var(--down)]'
               }`}
             >
               {formatSignedPct(sentiment.prev_zt_premium_pct, 2)}
             </span>
           </div>
 
-          <div className="flex items-center gap-1 text-[#8C97A8]">
-            <TrendingUp className="w-3 h-3 text-[#EE3F4D]" strokeWidth={1.5} />
-            <span>空间</span>
-            <span className="mono-num text-[#EE3F4D] font-semibold">
+          <div className="flex items-center gap-1 px-2 shrink-0">
+            <span className="text-[var(--text-3)]">空间</span>
+            <span className="mono-num text-[var(--up)] font-semibold">
               {sentiment.max_space_height}板
             </span>
-            <span className="text-[#E6EBF2] font-medium">{sentiment.space_dragon_name}</span>
+            <span className="text-[var(--text-1)] font-medium">
+              {sentiment.space_dragon_name}
+            </span>
           </div>
 
           {sentiment.defensive_seesaw_warning && (
-            <span className="px-1.5 py-0.5 rounded-[4px] border border-[#F59E0B]/45 bg-[#F59E0B]/15 text-[#F59E0B] font-medium">
-              防御跷跷板预警
-            </span>
+            <div className="pl-2 shrink-0">
+              <span className="text-[var(--warn)] font-medium">防御跷跷板</span>
+            </div>
           )}
         </div>
       )}
 
-      {/* Right: Timestamp & clickable Cloud/Local status pill */}
-      <div className="flex items-center gap-2 shrink-0">
+      {/* Right: Clock (mono) and connection status with 6px dot */}
+      <div className="flex items-center gap-2.5 shrink-0">
         {frame && (
-          <span className="mono-num text-[11px] text-[#8C97A8] hidden md:inline">
-            {frame.trading_date} {frame.time_str}
+          <span className="mono-num text-[length:var(--fs-xs)] text-[var(--text-2)] hidden md:inline">
+            {frame.time_str}
           </span>
         )}
         <button
           type="button"
           onClick={() => setActiveTab('admin')}
           data-testid="engine-status-pill"
-          title="点击进入 F4 云端管控台切换云端/本机模式"
-          className={`h-[24px] px-2 rounded-[4px] border text-[11px] font-medium flex items-center gap-1.5 cursor-pointer mono-num ${statusInfo.toneClass}`}
+          title="点击进入 F4 云端控台"
+          className={`flex items-center gap-1.5 text-[length:var(--fs-xs)] mono-num bg-transparent border-0 p-0 cursor-pointer hover:text-[var(--text-1)] whitespace-nowrap ${statusInfo.textClass}`}
         >
-          <StatusIcon className="w-3.5 h-3.5 shrink-0" strokeWidth={1.5} />
+          <span
+            aria-hidden="true"
+            className={`w-[6px] h-[6px] rounded-full shrink-0 ${statusInfo.dotClass}`}
+          />
           <span>{statusInfo.label}</span>
         </button>
       </div>
