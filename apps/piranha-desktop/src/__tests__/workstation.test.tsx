@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { resetMockBackendForTests } from '../api/tauriBridge';
 import { useWorkstationStore } from '../stores/useWorkstationStore';
@@ -81,24 +81,46 @@ describe('Piranha Workstation Frontend', () => {
     expect(await screen.findByTestId('resonance-matrix')).toBeInTheDocument();
   });
 
-  it('filters noise-word clusters (股份/股/份) while preserving signal clusters (中光/建设/缆) and filters ST stocks', async () => {
+  it('filters noise-word themes in F1 hotspot strips/themes and filters ST stocks across F1 tables', async () => {
     render(<MainWorkstation />);
     await screen.findByTestId('resonance-matrix');
 
-    // Noise filter ON by default: 股份/股/份 hidden, 中光/建设/缆 visible
-    expect(screen.queryByTestId('cluster-tag-股份')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('cluster-tag-股')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('cluster-tag-份')).not.toBeInTheDocument();
+    // Old ClusterGroup chip walls are removed in UI v2
+    expect(screen.queryByText('双字词根')).not.toBeInTheDocument();
+    expect(screen.queryByText('单字词根')).not.toBeInTheDocument();
 
-    expect(screen.getAllByTestId('cluster-tag-中光').length).toBeGreaterThan(0);
-    expect(screen.getAllByTestId('cluster-tag-建设').length).toBeGreaterThan(0);
-    expect(screen.getAllByTestId('cluster-tag-缆').length).toBeGreaterThan(0);
+    // Inject a noise concept into velocity_col.concepts to verify toggle-filter-noise on F1 strip
+    const currentFrame = useWorkstationStore.getState().frame!;
+    act(() => {
+      useWorkstationStore.setState({
+        frame: {
+          ...currentFrame,
+          velocity_col: {
+            ...currentFrame.velocity_col,
+            concepts: [
+              ...currentFrame.velocity_col.concepts,
+              {
+                dimension_key: '融资融券',
+                hit_count: 20,
+                dragon_code: '600519',
+                dragon_name: '贵州茅台',
+                dragon_change_pct: 1.2,
+                lifecycle: 'Neutral',
+                lifecycle_score: 10,
+                is_noise: true,
+              },
+            ],
+          },
+        },
+      });
+    });
 
-    // Toggle noise filter OFF -> noise clusters appear
+    // Noise filter ON by default -> 融资融券 hidden from hotspot strip
+    expect(screen.queryByTestId('cluster-tag-融资融券')).not.toBeInTheDocument();
+
+    // Toggle noise filter OFF -> noise entry appears
     fireEvent.click(screen.getByTestId('toggle-filter-noise'));
-    expect(screen.getAllByTestId('cluster-tag-股份').length).toBeGreaterThan(0);
-    expect(screen.getAllByTestId('cluster-tag-股').length).toBeGreaterThan(0);
-    expect(screen.getAllByTestId('cluster-tag-份').length).toBeGreaterThan(0);
+    expect(screen.getByTestId('cluster-tag-融资融券')).toBeInTheDocument();
 
     // ST filter ON by default -> ST康美 (600518) hidden
     expect(screen.queryByTestId('velocity-row-600518')).not.toBeInTheDocument();
@@ -116,13 +138,17 @@ describe('Piranha Workstation Frontend', () => {
 
     expect(screen.getByTestId('velocity-row-300414')).toHaveAttribute('data-tag-matched', 'true');
     expect(screen.getByTestId('seal-row-002189')).toHaveAttribute('data-tag-matched', 'true');
-    expect(screen.getByTestId('limitup-row-601606')).toHaveAttribute('data-tag-matched', 'true');
+    expect(screen.getByTestId('theme-row-兵装重组')).toHaveAttribute('data-tag-matched', 'true');
+    expect(screen.getByTestId('elastic-pair-row-兵装重组-300414')).toHaveAttribute(
+      'data-tag-matched',
+      'true',
+    );
 
     // Non-matching stock row is not matched
     expect(screen.getByTestId('seal-row-002208')).toHaveAttribute('data-tag-matched', 'false');
 
     // Click 长城军工 (601606) -> InspectorDock updates in-place with regulatory headroom, zero dialog/modal
-    fireEvent.click(screen.getByTestId('limitup-row-601606'));
+    fireEvent.click(screen.getByTestId('seal-row-601606'));
 
     await waitFor(() => {
       expect(screen.getByTestId('inspector-stock-code')).toHaveTextContent('601606');
