@@ -1,12 +1,4 @@
-import {
-  Flame,
-  Layers,
-  Lock,
-  Radio,
-  ShieldAlert,
-  Sparkles,
-  Zap,
-} from 'lucide-react';
+import { useEffect, useMemo, useRef } from 'react';
 import {
   matchesTagFilter,
   useWorkstationStore,
@@ -17,29 +9,28 @@ import {
   formatSignedPct,
   formatYuan,
   lifecycleLabel,
-  sealGradeLabel,
   type ClusterEntry,
+  type ElasticArbitragePair,
+  type SealQualityGrade,
+  type SealStrengthRow,
   type SectorLifecycleState,
   type VelocityStockRow,
   type VelocityWindowSecs,
 } from '../types/piranha';
+import {
+  BoardTag,
+  ConceptText,
+  DataTable,
+  FlashCell,
+  Grade,
+  PanelHeader,
+  type Column,
+} from './ui';
 
-function lifecycleBadgeStyle(state: SectorLifecycleState): string {
-  switch (state) {
-    case 'Dominance':
-      return 'bg-[#EE3F4D]/15 text-[#EE3F4D] border-[#EE3F4D]/40';
-    case 'Ignition':
-      return 'bg-[#F59E0B]/15 text-[#F59E0B] border-[#F59E0B]/40';
-    case 'Accumulation':
-      return 'bg-[#38BDF8]/15 text-[#38BDF8] border-[#38BDF8]/40';
-    case 'Retreat':
-      return 'bg-[#18A058]/15 text-[#18A058] border-[#18A058]/40';
-    case 'Neutral':
-      return 'bg-[#151920] text-[#8C97A8] border-[#212731]';
-  }
-}
-
-function getVelocityByWindow(row: VelocityStockRow, win: VelocityWindowSecs): number {
+function getVelocityByWindow(
+  row: VelocityStockRow,
+  win: VelocityWindowSecs,
+): number {
   switch (win) {
     case 10:
       return row.velocity_10s_pct;
@@ -52,59 +43,133 @@ function getVelocityByWindow(row: VelocityStockRow, win: VelocityWindowSecs): nu
   }
 }
 
-interface ClusterStripProps {
-  title: string;
-  entries: ClusterEntry[];
-  filterNoise: boolean;
-  activeTag: string | null;
-  onSelectTag: (tag: string) => void;
+function windowLabelText(win: VelocityWindowSecs): string {
+  switch (win) {
+    case 10:
+      return '10秒';
+    case 30:
+      return '30秒';
+    case 60:
+      return '1分钟';
+    case 180:
+      return '3分钟';
+  }
 }
 
-function ClusterGroup({
-  title,
+function gradeRank(grade: SealQualityGrade): number {
+  switch (grade) {
+    case 'GradeS':
+      return 4;
+    case 'GradeA':
+      return 3;
+    case 'GradeB':
+      return 2;
+    case 'GradeC':
+      return 1;
+  }
+}
+
+function pctTextColor(val: number): string {
+  if (val > 0) return 'text-[var(--up)]';
+  if (val < 0) return 'text-[var(--down)]';
+  return 'text-[var(--text-3)]';
+}
+
+function lifecycleTextColor(state: SectorLifecycleState): string {
+  switch (state) {
+    case 'Dominance':
+      return 'text-[var(--up)] font-medium';
+    case 'Accumulation':
+    case 'Ignition':
+      return 'text-[var(--warn)] font-medium';
+    case 'Retreat':
+      return 'text-[var(--down)] font-medium';
+    case 'Neutral':
+      return 'text-[var(--text-3)]';
+  }
+}
+
+function mergeClusterEntries(
+  primary: ClusterEntry[],
+  secondary: ClusterEntry[],
+  filterNoise: boolean,
+): ClusterEntry[] {
+  const map = new Map<string, ClusterEntry>();
+  for (const entry of [...primary, ...secondary]) {
+    const existing = map.get(entry.dimension_key);
+    if (
+      !existing ||
+      entry.hit_count > existing.hit_count ||
+      (entry.hit_count === existing.hit_count &&
+        entry.lifecycle_score > existing.lifecycle_score)
+    ) {
+      map.set(entry.dimension_key, entry);
+    }
+  }
+  const merged = Array.from(map.values()).filter(
+    (entry) => !(filterNoise && entry.is_noise),
+  );
+  merged.sort((a, b) => {
+    if (b.hit_count !== a.hit_count) return b.hit_count - a.hit_count;
+    if (b.lifecycle_score !== a.lifecycle_score) {
+      return b.lifecycle_score - a.lifecycle_score;
+    }
+    return a.dimension_key.localeCompare(b.dimension_key, 'zh-Hans-CN');
+  });
+  return merged;
+}
+
+interface HotspotStripProps {
+  entries: ClusterEntry[];
+  activeTag: string | null;
+  onSelectTag: (tag: string) => void;
+  testId: string;
+}
+
+function HotspotStrip({
   entries,
-  filterNoise,
   activeTag,
   onSelectTag,
-}: ClusterStripProps) {
-  const visible = filterNoise ? entries.filter((e) => !e.is_noise) : entries;
-  if (visible.length === 0) return null;
+  testId,
+}: HotspotStripProps) {
+  if (entries.length === 0) return null;
 
   return (
-    <div className="px-2 py-1.5 hairline-b bg-[#0B0D10]/50">
-      <div className="text-[10px] uppercase tracking-wider text-[#5C6677] mb-1 font-medium">
-        {title}
-      </div>
-      <div className="flex flex-wrap gap-1">
-        {visible.map((entry) => {
-          const isActive = activeTag === entry.dimension_key;
-          return (
+    <div
+      data-testid={testId}
+      className="h-[24px] shrink-0 bg-[var(--bg-pane)] border-b border-[var(--line)] px-2 flex items-center whitespace-nowrap overflow-x-auto piranha-scroll-x text-[length:var(--fs-xs)] select-none"
+    >
+      {entries.map((entry, idx) => {
+        const isActive = activeTag === entry.dimension_key;
+        return (
+          <span key={entry.dimension_key} className="inline-flex items-center shrink-0">
+            {idx > 0 && (
+              <span className="text-[var(--text-3)] mx-1.5" aria-hidden="true">
+                ·
+              </span>
+            )}
             <button
-              key={`${title}-${entry.dimension_key}`}
               type="button"
               onClick={() => onSelectTag(entry.dimension_key)}
               data-testid={`cluster-tag-${entry.dimension_key}`}
-              className={`px-1.5 py-0.5 rounded-[4px] border text-[11px] flex items-center gap-1 cursor-pointer transition-colors ${
+              data-active={isActive ? 'true' : 'false'}
+              title={`${entry.dimension_key} · ${entry.hit_count}只 · 龙头 ${entry.dragon_name} (${formatSignedPct(entry.dragon_change_pct, 2)})`}
+              className={`bg-transparent border-0 p-0 m-0 inline-flex items-baseline gap-1 cursor-pointer transition-colors hover:underline focus-visible:outline focus-visible:outline-1 focus-visible:outline-[var(--focus)] ${
                 isActive
-                  ? 'bg-[#1F2735] border-[#38BDF8] text-[#E6EBF2]'
+                  ? 'text-[var(--focus)] font-semibold'
                   : entry.is_noise
-                    ? 'bg-[#101318] border-[#212731] text-[#5C6677] hover:text-[#8C97A8]'
-                    : 'bg-[#151920] border-[#212731] text-[#E6EBF2] hover:bg-[#1B212B] hover:border-[#2D3644]'
+                    ? 'text-[var(--text-3)] hover:text-[var(--text-2)]'
+                    : 'text-[var(--text-2)] hover:text-[var(--text-1)]'
               }`}
             >
-              <span className="font-medium">{entry.dimension_key}</span>
-              <span className="mono-num text-[#38BDF8]">{entry.hit_count}</span>
-              <span className="text-[#5C6677]">=</span>
-              <span className="text-[#8C97A8]">{entry.dragon_name}</span>
-              <span
-                className={`px-1 py-0 rounded-[3px] border text-[10px] ${lifecycleBadgeStyle(entry.lifecycle)}`}
-              >
-                {lifecycleLabel(entry.lifecycle)}
+              <span>{entry.dimension_key}</span>
+              <span className="mono-num text-[var(--text-3)]">
+                {entry.hit_count}
               </span>
             </button>
-          );
-        })}
-      </div>
+          </span>
+        );
+      })}
     </div>
   );
 }
@@ -119,498 +184,685 @@ export function ResonanceMatrix() {
   const selectedStockCode = useWorkstationStore((s) => s.selectedStockCode);
   const selectStock = useWorkstationStore((s) => s.selectStock);
 
+  // Track previously seen velocity codes so newly entering rows flash once between frames.
+  const prevVelocityCodesRef = useRef<Set<string> | null>(null);
+  const newlyEnteredVelocityCodes = useMemo(() => {
+    const prev = prevVelocityCodesRef.current;
+    const set = new Set<string>();
+    if (!frame || prev === null) return set;
+    for (const row of frame.velocity_stocks) {
+      if (!prev.has(row.code)) {
+        set.add(row.code);
+      }
+    }
+    return set;
+  }, [frame]);
+
+  useEffect(() => {
+    if (!frame) return;
+    prevVelocityCodesRef.current = new Set(
+      frame.velocity_stocks.map((r) => r.code),
+    );
+  }, [frame]);
+
+  const velocityHotspots = useMemo(() => {
+    if (!frame) return [];
+    return mergeClusterEntries(
+      frame.velocity_col.concepts,
+      frame.velocity_col.dark_themes_plus,
+      filterNoise,
+    ).slice(0, 8);
+  }, [frame, filterNoise]);
+
+  const sealHotspots = useMemo(() => {
+    if (!frame) return [];
+    return mergeClusterEntries(
+      frame.seal_col.concepts,
+      frame.seal_col.industries_l3,
+      filterNoise,
+    ).slice(0, 8);
+  }, [frame, filterNoise]);
+
+  const velocityRows = useMemo(() => {
+    if (!frame) return [];
+    return frame.velocity_stocks
+      .filter((s) => !(filterSt && s.is_st))
+      .sort(
+        (a, b) =>
+          getVelocityByWindow(b, velocityWindow) -
+          getVelocityByWindow(a, velocityWindow),
+      );
+  }, [frame, filterSt, velocityWindow]);
+
+  const sealRows = useMemo(() => {
+    if (!frame) return [];
+    return frame.seal_stocks
+      .filter((s) => !(filterSt && s.is_st))
+      .sort((a, b) => b.seal_amount_yuan - a.seal_amount_yuan);
+  }, [frame, filterSt]);
+
+  const mainThemes = useMemo(() => {
+    if (!frame) return [];
+    return mergeClusterEntries(
+      frame.limit_up_col.dark_themes_plus,
+      frame.limit_up_col.concepts,
+      filterNoise,
+    );
+  }, [frame, filterNoise]);
+
+  const elasticPairs = frame?.elastic_pairs ?? [];
+
+  const velocityColumns = useMemo<Column<VelocityStockRow>[]>(
+    () => [
+      {
+        key: 'name',
+        header: '名称',
+        width: '1.75fr',
+        align: 'left',
+        sortValue: (r) => r.name,
+        render: (r) => (
+          <span className="flex items-center gap-0.5 min-w-0">
+            <span className="text-[length:var(--fs-md)] font-medium text-[var(--text-1)] truncate">
+              {r.name}
+            </span>
+            <BoardTag board={r.board} isSt={r.is_st} />
+          </span>
+        ),
+      },
+      {
+        key: 'velocity',
+        header: '涨速',
+        width: 54,
+        align: 'right',
+        sortValue: (r) => getVelocityByWindow(r, velocityWindow),
+        render: (r) => {
+          const velVal = getVelocityByWindow(r, velocityWindow);
+          const tone =
+            velVal >= 2 ? 'text-[var(--warn)]' : pctTextColor(velVal);
+          return (
+            <FlashCell
+              value={velVal}
+              flashOnMount={newlyEnteredVelocityCodes.has(r.code)}
+              className={`font-semibold ${tone}`}
+            >
+              {formatSignedPct(velVal, 2)}
+            </FlashCell>
+          );
+        },
+      },
+      {
+        key: 'change_pct',
+        header: '涨幅',
+        width: 54,
+        align: 'right',
+        sortValue: (r) => r.change_pct,
+        render: (r) => (
+          <FlashCell
+            value={r.change_pct}
+            flashOnMount={newlyEnteredVelocityCodes.has(r.code)}
+            className={`font-semibold ${pctTextColor(r.change_pct)}`}
+          >
+            {formatSignedPct(r.change_pct, 2)}
+          </FlashCell>
+        ),
+      },
+      {
+        key: 'window_amount',
+        header: '抢筹额',
+        width: 58,
+        align: 'right',
+        sortValue: (r) => r.window_amount_yuan,
+        render: (r) => (
+          <FlashCell
+            value={r.window_amount_yuan}
+            flashOnMount={newlyEnteredVelocityCodes.has(r.code)}
+            className={
+              r.window_amount_yuan >= 50_000_000
+                ? 'text-[var(--up)] font-semibold'
+                : 'text-[var(--text-1)]'
+            }
+          >
+            {formatYuan(r.window_amount_yuan)}
+          </FlashCell>
+        ),
+      },
+      {
+        key: 'turnover',
+        header: '成交额',
+        width: 56,
+        align: 'right',
+        sortValue: (r) => r.turnover_yuan,
+        render: (r) => (
+          <span className="mono-num text-[var(--text-3)]">
+            {formatYuan(r.turnover_yuan)}
+          </span>
+        ),
+      },
+      {
+        key: 'industry',
+        header: '板块',
+        width: '0.8fr',
+        align: 'left',
+        sortValue: (r) => r.industry_l3,
+        render: (r) => (
+          <span
+            className="text-[var(--text-2)] truncate"
+            title={r.industry_l3 || undefined}
+          >
+            {r.industry_l3 || '--'}
+          </span>
+        ),
+      },
+      {
+        key: 'concepts',
+        header: '概念',
+        width: '1.45fr',
+        align: 'left',
+        render: (r) => <ConceptText concepts={r.lead_concepts} maxItems={2} />,
+      },
+    ],
+    [velocityWindow, newlyEnteredVelocityCodes],
+  );
+
+  const sealColumns = useMemo<Column<SealStrengthRow>[]>(
+    () => [
+      {
+        key: 'name',
+        header: '名称',
+        width: '1.8fr',
+        align: 'left',
+        sortValue: (r) => r.name,
+        render: (r) => (
+          <span className="flex items-center gap-0.5 min-w-0">
+            <span className="text-[length:var(--fs-md)] font-medium text-[var(--text-1)] truncate">
+              {r.name}
+            </span>
+            <BoardTag board={r.board} isSt={r.is_st} />
+          </span>
+        ),
+      },
+      {
+        key: 'grade',
+        header: '级',
+        width: 16,
+        align: 'center',
+        sortValue: (r) => gradeRank(r.grade),
+        render: (r) => <Grade grade={r.grade} />,
+      },
+      {
+        key: 'seal_amount',
+        header: '封单',
+        width: 54,
+        align: 'right',
+        sortValue: (r) => r.seal_amount_yuan,
+        render: (r) => (
+          <FlashCell
+            value={r.seal_amount_yuan}
+            className="text-[var(--up)] font-semibold"
+          >
+            {formatYuan(r.seal_amount_yuan)}
+          </FlashCell>
+        ),
+      },
+      {
+        key: 'seal_float_ratio',
+        header: '封流比',
+        width: 42,
+        align: 'right',
+        sortValue: (r) => r.seal_float_ratio_pct,
+        render: (r) => (
+          <span className="mono-num text-[var(--text-1)]">
+            {r.seal_float_ratio_pct.toFixed(1)}%
+          </span>
+        ),
+      },
+      {
+        key: 'seal_turnover_ratio',
+        header: '封成比',
+        width: 42,
+        align: 'right',
+        sortValue: (r) => r.seal_turnover_ratio,
+        render: (r) => (
+          <span className="mono-num text-[var(--text-2)]">
+            {r.seal_turnover_ratio.toFixed(2)}x
+          </span>
+        ),
+      },
+      {
+        key: 'withdraw_3s',
+        header: '3s撤单',
+        width: 48,
+        align: 'right',
+        sortValue: (r) => r.withdraw_3s_pct,
+        render: (r) => {
+          const w = r.withdraw_3s_pct;
+          const tone =
+            w < -10
+              ? 'text-[var(--down)] font-medium'
+              : w <= -3
+                ? 'text-[var(--warn)] font-medium'
+                : 'text-[var(--text-3)]';
+          return (
+            <FlashCell value={w} className={tone}>
+              {formatSignedPct(w, 1)}
+            </FlashCell>
+          );
+        },
+      },
+      {
+        key: 'industry',
+        header: '板块',
+        width: '0.75fr',
+        align: 'left',
+        sortValue: (r) => r.industry_l3,
+        render: (r) => (
+          <span
+            className="text-[var(--text-2)] truncate"
+            title={r.industry_l3 || undefined}
+          >
+            {r.industry_l3 || '--'}
+          </span>
+        ),
+      },
+      {
+        key: 'concepts',
+        header: '概念',
+        width: '1.25fr',
+        align: 'left',
+        render: (r) => <ConceptText concepts={r.lead_concepts} maxItems={1} />,
+      },
+    ],
+    [],
+  );
+
+  const themeColumns = useMemo<Column<ClusterEntry>[]>(
+    () => [
+      {
+        key: 'theme',
+        header: '主线',
+        width: '1.2fr',
+        align: 'left',
+        sortValue: (e) => e.dimension_key,
+        render: (e) => (
+          <span
+            className={`truncate ${
+              activeTagFilter === e.dimension_key
+                ? 'text-[var(--focus)] font-semibold'
+                : 'text-[var(--text-1)] font-medium'
+            }`}
+            title={e.dimension_key}
+          >
+            {e.dimension_key}
+          </span>
+        ),
+      },
+      {
+        key: 'hit_count',
+        header: '涨停',
+        width: 28,
+        align: 'right',
+        sortValue: (e) => e.hit_count,
+        render: (e) => (
+          <span className="mono-num font-semibold text-[var(--text-1)]">
+            {e.hit_count}
+          </span>
+        ),
+      },
+      {
+        key: 'dragon',
+        header: '龙头',
+        width: '1fr',
+        align: 'left',
+        sortValue: (e) => e.dragon_name,
+        render: (e) => (
+          <span className="text-[var(--text-2)] truncate" title={e.dragon_name}>
+            {e.dragon_name}
+          </span>
+        ),
+      },
+      {
+        key: 'dragon_chg',
+        header: '龙头涨幅',
+        width: 54,
+        align: 'right',
+        sortValue: (e) => e.dragon_change_pct,
+        render: (e) => (
+          <FlashCell
+            value={e.dragon_change_pct}
+            className={pctTextColor(e.dragon_change_pct)}
+          >
+            {formatSignedPct(e.dragon_change_pct, 2)}
+          </FlashCell>
+        ),
+      },
+      {
+        key: 'status',
+        header: '状态',
+        width: 30,
+        align: 'right',
+        sortValue: (e) => e.lifecycle_score,
+        render: (e) => (
+          <span className={lifecycleTextColor(e.lifecycle)}>
+            {lifecycleLabel(e.lifecycle)}
+          </span>
+        ),
+      },
+    ],
+    [activeTagFilter],
+  );
+
+  const elasticColumns = useMemo<Column<ElasticArbitragePair>[]>(
+    () => [
+      {
+        key: 'theme',
+        header: '主线',
+        width: '0.95fr',
+        align: 'left',
+        sortValue: (p) => p.theme_name,
+        render: (p) => (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              toggleTagFilter(p.theme_name);
+            }}
+            title={`筛选主线 ${p.theme_name}`}
+            className={`bg-transparent border-0 p-0 m-0 truncate text-left cursor-pointer hover:underline ${
+              activeTagFilter === p.theme_name
+                ? 'text-[var(--focus)] font-semibold'
+                : 'text-[var(--text-2)] hover:text-[var(--text-1)]'
+            }`}
+          >
+            {p.theme_name}
+          </button>
+        ),
+      },
+      {
+        key: 'main_dragon',
+        header: '10cm龙头',
+        width: '1fr',
+        align: 'left',
+        sortValue: (p) => p.main_dragon_name,
+        render: (p) => (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              void selectStock(p.main_dragon_code);
+            }}
+            title={`${p.main_dragon_name} (${p.main_dragon_code})`}
+            className={`bg-transparent border-0 p-0 m-0 truncate text-left cursor-pointer hover:underline ${
+              selectedStockCode === p.main_dragon_code
+                ? 'text-[var(--focus)] font-semibold'
+                : 'text-[var(--text-2)] hover:text-[var(--text-1)]'
+            }`}
+          >
+            {p.main_dragon_name}
+          </button>
+        ),
+      },
+      {
+        key: 'elastic_dragon',
+        header: '20cm弹性',
+        width: '1.05fr',
+        align: 'left',
+        sortValue: (p) => p.elastic_dragon_name,
+        render: (p) => (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              void selectStock(p.elastic_dragon_code);
+            }}
+            title={`${p.elastic_dragon_name} (${p.elastic_dragon_code}) · ${boardShortLabel(p.elastic_board)}`}
+            className={`bg-transparent border-0 p-0 m-0 truncate text-left cursor-pointer hover:underline ${
+              selectedStockCode === p.elastic_dragon_code
+                ? 'text-[var(--focus)] font-semibold'
+                : 'text-[var(--text-1)] font-medium hover:text-[var(--focus)]'
+            }`}
+          >
+            {p.elastic_dragon_name}
+          </button>
+        ),
+      },
+      {
+        key: 'elastic_chg',
+        header: '涨幅',
+        width: 52,
+        align: 'right',
+        sortValue: (p) => p.elastic_change_pct,
+        render: (p) => (
+          <FlashCell
+            value={p.elastic_change_pct}
+            className={`font-semibold ${pctTextColor(p.elastic_change_pct)}`}
+          >
+            {formatSignedPct(p.elastic_change_pct, 2)}
+          </FlashCell>
+        ),
+      },
+      {
+        key: 'elastic_vel',
+        header: '1分涨速',
+        width: 50,
+        align: 'right',
+        sortValue: (p) => p.elastic_velocity_1m_pct,
+        render: (p) => (
+          <FlashCell
+            value={p.elastic_velocity_1m_pct}
+            className={
+              p.elastic_velocity_1m_pct >= 2
+                ? 'text-[var(--warn)] font-medium'
+                : pctTextColor(p.elastic_velocity_1m_pct)
+            }
+          >
+            {formatSignedPct(p.elastic_velocity_1m_pct, 2)}
+          </FlashCell>
+        ),
+      },
+    ],
+    [activeTagFilter, selectedStockCode, selectStock, toggleTagFilter],
+  );
+
   if (!frame) {
     return (
-      <div className="flex-1 flex items-center justify-center text-[#8C97A8]">
+      <div className="flex-1 flex items-center justify-center bg-[var(--bg-pane)] text-[var(--text-2)] text-[length:var(--fs-sm)]">
         正在连接实时共振矩阵...
       </div>
     );
   }
 
-  const velocityRows = frame.velocity_stocks.filter((s) => !(filterSt && s.is_st));
-  const sealRows = frame.seal_stocks.filter((s) => !(filterSt && s.is_st));
-  const limitUpCards = frame.limit_up_cards.filter((s) => !(filterSt && s.is_st));
-
-  const windowLabel =
-    velocityWindow === 10
-      ? '10秒'
-      : velocityWindow === 30
-        ? '30秒'
-        : velocityWindow === 60
-          ? '1分钟'
-          : '3分钟';
+  const selectedElasticPair = elasticPairs.find(
+    (p) =>
+      p.elastic_dragon_code === selectedStockCode ||
+      p.main_dragon_code === selectedStockCode,
+  );
+  const selectedElasticKey = selectedElasticPair
+    ? `${selectedElasticPair.theme_name}-${selectedElasticPair.elastic_dragon_code}`
+    : null;
 
   return (
     <div
-      className="flex-1 min-w-0 grid grid-cols-1 lg:grid-cols-3 bg-[#101318] h-full overflow-hidden"
+      className="flex-1 min-w-0 grid grid-cols-1 lg:grid-cols-[minmax(0,34fr)_minmax(0,30fr)_minmax(0,20fr)] bg-[var(--bg-pane)] h-full overflow-hidden"
       data-testid="resonance-matrix"
     >
-      {/* Column 1: Sliding Velocity Ignition Leaderboard */}
-      <section className="flex flex-col min-h-0 hairline-r" data-testid="col-velocity">
-        <div className="h-[30px] shrink-0 px-2.5 bg-[#151920] hairline-b flex items-center justify-between">
-          <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[#E6EBF2]">
-            <Zap className="w-3.5 h-3.5 text-[#F59E0B]" strokeWidth={1.5} />
-            <span>{windowLabel}涨速点火榜</span>
-          </div>
-          <span className="mono-num text-[11px] text-[#8C97A8]">
-            {velocityRows.length} 只异动
-          </span>
-        </div>
-
-        <div className="flex-1 min-h-0 piranha-scroll">
-          <ClusterGroup
-            title="申万三级"
-            entries={frame.velocity_col.industries_l3}
-            filterNoise={filterNoise}
-            activeTag={activeTagFilter}
-            onSelectTag={toggleTagFilter}
-          />
-          <ClusterGroup
-            title="核心概念"
-            entries={frame.velocity_col.concepts}
-            filterNoise={filterNoise}
-            activeTag={activeTagFilter}
-            onSelectTag={toggleTagFilter}
-          />
-          <ClusterGroup
-            title="+号暗线"
-            entries={frame.velocity_col.dark_themes_plus}
-            filterNoise={filterNoise}
-            activeTag={activeTagFilter}
-            onSelectTag={toggleTagFilter}
-          />
-          <ClusterGroup
-            title="省市地域"
-            entries={frame.velocity_col.regions}
-            filterNoise={filterNoise}
-            activeTag={activeTagFilter}
-            onSelectTag={toggleTagFilter}
-          />
-          <ClusterGroup
-            title="双字词根"
-            entries={frame.velocity_col.ngrams_2}
-            filterNoise={filterNoise}
-            activeTag={activeTagFilter}
-            onSelectTag={toggleTagFilter}
-          />
-          <ClusterGroup
-            title="单字词根"
-            entries={frame.velocity_col.ngrams_1}
-            filterNoise={filterNoise}
-            activeTag={activeTagFilter}
-            onSelectTag={toggleTagFilter}
-          />
-
-          <div className="divide-y divide-[#212731]">
-            {velocityRows.map((row) => {
-              const velVal = getVelocityByWindow(row, velocityWindow);
-              const isSelected = selectedStockCode === row.code;
-              const isMatched = matchesTagFilter(activeTagFilter, {
-                name: row.name,
-                industry_l3: row.industry_l3,
-                concepts: row.concepts,
-                reasons: row.highlight_reasons,
-                province: row.province,
-                city: row.city,
-              });
-              const dimmed = Boolean(activeTagFilter) && !isMatched;
-
-              return (
-                <div
-                  key={row.code}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => void selectStock(row.code)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      void selectStock(row.code);
-                    }
-                  }}
-                  data-testid={`velocity-row-${row.code}`}
-                  data-tag-matched={isMatched ? 'true' : 'false'}
-                  className={`px-2.5 py-1.5 cursor-pointer transition-colors ${
-                    isSelected
-                      ? 'bg-[#1F2735]'
-                      : isMatched
-                        ? 'bg-[#38BDF8]/10 hover:bg-[#38BDF8]/16'
-                        : 'hover:bg-[#1B212B]'
-                  } ${dimmed ? 'opacity-40' : ''}`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span className="text-[12px] font-semibold text-[#E6EBF2] truncate">
-                        {row.name}
-                      </span>
-                      <span className="mono-num text-[11px] text-[#8C97A8]">{row.code}</span>
-                      <span
-                        className={`px-1 py-0 rounded-[3px] border text-[10px] mono-num ${
-                          row.board === 'ChiNext20' ||
-                          row.board === 'Star20' ||
-                          row.board === 'Bse30'
-                            ? 'bg-[#F59E0B]/15 text-[#F59E0B] border-[#F59E0B]/40'
-                            : 'bg-[#151920] text-[#8C97A8] border-[#212731]'
-                        }`}
-                      >
-                        {boardShortLabel(row.board)}
-                      </span>
-                      {row.is_st && (
-                        <span className="px-1 rounded-[3px] bg-[#F59E0B]/15 text-[#F59E0B] border border-[#F59E0B]/40 text-[10px]">
-                          ST
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="flex items-center gap-2 shrink-0 mono-num">
-                      <span className="text-[11px] text-[#8C97A8]">
-                        {formatPriceCents(row.last_cents)}
-                      </span>
-                      <span
-                        className={`text-[12px] font-semibold w-[56px] text-right ${
-                          row.change_pct >= 0 ? 'text-[#EE3F4D]' : 'text-[#18A058]'
-                        }`}
-                      >
-                        {formatSignedPct(row.change_pct, 2)}
-                      </span>
-                      <span className="text-[11px] font-semibold text-[#F59E0B] w-[50px] text-right">
-                        {formatSignedPct(velVal, 2)}
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="mt-1 flex items-center justify-between gap-2 text-[10px]">
-                    <div className="flex items-center gap-1 flex-wrap min-w-0">
-                      <span className="text-[#8C97A8]">{row.industry_l3}</span>
-                      {row.highlight_reasons.slice(0, 2).map((reason) => (
-                        <span
-                          key={reason}
-                          className="px-1 py-0 rounded-[3px] bg-[#0B0D10] border border-[#212731] text-[#8C97A8]"
-                        >
-                          +{reason}
-                        </span>
-                      ))}
-                    </div>
-
-                    <div className="flex items-center gap-1 shrink-0">
-                      {row.gene.dragon_lead_count_90d >= 3 && (
-                        <span className="px-1 rounded-[3px] bg-[#EE3F4D]/14 text-[#EE3F4D] border border-[#EE3F4D]/35">
-                          人气龙头
-                        </span>
-                      )}
-                      {row.gene.is_frequent_breaker && (
-                        <span className="px-1 rounded-[3px] bg-[#F59E0B]/14 text-[#F59E0B] border border-[#F59E0B]/35">
-                          炸板排雷
-                        </span>
-                      )}
-                      {row.gene.is_negative_premium_trap && (
-                        <span className="px-1 rounded-[3px] bg-[#18A058]/14 text-[#18A058] border border-[#18A058]/35">
-                          负溢价排雷
-                        </span>
-                      )}
-                      {row.gene.severe_abnormal_warning && (
-                        <span className="px-1 rounded-[3px] bg-[#EE3F4D]/20 text-[#EE3F4D] border border-[#EE3F4D]/50 flex items-center gap-0.5">
-                          <ShieldAlert className="w-2.5 h-2.5" strokeWidth={1.5} />
-                          异动预警
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
+      {/* Column 1 (34%): 涨速榜 */}
+      <section
+        className="flex flex-col min-h-0 min-w-0 hairline-r bg-[var(--bg-pane)]"
+        data-testid="col-velocity"
+      >
+        <PanelHeader
+          title={`涨速榜 · ${windowLabelText(velocityWindow)}`}
+          count={`${velocityRows.length} 只`}
+        />
+        <HotspotStrip
+          entries={velocityHotspots}
+          activeTag={activeTagFilter}
+          onSelectTag={toggleTagFilter}
+          testId="velocity-hotspot-strip"
+        />
+        <DataTable
+          columns={velocityColumns}
+          rows={velocityRows}
+          rowKey={(r) => r.code}
+          selectedKey={selectedStockCode}
+          onSelect={(r) => void selectStock(r.code)}
+          matched={(r) =>
+            matchesTagFilter(activeTagFilter, {
+              name: r.name,
+              industry_l3: r.industry_l3,
+              concepts: [
+                ...r.concepts,
+                ...r.lead_concepts.map((c) => c.name),
+              ],
+              reasons: r.highlight_reasons,
+              province: r.province,
+              city: r.city,
+            })
+          }
+          dimmed={(r) =>
+            Boolean(activeTagFilter) &&
+            !matchesTagFilter(activeTagFilter, {
+              name: r.name,
+              industry_l3: r.industry_l3,
+              concepts: [
+                ...r.concepts,
+                ...r.lead_concepts.map((c) => c.name),
+              ],
+              reasons: r.highlight_reasons,
+              province: r.province,
+              city: r.city,
+            })
+          }
+          rowTitle={(r) =>
+            `${r.name} (${r.code}) · 现价 ${formatPriceCents(r.last_cents)} · ${r.industry_l3}${
+              r.highlight_reasons.length > 0
+                ? ` · ${r.highlight_reasons.join(' + ')}`
+                : ''
+            }`
+          }
+          testIdPrefix="velocity-row"
+          gridTestId="velocity-table"
+          ariaLabel="涨速榜"
+          emptyText="暂无涨速异动标的"
+        />
       </section>
 
-      {/* Column 2: Seal Strength & 3-Second Withdrawal Monitor */}
-      <section className="flex flex-col min-h-0 hairline-r" data-testid="col-seal">
-        <div className="h-[30px] shrink-0 px-2.5 bg-[#151920] hairline-b flex items-center justify-between">
-          <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[#E6EBF2]">
-            <Lock className="w-3.5 h-3.5 text-[#EE3F4D]" strokeWidth={1.5} />
-            <span>封单硬板与撤单监控</span>
-          </div>
-          <span className="mono-num text-[11px] text-[#8C97A8]">
-            {sealRows.length} 只封板
-          </span>
-        </div>
-
-        <div className="flex-1 min-h-0 piranha-scroll">
-          <ClusterGroup
-            title="封板双字词根"
-            entries={frame.seal_col.ngrams_2}
-            filterNoise={filterNoise}
-            activeTag={activeTagFilter}
-            onSelectTag={toggleTagFilter}
-          />
-          <ClusterGroup
-            title="封板行业共振"
-            entries={frame.seal_col.industries_l3}
-            filterNoise={filterNoise}
-            activeTag={activeTagFilter}
-            onSelectTag={toggleTagFilter}
-          />
-
-          <div className="grid grid-cols-12 px-2.5 py-1 text-[10px] text-[#5C6677] bg-[#0B0D10] hairline-b font-medium">
-            <span className="col-span-4">标的</span>
-            <span className="col-span-3 text-right">买一封单</span>
-            <span className="col-span-2 text-right">封流/封成</span>
-            <span className="col-span-2 text-right">3s撤单</span>
-            <span className="col-span-1 text-right">级</span>
-          </div>
-
-          <div className="divide-y divide-[#212731]">
-            {sealRows.map((row) => {
-              const isSelected = selectedStockCode === row.code;
-              const isMatched = matchesTagFilter(activeTagFilter, {
-                name: row.name,
-                industry_l3: row.industry_l3,
-                concepts: row.concepts,
-                reasons: row.reasons,
-                province: row.province,
-                city: row.city,
-              });
-              const dimmed = Boolean(activeTagFilter) && !isMatched;
-              const gradeText = sealGradeLabel(row.grade);
-              const gradeTone =
-                row.grade === 'GradeS'
-                  ? 'bg-[#EE3F4D]/20 text-[#EE3F4D] border-[#EE3F4D]/50'
-                  : row.grade === 'GradeA'
-                    ? 'bg-[#F59E0B]/15 text-[#F59E0B] border-[#F59E0B]/40'
-                    : 'bg-[#151920] text-[#8C97A8] border-[#212731]';
-
-              return (
-                <div
-                  key={row.code}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => void selectStock(row.code)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      void selectStock(row.code);
-                    }
-                  }}
-                  data-testid={`seal-row-${row.code}`}
-                  data-tag-matched={isMatched ? 'true' : 'false'}
-                  className={`px-2.5 py-1.5 cursor-pointer transition-colors ${
-                    isSelected
-                      ? 'bg-[#1F2735]'
-                      : isMatched
-                        ? 'bg-[#38BDF8]/10 hover:bg-[#38BDF8]/16'
-                        : 'hover:bg-[#1B212B]'
-                  } ${dimmed ? 'opacity-40' : ''}`}
-                >
-                  <div className="grid grid-cols-12 items-center gap-1">
-                    <div className="col-span-4 min-w-0">
-                      <div className="flex items-center gap-1">
-                        <span className="text-[12px] font-semibold text-[#E6EBF2] truncate">
-                          {row.name}
-                        </span>
-                        <span className="mono-num text-[10px] text-[#5C6677]">{row.code}</span>
-                      </div>
-                      <div className="text-[10px] text-[#8C97A8] truncate">
-                        {row.industry_l3} · {row.reasons[0] ?? ''}
-                      </div>
-                    </div>
-
-                    <div className="col-span-3 text-right mono-num text-[12px] font-semibold text-[#EE3F4D]">
-                      {formatYuan(row.seal_amount_yuan)}
-                    </div>
-
-                    <div className="col-span-2 text-right mono-num text-[11px] text-[#E6EBF2]">
-                      <div>{row.seal_float_ratio_pct.toFixed(1)}%</div>
-                      <div className="text-[10px] text-[#8C97A8]">
-                        {row.seal_turnover_ratio.toFixed(2)}x
-                      </div>
-                    </div>
-
-                    <div
-                      className={`col-span-2 text-right mono-num text-[11px] font-medium ${
-                        row.withdraw_3s_pct >= 30
-                          ? 'text-[#F59E0B]'
-                          : row.withdraw_3s_pct >= 10
-                            ? 'text-[#E6EBF2]'
-                            : 'text-[#18A058]'
-                      }`}
-                    >
-                      -{row.withdraw_3s_pct.toFixed(1)}%
-                    </div>
-
-                    <div className="col-span-1 flex justify-end">
-                      <span
-                        className={`mono-num text-[10px] font-bold px-1.5 py-0.5 rounded-[3px] border ${gradeTone}`}
-                      >
-                        {gradeText}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
+      {/* Column 2 (30%): 封单监控 */}
+      <section
+        className="flex flex-col min-h-0 min-w-0 hairline-r bg-[var(--bg-pane)]"
+        data-testid="col-seal"
+      >
+        <PanelHeader title="封单监控" count={`${sealRows.length} 只封板`} />
+        <HotspotStrip
+          entries={sealHotspots}
+          activeTag={activeTagFilter}
+          onSelectTag={toggleTagFilter}
+          testId="seal-hotspot-strip"
+        />
+        <DataTable
+          columns={sealColumns}
+          rows={sealRows}
+          rowKey={(r) => r.code}
+          selectedKey={selectedStockCode}
+          onSelect={(r) => void selectStock(r.code)}
+          matched={(r) =>
+            matchesTagFilter(activeTagFilter, {
+              name: r.name,
+              industry_l3: r.industry_l3,
+              concepts: [
+                ...r.concepts,
+                ...r.lead_concepts.map((c) => c.name),
+              ],
+              reasons: r.reasons,
+              province: r.province,
+              city: r.city,
+            })
+          }
+          dimmed={(r) =>
+            Boolean(activeTagFilter) &&
+            !matchesTagFilter(activeTagFilter, {
+              name: r.name,
+              industry_l3: r.industry_l3,
+              concepts: [
+                ...r.concepts,
+                ...r.lead_concepts.map((c) => c.name),
+              ],
+              reasons: r.reasons,
+              province: r.province,
+              city: r.city,
+            })
+          }
+          rowTitle={(r) =>
+            `${r.name} (${r.code}) · ${r.industry_l3} · 封单 ${formatYuan(r.seal_amount_yuan)}`
+          }
+          testIdPrefix="seal-row"
+          gridTestId="seal-table"
+          ariaLabel="封单监控"
+          emptyText="暂无封单监控标的"
+        />
       </section>
 
-      {/* Column 3: Limit-Up Main Themes + Dark Themes + 20cm/30cm Elastic Pairing */}
-      <section className="flex flex-col min-h-0" data-testid="col-limit-up">
-        <div className="h-[30px] shrink-0 px-2.5 bg-[#151920] hairline-b flex items-center justify-between">
-          <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[#E6EBF2]">
-            <Flame className="w-3.5 h-3.5 text-[#EE3F4D]" strokeWidth={1.5} />
-            <span>涨停主线·+号暗线·20cm弹性配对</span>
-          </div>
-          <span className="mono-num text-[11px] text-[#8C97A8]">
-            {limitUpCards.length} 涨停卡
-          </span>
+      {/* Column 3 (20%): 主线 (涨停主线 + 20cm弹性配对) */}
+      <section
+        className="flex flex-col min-h-0 min-w-0 bg-[var(--bg-pane)]"
+        data-testid="col-limit-up"
+      >
+        <div className="flex-[1.35] min-h-0 flex flex-col">
+          <PanelHeader title="涨停主线" count={`${mainThemes.length} 条`} />
+          <DataTable
+            columns={themeColumns}
+            rows={mainThemes}
+            rowKey={(e) => e.dimension_key}
+            selectedKey={activeTagFilter}
+            onSelect={(e) => toggleTagFilter(e.dimension_key)}
+            matched={(e) =>
+              Boolean(activeTagFilter) && e.dimension_key === activeTagFilter
+            }
+            dimmed={(e) =>
+              Boolean(activeTagFilter) && e.dimension_key !== activeTagFilter
+            }
+            rowTitle={(e) =>
+              `${e.dimension_key} · 涨停 ${e.hit_count} 只 · 龙头 ${e.dragon_name} (${formatSignedPct(e.dragon_change_pct, 2)}) · ${lifecycleLabel(e.lifecycle)}`
+            }
+            testIdPrefix="theme-row"
+            gridTestId="limit-up-themes-table"
+            ariaLabel="涨停主线"
+            emptyText="暂无涨停主线"
+          />
         </div>
 
-        <div className="flex-1 min-h-0 piranha-scroll">
-          <ClusterGroup
-            title="+号暗线拆解"
-            entries={frame.limit_up_col.dark_themes_plus}
-            filterNoise={filterNoise}
-            activeTag={activeTagFilter}
-            onSelectTag={toggleTagFilter}
+        <div className="flex-1 min-h-0 flex flex-col hairline-t">
+          <PanelHeader
+            title="20cm弹性配对"
+            count={`${elasticPairs.length} 对`}
           />
-          <ClusterGroup
-            title="申万三级与概念"
-            entries={[
-              ...frame.limit_up_col.industries_l3,
-              ...frame.limit_up_col.concepts,
-            ]}
-            filterNoise={filterNoise}
-            activeTag={activeTagFilter}
-            onSelectTag={toggleTagFilter}
+          <DataTable
+            columns={elasticColumns}
+            rows={elasticPairs}
+            rowKey={(p) => `${p.theme_name}-${p.elastic_dragon_code}`}
+            selectedKey={selectedElasticKey}
+            onSelect={(p) => void selectStock(p.elastic_dragon_code)}
+            matched={(p) =>
+              matchesTagFilter(activeTagFilter, {
+                name: `${p.main_dragon_name} ${p.elastic_dragon_name}`,
+                concepts: [p.theme_name],
+              })
+            }
+            dimmed={(p) =>
+              Boolean(activeTagFilter) &&
+              !matchesTagFilter(activeTagFilter, {
+                name: `${p.main_dragon_name} ${p.elastic_dragon_name}`,
+                concepts: [p.theme_name],
+              })
+            }
+            rowTitle={(p) =>
+              `${p.theme_name} (${p.main_board_sealed_count}板) · ${p.main_dragon_name} -> ${p.elastic_dragon_name} (${boardShortLabel(p.elastic_board)})`
+            }
+            testIdPrefix="elastic-pair-row"
+            gridTestId="elastic-pairs-table"
+            ariaLabel="20cm弹性配对"
+            emptyText="暂无弹性配对"
           />
-          <ClusterGroup
-            title="单字词根玄学"
-            entries={frame.limit_up_col.ngrams_1}
-            filterNoise={filterNoise}
-            activeTag={activeTagFilter}
-            onSelectTag={toggleTagFilter}
-          />
-
-          {/* 10cm -> 20cm/30cm Elastic Dragon Arbitrage Pairing */}
-          <div className="px-2.5 py-2 hairline-b bg-[#0B0D10]/70">
-            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#F59E0B] mb-1.5">
-              <Sparkles className="w-3.5 h-3.5" strokeWidth={1.5} />
-              <span>10cm 主板定方向 -&gt; 20cm/30cm 弹性龙头配对</span>
-            </div>
-            <div className="space-y-1">
-              {frame.elastic_pairs.map((pair) => (
-                <div
-                  key={`${pair.theme_name}-${pair.elastic_dragon_code}`}
-                  className="px-2 py-1 rounded-[4px] border border-[#212731] bg-[#101318] flex items-center justify-between gap-2 text-[11px]"
-                >
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <button
-                      type="button"
-                      onClick={() => toggleTagFilter(pair.theme_name)}
-                      className="text-[#38BDF8] hover:underline cursor-pointer truncate font-medium"
-                    >
-                      {pair.theme_name}
-                    </button>
-                    <span className="mono-num text-[10px] text-[#8C97A8]">
-                      ({pair.main_board_sealed_count}板)
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => void selectStock(pair.main_dragon_code)}
-                      className="text-[#E6EBF2] hover:text-[#EE3F4D] cursor-pointer shrink-0"
-                    >
-                      {pair.main_dragon_name}
-                    </button>
-                    <span className="text-[#5C6677]">-&gt;</span>
-                    <button
-                      type="button"
-                      onClick={() => void selectStock(pair.elastic_dragon_code)}
-                      className="text-[#F59E0B] font-semibold hover:underline cursor-pointer shrink-0"
-                    >
-                      {pair.elastic_dragon_name}
-                    </button>
-                  </div>
-
-                  <div className="flex items-center gap-1.5 shrink-0 mono-num">
-                    <span className="px-1 rounded-[3px] bg-[#F59E0B]/15 text-[#F59E0B] border border-[#F59E0B]/35 text-[10px]">
-                      {boardShortLabel(pair.elastic_board)}
-                    </span>
-                    <span className="text-[#EE3F4D] font-semibold">
-                      {formatSignedPct(pair.elastic_change_pct, 2)}
-                    </span>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          {/* Compact Limit-Up Cards Stream */}
-          <div className="px-2.5 py-1 bg-[#0B0D10] hairline-b flex items-center gap-1 text-[10px] text-[#5C6677] font-medium">
-            <Layers className="w-3 h-3" strokeWidth={1.5} />
-            <span>涨停基因快览（点击任意标的在右侧检视）</span>
-          </div>
-          <div className="divide-y divide-[#212731]">
-            {limitUpCards.map((card) => {
-              const isSelected = selectedStockCode === card.code;
-              const isMatched = matchesTagFilter(activeTagFilter, {
-                name: card.name,
-                industry_l3: card.industry_l3,
-                concepts: card.concepts,
-                reasons: card.reasons,
-                province: card.province,
-                city: card.city,
-              });
-              const dimmed = Boolean(activeTagFilter) && !isMatched;
-              return (
-                <div
-                  key={card.code}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => void selectStock(card.code)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      void selectStock(card.code);
-                    }
-                  }}
-                  data-testid={`limitup-row-${card.code}`}
-                  data-tag-matched={isMatched ? 'true' : 'false'}
-                  className={`px-2.5 py-1.5 cursor-pointer transition-colors ${
-                    isSelected
-                      ? 'bg-[#1F2735]'
-                      : isMatched
-                        ? 'bg-[#38BDF8]/10 hover:bg-[#38BDF8]/16'
-                        : 'hover:bg-[#1B212B]'
-                  } ${dimmed ? 'opacity-40' : ''}`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span className="mono-num text-[10px] px-1 rounded-[3px] bg-[#EE3F4D]/15 text-[#EE3F4D] border border-[#EE3F4D]/40 font-semibold">
-                        {card.continuous_boards}板
-                      </span>
-                      <span className="text-[12px] font-semibold text-[#E6EBF2] truncate">
-                        {card.name}
-                      </span>
-                      <span className="mono-num text-[10px] text-[#8C97A8]">{card.code}</span>
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0 mono-num text-[11px]">
-                      <span className="text-[#8C97A8]">{card.first_seal_time}</span>
-                      <span className="text-[#EE3F4D] font-semibold">
-                        {formatYuan(card.seal_amount_yuan)}
-                      </span>
-                    </div>
-                  </div>
-                  <div className="mt-0.5 flex items-center justify-between gap-2 text-[10px] text-[#8C97A8]">
-                    <span className="truncate">
-                      {card.reasons.join(' + ')}
-                    </span>
-                    <span className="mono-num shrink-0 flex items-center gap-1">
-                      <Radio className="w-2.5 h-2.5 text-[#38BDF8]" strokeWidth={1.5} />
-                      {card.float_mkt_cap_yi.toFixed(1)}亿
-                    </span>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
         </div>
       </section>
     </div>
