@@ -74,6 +74,10 @@ pub struct StaticDictStatus {
     pub concept_count: u32,
     pub ths_cookie_configured: bool,
     pub ths_cookie_valid: bool,
+    #[serde(default)]
+    pub ths_concept_stock_count: u32,
+    #[serde(default)]
+    pub ths_concept_last_sync: String,
 }
 
 /// Storage summary for a single trading day's Zstd-compressed Time-Machine archive.
@@ -357,5 +361,43 @@ mod tests {
         let cookie_dbg = format!("{cookie_cmd:?}");
         assert!(cookie_dbg.contains("[REDACTED]"));
         assert!(!cookie_dbg.contains("ULTRA_SECRET_COOKIE_XYZ"));
+    }
+
+    #[test]
+    fn static_dict_status_msgpack_roundtrip_and_legacy_defaults() {
+        #[derive(Serialize)]
+        struct LegacyStaticDictStatus {
+            last_sync_date: String,
+            last_sync_time: String,
+            stock_count: u32,
+            industry_l3_count: u32,
+            concept_count: u32,
+            ths_cookie_configured: bool,
+            ths_cookie_valid: bool,
+        }
+
+        let legacy = LegacyStaticDictStatus {
+            last_sync_date: "2026-12-01".to_string(),
+            last_sync_time: "08:50:00".to_string(),
+            stock_count: 5300,
+            industry_l3_count: 300,
+            concept_count: 420,
+            ths_cookie_configured: false,
+            ths_cookie_valid: false,
+        };
+        let encoded_legacy = rmp_serde::to_vec_named(&legacy).unwrap();
+        let decoded: StaticDictStatus = rmp_serde::from_slice(&encoded_legacy).unwrap();
+        assert_eq!(decoded.stock_count, 5300);
+        assert_eq!(decoded.ths_concept_stock_count, 0);
+        assert_eq!(decoded.ths_concept_last_sync, "");
+
+        let full = StaticDictStatus {
+            ths_concept_stock_count: 5120,
+            ths_concept_last_sync: "2026-12-01 08:52:10".to_string(),
+            ..decoded
+        };
+        let encoded_full = rmp_serde::to_vec_named(&full).unwrap();
+        let decoded_full: StaticDictStatus = rmp_serde::from_slice(&encoded_full).unwrap();
+        assert_eq!(decoded_full, full);
     }
 }
