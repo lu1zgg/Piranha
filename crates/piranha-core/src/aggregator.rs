@@ -4,7 +4,6 @@
 //! 7x24 `TelegraphItem` keyword linker, and sub-millisecond `RadarFrame` builder.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
 
 use piranha_proto::{
     BoardLadderTier, BoardType, CallAuctionRow, ClusterEntry, ColumnClusters, ConceptTag,
@@ -21,6 +20,7 @@ use crate::calendar::{
     format_shanghai_time, shanghai_ms_of_day, CALL_AUCTION_LOCK_MS, MORNING_OPEN_MS,
 };
 use crate::dictionary::{
+    is_builtin_noise_concept,
     normalize_stock_code, split_plus_reasons, tokenize_stock_name, StockDictionary,
     StockStaticProfile, TagId,
 };
@@ -46,40 +46,7 @@ pub const MAX_REGULATORY_WATCH: usize = 30;
 /// Defensive sectors monitored for Playbook §三 seesaw risk warning.
 pub const DEFENSIVE_SECTOR_NAMES: &[&str] = &["电力", "银行", "公用事业", "煤炭", "高速公路"];
 
-/// Built-in broad/style noise concepts excluded from ranked `lead_concepts` and `concept_tags` (§3.4).
-pub const BUILTIN_NOISE_CONCEPTS: &[&str] = &[
-    "融资融券",
-    "转融券标的",
-    "深股通",
-    "沪股通",
-    "标普道琼斯A股",
-    "MSCI概念",
-    "富时罗素概念",
-    "富时罗素概念股",
-    "证金持股",
-    "汇金持股",
-    "社保重仓",
-    "QFII重仓",
-    "基金重仓",
-    "预盈预增",
-    "预亏预减",
-    "高送转",
-    "破净股",
-    "低价股",
-    "次新股",
-    "注册制次新股",
-    "同花顺漂亮100",
-    "同花顺中特估100",
-    "同花顺出海50",
-    "央视50",
-    "中证500成份股",
-    "沪深300样本股",
-    "上证50样本股",
-    "上证180成份股",
-    "上证380成份股",
-    "创业板综",
-    "专精特新",
-];
+/// Built-in noise concepts live in `dictionary::BUILTIN_NOISE_CONCEPTS` (single source, §3.4).
 
 /// Maximum `lead_concepts` emitted per table row.
 pub const MAX_ROW_LEAD_CONCEPTS: usize = 3;
@@ -90,14 +57,6 @@ pub const MAX_INSPECTOR_CONCEPT_TAGS: usize = 24;
 /// Minimum non-ST valid-quote member stocks required for a concept's `change_pct` to count in ranking (§2.4).
 const MIN_CONCEPT_SAMPLE_STOCKS: u32 = 3;
 
-static BUILTIN_NOISE_CONCEPT_SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
-
-#[inline]
-fn is_builtin_noise_concept(name: &str) -> bool {
-    BUILTIN_NOISE_CONCEPT_SET
-        .get_or_init(|| BUILTIN_NOISE_CONCEPTS.iter().copied().collect())
-        .contains(name)
-}
 
 /// Upstream limit-up / broken-board pool enrichment metadata (THS / Eastmoney).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]

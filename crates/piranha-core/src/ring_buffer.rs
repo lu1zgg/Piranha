@@ -572,20 +572,25 @@ impl TickRingBuffer {
             return 0.0;
         }
 
+        // Baseline = cumulative turnover as of the window start: the newest slot with
+        // `ts_ms <= cutoff_ms`. Using the first slot *inside* the window would drop the volume
+        // traded between the last pre-window tick and it (up to a full tick interval).
         // Binary search over monotonically decreasing `ts_ms` in `0..self.len` for the first slot
-        // strictly older than `cutoff_ms`; `lo - 1` is the oldest slot with `ts_ms >= cutoff_ms`.
+        // with `ts_ms <= cutoff_ms`; when none exists (buffer younger than the window) fall back to
+        // the oldest retained slot.
         let mut lo = 0usize;
         let mut hi = self.len;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let ts = self.slot_from_latest(mid).map_or(i64::MIN, |s| s.ts_ms);
-            if ts >= cutoff_ms {
+            if ts > cutoff_ms {
                 lo = mid + 1;
             } else {
                 hi = mid;
             }
         }
-        let Some(base_slot) = lo.checked_sub(1).and_then(|idx| self.slot_from_latest(idx)) else {
+        let base_idx = if lo < self.len { lo } else { self.len - 1 };
+        let Some(base_slot) = self.slot_from_latest(base_idx) else {
             return 0.0;
         };
         let diff = latest.turnover_yuan - base_slot.turnover_yuan;
@@ -2106,8 +2111,12 @@ mod tests {
         // At 09:30:40 with 30s window -> cutoff = 09:30:10 exact match -> 35M - 12.5M = 22.5M
         assert!((buf.window_amount_yuan(t(9, 30, 40, 0) as u64, 30) - 22_500_000.0).abs() < 1e-6);
 
-        // At 09:30:40 + 1ms with 30s window -> cutoff = 09:30:10.001 -> first tick >= cutoff is 09:30:20 (18M) -> 35M - 18M = 17M
-        assert!((buf.window_amount_yuan(t(9, 30, 40, 1) as u64, 30) - 17_000_000.0).abs() < 1e-6);
+        // At 09:30:40 + 1ms with 30s window -> cutoff = 09:30:10.001 -> baseline is the last tick at/before
+        // the cutoff (09:30:10, 12.5M), so volume traded 09:30:10..09:30:20 is not dropped -> 22.5M
+        assert!((buf.window_amount_yuan(t(9, 30, 40, 1) as u64, 30) - 22_500_000.0).abs() < 1e-6);
+
+        // At 09:30:45 with 10s window -> cutoff 09:30:35 -> baseline 09:30:30 (26M) -> 35M - 26M = 9M
+        assert!((buf.window_amount_yuan(t(9, 30, 45, 0) as u64, 10) - 9_000_000.0).abs() < 1e-6);
 
         // At 09:30:40 with 60s window -> cutoff = 09:29:40 -> first tick >= cutoff is 09:30:00 (10M) -> 35M - 10M = 25M
         assert!((buf.window_amount_yuan(t(9, 30, 40, 0) as u64, 60) - 25_000_000.0).abs() < 1e-6);
