@@ -10,7 +10,10 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuar
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use piranha_core::{shanghai_ts_ms, CoreEngineRuntime, MAX_REPLAY_EXPORT_BYTES};
+use piranha_core::{
+    shanghai_ts_ms, sync_and_persist_ths_concepts, CoreEngineRuntime, ThsConceptSyncOutcome,
+    MAX_REPLAY_EXPORT_BYTES,
+};
 use piranha_proto::{
     decode_frame_len_bounded, decode_handshake_header, decode_handshake_payload,
     encode_handshake_packet, verify_magic_prefix, AdminCommand, AdminResponse, AuthErrorCode,
@@ -278,6 +281,7 @@ struct SharedServerContext {
     codec_work_limiter: Arc<Semaphore>,
     global_export_budget: Arc<Semaphore>,
     global_export_concurrency: Arc<Semaphore>,
+    ths_sync_lock: Arc<Semaphore>,
 }
 
 /// Outbound reply carrying its per-session & optional global byte-budget permits until written (`M7`).
@@ -469,6 +473,7 @@ impl PiranhaTcpServer {
             codec_work_limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_CODEC_WORK)),
             global_export_budget: Arc::new(Semaphore::new(MAX_GLOBAL_EXPORT_BYTES)),
             global_export_concurrency: Arc::new(Semaphore::new(MAX_CONCURRENT_GLOBAL_EXPORTS)),
+            ths_sync_lock: Arc::new(Semaphore::new(1)),
         });
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -542,6 +547,29 @@ impl PiranhaTcpServer {
     /// Returns a reference to the server's `CoreEngineRuntime`.
     pub fn runtime(&self) -> &CoreEngineRuntime {
         &self.ctx.runtime
+    }
+
+    /// Runs daily THS concept synchronization at most once per trading day (after static dict sync).
+    pub async fn maybe_sync_ths_concepts_daily(&self, today: &str) {
+        let Ok(permit) = self.ctx.ths_sync_lock.clone().try_acquire_owned() else {
+            return;
+        };
+        let _permit = permit;
+        let Ok((_, status)) = self.ctx.runtime.storage().load_static_dict() else {
+            return;
+        };
+        if status.last_sync_date != today {
+            return;
+        }
+        if self
+            .ctx
+            .runtime
+            .storage()
+            .should_resync_ths_concepts_today(today)
+            .unwrap_or(false)
+        {
+            run_ths_concept_sync_for_runtime(&self.ctx.runtime, false).await;
+        }
     }
 
     /// Gracefully stops accepting new connections, closes active sessions, and awaits listener exit.
@@ -1623,6 +1651,32 @@ async fn execute_server_admin_rpc(
                 ),
             }
         }
+        AdminCommand::TriggerStaticSync => {
+            let sessions = ctx.snapshot_sessions();
+            let resp = tokio::select! {
+                biased;
+                _ = kick_rx.changed() => {
+                    return (
+                        AdminResponse::Err {
+                            message: "当前会话在指令执行期间已被强制踢出".to_string(),
+                        },
+                        true,
+                        None,
+                    );
+                }
+                out = ctx.runtime.execute_admin_command(AdminCommand::TriggerStaticSync, sessions) => out,
+            };
+            if matches!(resp, AdminResponse::Ok { .. }) {
+                if let Ok(permit) = ctx.ths_sync_lock.clone().try_acquire_owned() {
+                    let runtime = ctx.runtime.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        run_ths_concept_sync_for_runtime(&runtime, true).await;
+                    });
+                }
+            }
+            (resp, false, None)
+        }
         AdminCommand::ChangePassword { .. } => unreachable!("handled above under exclusive write lock"),
         engine_cmd => {
             let sessions = ctx.snapshot_sessions();
@@ -1879,4 +1933,191 @@ fn canonical_socket_ip(ip: IpAddr) -> IpAddr {
 #[inline]
 fn now_epoch_ms() -> i64 {
     Utc::now().timestamp_millis()
+}
+
+/// Runs THS concept synchronization for `runtime` and applies updated entries into SQLite + live memory.
+pub async fn run_ths_concept_sync_for_runtime(runtime: &CoreEngineRuntime, force: bool) {
+    let cookie = runtime.storage().load_ths_cookie().ok().flatten();
+    let now_ms = now_epoch_ms();
+    match sync_and_persist_ths_concepts(
+        runtime.coordinator(),
+        runtime.storage(),
+        cookie.as_deref(),
+        now_ms,
+        force,
+    )
+    .await
+    {
+        Ok(ThsConceptSyncOutcome::Synced {
+            updated_stocks,
+            sync_date,
+            entries,
+        }) => {
+            let rt_apply = runtime.clone();
+            match tokio::task::spawn_blocking(move || {
+                rt_apply.import_static_dict_entries(&sync_date, &entries)
+            })
+            .await
+            {
+                Ok(Ok(_)) => {
+                    runtime.log_audit(
+                        "INFO",
+                        format!("同花顺概念基因库同步完成：覆盖 {updated_stocks} 只标的"),
+                    );
+                }
+                Ok(Err(err)) => {
+                    runtime.log_audit("WARN", format!("同花顺概念基因库热更新失败: {err}"));
+                }
+                Err(_) => {
+                    runtime.log_audit("WARN", "同花顺概念基因库导入工作线程异常");
+                }
+            }
+        }
+        Ok(ThsConceptSyncOutcome::AbortedKeepExisting { reason }) => {
+            runtime.log_audit(
+                "WARN",
+                format!("同花顺概念同步已中止（保留现有缓存）: {reason}"),
+            );
+        }
+        Ok(
+            ThsConceptSyncOutcome::SkippedAlreadySyncedToday
+            | ThsConceptSyncOutcome::NoStocks
+            | ThsConceptSyncOutcome::EmptyNoChange,
+        ) => {}
+        Err(err) => {
+            runtime.log_audit("WARN", format!("同花顺概念同步异常: {err}"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use piranha_core::{
+        builtin_seed_dictionary, format_shanghai_date, BoxFuture, CoreStorage, IntradayPoolMeta,
+        ProviderBackend, ProviderCoordinator, ProviderError, QuoteBatchResult,
+        ThsConceptSyncReport,
+    };
+    use piranha_proto::{StaticStockDictEntry, StockTickSnapshot, TelegraphItem};
+    use std::sync::atomic::AtomicUsize;
+
+    struct MockThsServerBackend {
+        ths_calls: AtomicUsize,
+    }
+
+    impl ProviderBackend for MockThsServerBackend {
+        fn probe_tdx_node<'a>(&'a self, _a: &'a str, _t: Duration) -> BoxFuture<'a, Result<u32, ProviderError>> {
+            Box::pin(async { Ok(5) })
+        }
+        fn probe_provider<'a>(&'a self, _p: &'a str, _d: &'a str, _c: Option<&'a str>) -> BoxFuture<'a, Result<u32, ProviderError>> {
+            Box::pin(async { Ok(5) })
+        }
+        fn fetch_quotes<'a>(&'a self, pid: &'a str, _a: &'a str, _c: &'a [String], _n: Option<&'a HashMap<String, String>>, _ts: i64) -> BoxFuture<'a, Result<QuoteBatchResult, ProviderError>> {
+            Box::pin(async move {
+                Ok(QuoteBatchResult {
+                    provider_id: pid.to_string(),
+                    ticks: Vec::<StockTickSnapshot>::new(),
+                    float_caps_yi: HashMap::new(),
+                })
+            })
+        }
+        fn fetch_pools<'a>(&'a self, _p: &'a str, _d: &'a str, _c: Option<&'a str>) -> BoxFuture<'a, Result<HashMap<String, IntradayPoolMeta>, ProviderError>> {
+            Box::pin(async { Ok(HashMap::new()) })
+        }
+        fn fetch_telegraphs<'a>(&'a self, _p: &'a str) -> BoxFuture<'a, Result<Vec<TelegraphItem>, ProviderError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn fetch_static_dict<'a>(&'a self, _c: Option<&'a str>) -> BoxFuture<'a, Result<Vec<StaticStockDictEntry>, ProviderError>> {
+            Box::pin(async { Ok(builtin_seed_dictionary()) })
+        }
+        fn sync_ths_concepts<'a>(&'a self, codes: &'a [String], _c: Option<&'a str>) -> BoxFuture<'a, Result<ThsConceptSyncReport, ProviderError>> {
+            Box::pin(async move {
+                let n = self.ths_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut map = HashMap::new();
+                if codes.iter().any(|c| c == "000158") {
+                    map.insert(
+                        "000158".to_string(),
+                        vec![format!("THS测试概念{n}"), "融资融券".to_string()],
+                    );
+                }
+                Ok(ThsConceptSyncReport {
+                    concepts_by_code: map,
+                    total_codes: codes.len(),
+                    attempted: codes.len(),
+                    succeeded: 1,
+                    ..Default::default()
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn server_daily_and_forced_ths_concept_sync_updates_runtime_dict_status() {
+        let storage = Arc::new(CoreStorage::open_in_memory().unwrap());
+        let backend = Arc::new(MockThsServerBackend {
+            ths_calls: AtomicUsize::new(0),
+        });
+        let coordinator = Arc::new(ProviderCoordinator::with_backend(
+            backend.clone(),
+            Duration::from_secs(1),
+        ));
+        let runtime = CoreEngineRuntime::initialize_from_storage(
+            storage.clone(),
+            coordinator,
+            EngineSourceBadge::CloudConnected {
+                latency_ms: 1,
+                node_name: "test".to_string(),
+            },
+        )
+        .unwrap();
+        let auth = Arc::new(
+            AuthManager::new_with_credentials(storage, "admin", "InitDragon#2026").unwrap(),
+        );
+        let server = PiranhaTcpServer::bind(
+            ServerConfig::new("127.0.0.1:0", "test"),
+            runtime.clone(),
+            auth,
+        )
+        .await
+        .unwrap();
+
+        let today = format_shanghai_date(now_epoch_ms());
+        // Before today's static sync (last_sync_date == "seed-builtin"), daily THS sync does not trigger.
+        server.maybe_sync_ths_concepts_daily(&today).await;
+        assert_eq!(backend.ths_calls.load(Ordering::SeqCst), 0);
+
+        // Trigger static sync (sets last_sync_date = today), then daily THS sync runs once.
+        let sync_resp = runtime
+            .execute_admin_command(AdminCommand::TriggerStaticSync, Vec::new())
+            .await;
+        assert!(matches!(sync_resp, AdminResponse::Ok { .. }));
+
+        server.maybe_sync_ths_concepts_daily(&today).await;
+        assert_eq!(backend.ths_calls.load(Ordering::SeqCst), 1);
+
+        // Second daily call on the same day skips.
+        server.maybe_sync_ths_concepts_daily(&today).await;
+        assert_eq!(backend.ths_calls.load(Ordering::SeqCst), 1);
+
+        // Verify runtime AdminOverview dict_status and stock inspector reflect THS concepts.
+        let AdminResponse::Overview(ov) = runtime
+            .execute_admin_command(AdminCommand::GetOverview, Vec::new())
+            .await
+        else {
+            panic!("expected Overview");
+        };
+        assert_eq!(ov.dict_status.ths_concept_stock_count, 1);
+        assert!(ov.dict_status.ths_concept_last_sync.starts_with(&today));
+        let detail = runtime.inspect_stock("000158").unwrap();
+        assert!(detail.concepts.contains(&"THS测试概念1".to_string()));
+        assert!(detail.concepts.contains(&"融资融券".to_string()));
+
+        // Forced resync updates even on same day.
+        run_ths_concept_sync_for_runtime(&runtime, true).await;
+        assert_eq!(backend.ths_calls.load(Ordering::SeqCst), 2);
+        let detail2 = runtime.inspect_stock("000158").unwrap();
+        assert!(detail2.concepts.contains(&"THS测试概念2".to_string()));
+
+        server.shutdown().await;
+    }
 }
