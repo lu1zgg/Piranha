@@ -8,6 +8,7 @@
 
 pub mod cloud_client;
 pub mod commands;
+pub mod credential_store;
 pub mod os_bridge;
 pub mod router;
 
@@ -102,6 +103,8 @@ pub fn run() {
             commands::probe_server_fingerprint,
             commands::connect_cloud,
             commands::disconnect_cloud,
+            commands::get_saved_cloud_config,
+            commands::forget_saved_cloud_config,
             commands::update_radar_subscription,
             commands::inspect_stock,
             commands::query_time_machine_days,

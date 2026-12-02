@@ -25,6 +25,18 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use crate::cloud_client::{
     now_epoch_ms, CloudClient, CloudClientError, CloudClientOptions, CloudConnectionConfig,
 };
+use crate::credential_store::{
+    cloud_account_key, CredentialStore, KeyringCredentialStore, CREDENTIAL_SERVICE,
+};
+
+/// SQLite KV key storing non-secret cloud connection fields as JSON (no password).
+pub const KV_CLOUD_SAVED_CONFIG: &str = "cloud_saved_config";
+
+/// SQLite KV key controlling whether startup auto-connects (`"1"`) or stays manual (`"0"`).
+pub const KV_CLOUD_AUTO_CONNECT: &str = "cloud_auto_connect";
+
+/// Non-fatal UI warning surfaced when OS credential store persistence fails.
+pub const KEYCHAIN_WRITE_WARNING: &str = "密码未能保存到系统钥匙串，下次需重新输入";
 
 /// Default heartbeat watchdog timeout before CloudPreferred automatically fails over (`3000ms`).
 pub const DEFAULT_FAILOVER_TIMEOUT_MS: u64 = 3_000;
@@ -80,6 +92,27 @@ impl RouterConfig {
     }
 }
 
+/// Non-secret cloud connection configuration persisted in SQLite KV (`cloud_saved_config`).
+/// Never contains a password.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PersistedCloudConfig {
+    pub addr: String,
+    pub username: String,
+    pub device_name: String,
+    #[serde(default)]
+    pub expected_server_fingerprint: Option<String>,
+}
+
+/// Sanitized saved cloud configuration returned to the frontend (`get_saved_cloud_config`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedCloudConfig {
+    pub addr: String,
+    pub username: String,
+    pub device_name: String,
+    pub has_saved_password: bool,
+    pub auto_connect: bool,
+}
+
 /// Real-time dual-mode routing and connection telemetry emitted over `"engine://status"`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RouterConnectionState {
@@ -92,6 +125,8 @@ pub struct RouterConnectionState {
     pub cloud_latency_ms: Option<u32>,
     pub local_engine_active: bool,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub credential_warning: Option<String>,
 }
 
 /// Result returned when uploading local residential-IP static stock dictionary to cloud.
@@ -147,12 +182,16 @@ enum SupervisorAction {
         filter_st: bool,
         velocity_window_secs: u16,
     },
+    StartupAutoConnectFailed {
+        reason: String,
+    },
     Shutdown,
 }
 
 struct RouterShared {
     config: RouterConfig,
     local_runtime: CoreEngineRuntime,
+    credential_store: Arc<dyn CredentialStore>,
     active_cloud: RwLock<Option<CloudClient>>,
     saved_cloud_config: RwLock<Option<CloudConnectionConfig>>,
     local_preferred_work_mode: RwLock<EngineWorkMode>,
@@ -217,8 +256,18 @@ pub struct EngineSourceRouter {
 
 impl EngineSourceRouter {
     /// Initializes an `EngineSourceRouter` backed by SQLite at `db_path` (or `":memory:"`)
-    /// with default live upstream market data providers.
+    /// with default live upstream market data providers and OS keyring credential store.
     pub fn open<P: AsRef<Path>>(db_path: P, config: RouterConfig) -> Result<Self, RouterError> {
+        Self::open_with_credential_store(db_path, config, Arc::new(KeyringCredentialStore))
+    }
+
+    /// Initializes an `EngineSourceRouter` backed by SQLite at `db_path` with a custom
+    /// `CredentialStore` implementation.
+    pub fn open_with_credential_store<P: AsRef<Path>>(
+        db_path: P,
+        config: RouterConfig,
+        credential_store: Arc<dyn CredentialStore>,
+    ) -> Result<Self, RouterError> {
         let storage =
             Arc::new(CoreStorage::open(db_path).map_err(|e| RouterError::StorageInit(e.to_string()))?);
         let coordinator = Arc::new(ProviderCoordinator::new());
@@ -226,12 +275,30 @@ impl EngineSourceRouter {
         let local_runtime =
             CoreEngineRuntime::initialize_from_storage(storage, coordinator, initial_badge)
                 .map_err(|e| RouterError::StorageInit(e.to_string()))?;
-        Ok(Self::with_local_runtime(local_runtime, config))
+        Ok(Self::with_local_runtime_and_credential_store(
+            local_runtime,
+            config,
+            credential_store,
+        ))
     }
 
     /// Initializes an `EngineSourceRouter` wrapping a pre-built embedded `CoreEngineRuntime`
     /// (ideal for deterministic offline tests with `:memory:` SQLite and mock providers).
     pub fn with_local_runtime(local_runtime: CoreEngineRuntime, config: RouterConfig) -> Self {
+        Self::with_local_runtime_and_credential_store(
+            local_runtime,
+            config,
+            Arc::new(KeyringCredentialStore),
+        )
+    }
+
+    /// Initializes an `EngineSourceRouter` wrapping a pre-built `CoreEngineRuntime` and
+    /// explicit `CredentialStore` (enables deterministic offline tests without touching OS keyring).
+    pub fn with_local_runtime_and_credential_store(
+        local_runtime: CoreEngineRuntime,
+        config: RouterConfig,
+        credential_store: Arc<dyn CredentialStore>,
+    ) -> Self {
         let (frame_tx, _) = broadcast::channel(UNIFIED_FRAME_BROADCAST_CAP);
         let (latest_tx, latest_rx) = watch::channel(None);
         let initial_badge = initial_badge_for_mode(config.initial_mode);
@@ -246,6 +313,7 @@ impl EngineSourceRouter {
             cloud_latency_ms: None,
             local_engine_active: initial_local_active,
             last_error: None,
+            credential_warning: None,
         };
         let (status_tx, status_rx) = watch::channel(initial_state);
         let (action_tx, action_rx) = mpsc::channel(64);
@@ -254,6 +322,7 @@ impl EngineSourceRouter {
         let inner = Arc::new(RouterShared {
             config,
             local_runtime,
+            credential_store,
             active_cloud: RwLock::new(None),
             saved_cloud_config: RwLock::new(None),
             local_preferred_work_mode: RwLock::new(EngineWorkMode::Auto),
@@ -284,7 +353,105 @@ impl EngineSourceRouter {
             local_shutdown_tx,
         ));
 
-        Self { inner }
+        let router = Self { inner };
+        router.maybe_spawn_startup_auto_connect();
+        router
+    }
+
+    fn maybe_spawn_startup_auto_connect(&self) {
+        if self.inner.config.initial_mode == RunMode::LocalOnly {
+            return;
+        }
+        let storage = self.inner.local_runtime.storage();
+        let Ok(Some(auto_flag)) = storage.get_kv(KV_CLOUD_AUTO_CONNECT) else {
+            return;
+        };
+        if auto_flag.trim() != "1" {
+            return;
+        }
+        let Ok(Some(raw_cfg)) = storage.get_kv(KV_CLOUD_SAVED_CONFIG) else {
+            return;
+        };
+        let Ok(saved) = serde_json::from_str::<PersistedCloudConfig>(&raw_cfg) else {
+            return;
+        };
+        let canonical_addr = canonical_endpoint_addr(&saved.addr);
+        let trimmed_user = saved.username.trim().to_string();
+        if canonical_addr.is_empty() || trimmed_user.is_empty() {
+            return;
+        }
+
+        let router = self.clone();
+        tokio::spawn(async move {
+            if router.connection_state().run_mode == RunMode::LocalOnly {
+                return;
+            }
+            let Ok(Some(password)) = router
+                .load_cloud_password(&canonical_addr, &trimmed_user)
+                .await
+            else {
+                return;
+            };
+            if password.is_empty() {
+                return;
+            }
+            let cfg = CloudConnectionConfig {
+                addr: canonical_addr,
+                username: trimmed_user,
+                password,
+                device_name: saved.device_name,
+                expected_server_fingerprint: saved.expected_server_fingerprint,
+            };
+            if let Err(err) = router.connect_cloud(cfg).await {
+                if !matches!(err, RouterError::StaleConnectionAttempt) {
+                    let _ = router
+                        .inner
+                        .action_tx
+                        .send(SupervisorAction::StartupAutoConnectFailed {
+                            reason: err.to_string(),
+                        })
+                        .await;
+                }
+            }
+        });
+    }
+
+    async fn load_cloud_password(
+        &self,
+        canonical_addr: &str,
+        username: &str,
+    ) -> Result<Option<String>, String> {
+        let store = self.inner.credential_store.clone();
+        let account = cloud_account_key(canonical_addr, username);
+        tokio::task::spawn_blocking(move || store.get(CREDENTIAL_SERVICE, &account))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
+    async fn save_cloud_password(
+        &self,
+        canonical_addr: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<(), String> {
+        let store = self.inner.credential_store.clone();
+        let account = cloud_account_key(canonical_addr, username);
+        let secret = password.to_string();
+        tokio::task::spawn_blocking(move || store.set(CREDENTIAL_SERVICE, &account, &secret))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
+    async fn delete_cloud_password(
+        &self,
+        canonical_addr: &str,
+        username: &str,
+    ) -> Result<(), String> {
+        let store = self.inner.credential_store.clone();
+        let account = cloud_account_key(canonical_addr, username);
+        tokio::task::spawn_blocking(move || store.delete(CREDENTIAL_SERVICE, &account))
+            .await
+            .map_err(|e| e.to_string())?
     }
 
     /// Returns the most recent `RadarFrame` from whichever source is currently active.
@@ -349,6 +516,17 @@ impl EngineSourceRouter {
             )));
         }
         config.addr = canonical_addr.clone();
+        config.username = config.username.trim().to_string();
+        if config.password.is_empty() && !config.username.is_empty() {
+            if let Ok(Some(saved_pw)) = self
+                .load_cloud_password(&canonical_addr, &config.username)
+                .await
+            {
+                if !saved_pw.is_empty() {
+                    config.password = saved_pw;
+                }
+            }
+        }
         let tofu_key = format!("tofu_server_fp:{canonical_addr}");
         // F2: Advance monotonic connection generation on EVERY new direct connect attempt so
         // overlapping connect A vs connect B or stale failback probes can NEVER share an epoch!
@@ -406,13 +584,86 @@ impl EngineSourceRouter {
             .action_tx
             .send(SupervisorAction::InstallCloud {
                 attempt_gen,
-                config,
+                config: config.clone(),
                 client,
                 reply: reply_tx,
             })
             .await
             .map_err(|_| RouterError::RouterStopped)?;
-        reply_rx.await.map_err(|_| RouterError::RouterStopped)?
+        let mut snapshot = reply_rx.await.map_err(|_| RouterError::RouterStopped)??;
+
+        if attempt_gen == self.inner.conn_generation.load(Ordering::SeqCst)
+            && self
+                .save_cloud_password(&config.addr, &config.username, &config.password)
+                .await
+                .is_err()
+        {
+            snapshot.credential_warning = Some(KEYCHAIN_WRITE_WARNING.to_string());
+        }
+
+        Ok(snapshot)
+    }
+
+    /// Reads non-secret persisted cloud connection configuration (`cloud_saved_config` and
+    /// `cloud_auto_connect`) plus whether a password exists in the OS credential store.
+    /// Never returns the password itself.
+    pub async fn get_saved_cloud_config(&self) -> Result<Option<SavedCloudConfig>, RouterError> {
+        let storage = self.inner.local_runtime.storage();
+        let raw_cfg = storage
+            .get_kv(KV_CLOUD_SAVED_CONFIG)
+            .map_err(|e| RouterError::LocalOperation(e.to_string()))?;
+        let Some(raw_cfg) = raw_cfg else {
+            return Ok(None);
+        };
+        let Ok(persisted) = serde_json::from_str::<PersistedCloudConfig>(&raw_cfg) else {
+            return Ok(None);
+        };
+        let auto_connect = storage
+            .get_kv(KV_CLOUD_AUTO_CONNECT)
+            .map_err(|e| RouterError::LocalOperation(e.to_string()))?
+            .is_some_and(|v| v.trim() == "1");
+        let canonical_addr = canonical_endpoint_addr(&persisted.addr);
+        let has_saved_password = if !canonical_addr.is_empty() && !persisted.username.trim().is_empty() {
+            matches!(
+                self.load_cloud_password(&canonical_addr, &persisted.username)
+                    .await,
+                Ok(Some(pw)) if !pw.is_empty()
+            )
+        } else {
+            false
+        };
+        Ok(Some(SavedCloudConfig {
+            addr: persisted.addr,
+            username: persisted.username,
+            device_name: persisted.device_name,
+            has_saved_password,
+            auto_connect,
+        }))
+    }
+
+    /// Deletes persisted cloud configuration (`cloud_saved_config`, `cloud_auto_connect`) and
+    /// removes the stored password from the OS credential store.
+    pub async fn forget_saved_cloud_config(&self) -> Result<(), RouterError> {
+        let storage = self.inner.local_runtime.storage();
+        let saved_identity = storage
+            .get_kv(KV_CLOUD_SAVED_CONFIG)
+            .map_err(|e| RouterError::LocalOperation(e.to_string()))?
+            .and_then(|raw| serde_json::from_str::<PersistedCloudConfig>(&raw).ok())
+            .map(|p| (p.addr, p.username));
+
+        storage
+            .delete_kvs(&[KV_CLOUD_SAVED_CONFIG, KV_CLOUD_AUTO_CONNECT])
+            .map_err(|e| RouterError::LocalOperation(e.to_string()))?;
+
+        if let Some((addr, username)) = saved_identity {
+            let canonical_addr = canonical_endpoint_addr(&addr);
+            if !canonical_addr.is_empty() && !username.trim().is_empty() {
+                self.delete_cloud_password(&canonical_addr, &username)
+                    .await
+                    .map_err(RouterError::LocalOperation)?;
+            }
+        }
+        Ok(())
     }
 
     /// Disconnects the active cloud session and clears saved auto-reconnect credentials.
@@ -802,7 +1053,23 @@ async fn run_supervisor_task(
                             st.run_mode = RunMode::CloudPreferred;
                         }
                         st.cloud_config = Some(config.clone());
-                        *shared.write_saved_config() = Some(config);
+                        *shared.write_saved_config() = Some(config.clone());
+                        let persisted = PersistedCloudConfig {
+                            addr: config.addr.clone(),
+                            username: config.username.clone(),
+                            device_name: if config.device_name.trim().is_empty() {
+                                "Piranha-Desktop".to_string()
+                            } else {
+                                config.device_name.trim().to_string()
+                            },
+                            expected_server_fingerprint: config.expected_server_fingerprint.clone(),
+                        };
+                        if let Ok(json) = serde_json::to_string(&persisted) {
+                            let _ = shared.local_runtime.storage().set_kvs(&[
+                                (KV_CLOUD_SAVED_CONFIG, &json),
+                                (KV_CLOUD_AUTO_CONNECT, "1"),
+                            ]);
+                        }
                         install_active_cloud(&shared, &mut st, &local_wake_tx, client).await;
                         let snapshot = publish_status(&shared, &st);
                         let _ = reply.send(Ok(snapshot));
@@ -811,6 +1078,10 @@ async fn run_supervisor_task(
                         shared.conn_generation.fetch_add(1, Ordering::SeqCst);
                         st.cloud_config = None;
                         *shared.write_saved_config() = None;
+                        let _ = shared
+                            .local_runtime
+                            .storage()
+                            .set_kv(KV_CLOUD_AUTO_CONNECT, "0");
                         clear_cloud_client(&shared, &mut st);
                         st.last_error = None;
                         match st.run_mode {
@@ -844,6 +1115,11 @@ async fn run_supervisor_task(
                         st.velocity_window_secs = velocity_window_secs;
                         if let Some(cloud) = st.cloud.as_ref() {
                             let _ = cloud.subscribe_radar(filter_st, velocity_window_secs).await;
+                        }
+                    }
+                    SupervisorAction::StartupAutoConnectFailed { reason } => {
+                        if st.cloud.is_none() {
+                            handle_cloud_failure(&shared, &mut st, &local_wake_tx, reason).await;
                         }
                     }
                 }
@@ -1135,6 +1411,7 @@ fn publish_status(shared: &Arc<RouterShared>, st: &SupervisorState) -> RouterCon
         cloud_latency_ms,
         local_engine_active: st.local_active,
         last_error: st.last_error.clone(),
+        credential_warning: None,
     };
     let _ = shared.status_tx.send(state.clone());
     state
@@ -1943,5 +2220,261 @@ mod tests {
 
         rogue_server.shutdown().await;
         router.shutdown().await;
+    }
+
+    fn build_in_memory_runtime_with_storage(
+        tag: &'static str,
+        storage: Arc<CoreStorage>,
+        badge: EngineSourceBadge,
+    ) -> CoreEngineRuntime {
+        let coord = Arc::new(ProviderCoordinator::with_backend(
+            Arc::new(FastDeterministicBackend { tag }),
+            Duration::from_millis(500),
+        ));
+        CoreEngineRuntime::initialize_from_storage(storage, coord, badge).unwrap()
+    }
+
+    #[tokio::test]
+    async fn cloud_config_persistence_startup_reconnect_empty_password_disconnect_forget_and_keychain_fallback() {
+        use crate::credential_store::InMemoryCredentialStore;
+
+        let cloud_runtime = build_in_memory_runtime(
+            "cloud-persist",
+            EngineSourceBadge::CloudConnected {
+                latency_ms: 1,
+                node_name: "持久化测试节点".to_string(),
+            },
+        );
+        let auth = Arc::new(
+            AuthManager::new_with_credentials(
+                cloud_runtime.storage().clone(),
+                "admin",
+                "SecretVault#2026",
+            )
+            .unwrap(),
+        );
+        let server = PiranhaTcpServer::bind(
+            ServerConfig::new("127.0.0.1:0", "持久化测试节点"),
+            cloud_runtime.clone(),
+            auth.clone(),
+        )
+        .await
+        .unwrap();
+        let addr_str = server.local_addr().to_string();
+        let server_fp = server.server_fingerprint();
+
+        let shared_storage = Arc::new(CoreStorage::open_in_memory().unwrap());
+        let fake_store = Arc::new(InMemoryCredentialStore::new());
+
+        let local_rt1 = build_in_memory_runtime_with_storage(
+            "local-p1",
+            shared_storage.clone(),
+            EngineSourceBadge::LocalStandalone,
+        );
+        let router1 = EngineSourceRouter::with_local_runtime_and_credential_store(
+            local_rt1,
+            RouterConfig::default(),
+            fake_store.clone(),
+        );
+
+        // 1. Successful connect persists non-secret config in SQLite KV and password in credential store.
+        let conn1 = router1
+            .connect_cloud(CloudConnectionConfig {
+                addr: addr_str.clone(),
+                username: "admin".to_string(),
+                password: "SecretVault#2026".to_string(),
+                device_name: "Win-Desktop-01".to_string(),
+                expected_server_fingerprint: Some(server_fp.clone()),
+            })
+            .await
+            .unwrap();
+        assert!(conn1.credential_warning.is_none());
+
+        let saved_json = shared_storage
+            .get_kv(KV_CLOUD_SAVED_CONFIG)
+            .unwrap()
+            .expect("cloud_saved_config must exist after connect");
+        assert!(
+            !saved_json.contains("SecretVault#2026"),
+            "raw password must NEVER appear in SQLite KV"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&saved_json).unwrap();
+        assert!(
+            parsed.get("password").is_none(),
+            "cloud_saved_config JSON must NOT have a password key"
+        );
+        assert_eq!(parsed["addr"], addr_str.to_ascii_lowercase());
+        assert_eq!(parsed["username"], "admin");
+        assert_eq!(parsed["device_name"], "Win-Desktop-01");
+        assert_eq!(parsed["expected_server_fingerprint"], server_fp);
+        assert_eq!(
+            shared_storage.get_kv(KV_CLOUD_AUTO_CONNECT).unwrap().as_deref(),
+            Some("1")
+        );
+
+        let account = cloud_account_key(&addr_str.to_ascii_lowercase(), "admin");
+        assert_eq!(
+            fake_store.get(CREDENTIAL_SERVICE, &account).unwrap().as_deref(),
+            Some("SecretVault#2026")
+        );
+
+        let summary = router1.get_saved_cloud_config().await.unwrap().unwrap();
+        assert!(summary.has_saved_password);
+        assert!(summary.auto_connect);
+        assert_eq!(summary.username, "admin");
+        assert_eq!(summary.device_name, "Win-Desktop-01");
+        let summary_json = serde_json::to_string(&summary).unwrap();
+        assert!(!summary_json.contains("SecretVault#2026"));
+
+        // 2. Disconnect keeps saved fields + keychain password, sets cloud_auto_connect = "0".
+        router1.disconnect_cloud().await.unwrap();
+        assert_eq!(
+            shared_storage.get_kv(KV_CLOUD_AUTO_CONNECT).unwrap().as_deref(),
+            Some("0")
+        );
+        assert!(shared_storage.get_kv(KV_CLOUD_SAVED_CONFIG).unwrap().is_some());
+        assert_eq!(
+            fake_store.get(CREDENTIAL_SERVICE, &account).unwrap().as_deref(),
+            Some("SecretVault#2026")
+        );
+        let after_disc = router1.get_saved_cloud_config().await.unwrap().unwrap();
+        assert!(after_disc.has_saved_password);
+        assert!(!after_disc.auto_connect);
+
+        // 3. Connecting with an empty password pulls the saved password from credential store.
+        let conn_empty_pw = router1
+            .connect_cloud(CloudConnectionConfig {
+                addr: addr_str.clone(),
+                username: "admin".to_string(),
+                password: String::new(),
+                device_name: "Win-Desktop-01".to_string(),
+                expected_server_fingerprint: None,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            conn_empty_pw.source_badge,
+            EngineSourceBadge::CloudConnected { .. }
+        ));
+        assert_eq!(
+            shared_storage.get_kv(KV_CLOUD_AUTO_CONNECT).unwrap().as_deref(),
+            Some("1")
+        );
+        router1.shutdown().await;
+
+        // 4. Startup auto-connect: new router with same storage + fake credential store auto-connects.
+        let local_rt2 = build_in_memory_runtime_with_storage(
+            "local-p2",
+            shared_storage.clone(),
+            EngineSourceBadge::LocalStandalone,
+        );
+        let router2 = EngineSourceRouter::with_local_runtime_and_credential_store(
+            local_rt2,
+            RouterConfig::default(),
+            fake_store.clone(),
+        );
+        let mut status2_rx = router2.subscribe_status();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if matches!(
+                    status2_rx.borrow().source_badge,
+                    EngineSourceBadge::CloudConnected { .. }
+                ) {
+                    break;
+                }
+                status2_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("startup auto-connect must reach CloudConnected");
+        router2.shutdown().await;
+
+        // 5. Startup auto-connect failure falls back to local engine without error/modal.
+        server.shutdown().await;
+        let local_rt3 = build_in_memory_runtime_with_storage(
+            "local-p3",
+            shared_storage.clone(),
+            EngineSourceBadge::LocalStandalone,
+        );
+        let router3 = EngineSourceRouter::with_local_runtime_and_credential_store(
+            local_rt3,
+            RouterConfig {
+                connect_timeout_ms: 400,
+                ..RouterConfig::default()
+            },
+            fake_store.clone(),
+        );
+        let mut status3_rx = router3.subscribe_status();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let st = status3_rx.borrow().clone();
+                if st.local_engine_active
+                    && matches!(st.source_badge, EngineSourceBadge::LocalFailoverActive { .. })
+                {
+                    break;
+                }
+                status3_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("startup auto-connect failure must fall back to LocalFailoverActive");
+
+        // 6. Forget deletes cloud_saved_config, cloud_auto_connect, and keychain entry.
+        router3.forget_saved_cloud_config().await.unwrap();
+        assert_eq!(shared_storage.get_kv(KV_CLOUD_SAVED_CONFIG).unwrap(), None);
+        assert_eq!(shared_storage.get_kv(KV_CLOUD_AUTO_CONNECT).unwrap(), None);
+        assert_eq!(fake_store.get(CREDENTIAL_SERVICE, &account).unwrap(), None);
+        assert_eq!(router3.get_saved_cloud_config().await.unwrap(), None);
+        router3.shutdown().await;
+
+        // 7. Keychain write failure is non-fatal: connection works, non-secret fields saved, warning returned.
+        let server2 = PiranhaTcpServer::bind(
+            ServerConfig::new("127.0.0.1:0", "钥匙串降级节点"),
+            cloud_runtime,
+            auth,
+        )
+        .await
+        .unwrap();
+        let addr2 = server2.local_addr().to_string();
+        let fp2 = server2.server_fingerprint();
+
+        let failing_store = Arc::new(InMemoryCredentialStore::new());
+        failing_store.set_fail_writes(true);
+        let storage4 = Arc::new(CoreStorage::open_in_memory().unwrap());
+        let local_rt4 = build_in_memory_runtime_with_storage(
+            "local-p4",
+            storage4.clone(),
+            EngineSourceBadge::LocalStandalone,
+        );
+        let router4 = EngineSourceRouter::with_local_runtime_and_credential_store(
+            local_rt4,
+            RouterConfig::default(),
+            failing_store,
+        );
+
+        let conn4 = router4
+            .connect_cloud(CloudConnectionConfig {
+                addr: addr2,
+                username: "admin".to_string(),
+                password: "SecretVault#2026".to_string(),
+                device_name: "Mac-Test".to_string(),
+                expected_server_fingerprint: Some(fp2),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            conn4.source_badge,
+            EngineSourceBadge::CloudConnected { .. }
+        ));
+        assert_eq!(
+            conn4.credential_warning.as_deref(),
+            Some(KEYCHAIN_WRITE_WARNING)
+        );
+        assert!(storage4.get_kv(KV_CLOUD_SAVED_CONFIG).unwrap().is_some());
+        let saved4 = router4.get_saved_cloud_config().await.unwrap().unwrap();
+        assert!(!saved4.has_saved_password);
+
+        server2.shutdown().await;
+        router4.shutdown().await;
     }
 }

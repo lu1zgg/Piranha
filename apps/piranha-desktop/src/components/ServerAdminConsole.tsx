@@ -14,6 +14,7 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
+import { getSavedCloudConfig } from '../api/tauriBridge';
 import { useWorkstationStore } from '../stores/useWorkstationStore';
 import type { EngineWorkMode, RunMode, StrategyConfig } from '../types/piranha';
 
@@ -32,6 +33,9 @@ export function ServerAdminConsole() {
   const runAdminCommand = useWorkstationStore((s) => s.runAdminCommand);
   const handleConnectCloud = useWorkstationStore((s) => s.handleConnectCloud);
   const handleDisconnectCloud = useWorkstationStore((s) => s.handleDisconnectCloud);
+  const handleForgetSavedCloudConfig = useWorkstationStore(
+    (s) => s.handleForgetSavedCloudConfig,
+  );
   const handleRunModeChange = useWorkstationStore((s) => s.handleRunModeChange);
   const handleSyncLocalDictToCloud = useWorkstationStore(
     (s) => s.handleSyncLocalDictToCloud,
@@ -44,7 +48,11 @@ export function ServerAdminConsole() {
   const [expectedFingerprint, setExpectedFingerprint] = useState('');
   const [probingFp, setProbingFp] = useState(false);
   const [probeNotice, setProbeNotice] = useState<string | null>(null);
-  const [deviceName] = useState('Piranha-Desktop');
+  const [deviceName, setDeviceName] = useState('Piranha-Desktop');
+  const [hasSavedPassword, setHasSavedPassword] = useState(false);
+  const [savedAccount, setSavedAccount] = useState<{ addr: string; username: string } | null>(
+    null,
+  );
 
   // Panel 3: THS cookie input
   const [thsCookieInput, setThsCookieInput] = useState('');
@@ -58,6 +66,29 @@ export function ServerAdminConsole() {
   const [newUsername, setNewUsername] = useState('');
   const [oldPassword, setOldPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    void getSavedCloudConfig()
+      .then((saved) => {
+        if (!active || !saved) return;
+        setAddr(saved.addr);
+        setUsername(saved.username);
+        setDeviceName(saved.device_name || 'Piranha-Desktop');
+        setHasSavedPassword(saved.has_saved_password);
+        setSavedAccount({
+          addr: saved.addr.trim().toLowerCase(),
+          username: saved.username.trim(),
+        });
+        setPassword('');
+      })
+      .catch(() => {
+        // non-fatal
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!adminOverview) {
@@ -100,7 +131,36 @@ export function ServerAdminConsole() {
       device_name: deviceName,
       expected_server_fingerprint: trimmedFp ? trimmedFp : null,
     });
+    try {
+      const saved = await getSavedCloudConfig();
+      if (saved) {
+        setHasSavedPassword(saved.has_saved_password);
+        setSavedAccount({
+          addr: saved.addr.trim().toLowerCase(),
+          username: saved.username.trim(),
+        });
+      }
+    } catch {
+      // non-fatal
+    }
   };
+
+  const onForgetSaved = async () => {
+    await handleForgetSavedCloudConfig();
+    setHasSavedPassword(false);
+    setSavedAccount(null);
+    setAddr('');
+    setUsername('');
+    setPassword('');
+    setExpectedFingerprint('');
+    setDeviceName('Piranha-Desktop');
+  };
+
+  const showSavedPasswordPlaceholder =
+    hasSavedPassword &&
+    savedAccount !== null &&
+    addr.trim().toLowerCase() === savedAccount.addr &&
+    username.trim() === savedAccount.username;
 
   const addStopword = () => {
     const word = newStopword.trim();
@@ -180,10 +240,14 @@ export function ServerAdminConsole() {
             type="password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
-            placeholder="管理员密码"
+            placeholder={
+              showSavedPasswordPlaceholder
+                ? '已保存（留空则使用已保存密码）'
+                : '管理员密码'
+            }
             aria-label="管理员密码"
             data-testid="admin-password-input"
-            className="piranha-input w-[125px]"
+            className="piranha-input w-[180px]"
           />
           <input
             type="text"
@@ -237,6 +301,17 @@ export function ServerAdminConsole() {
           >
             <LogOut className="w-3.5 h-3.5" strokeWidth={1.5} />
             <span>断开</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={adminBusy}
+            onClick={() => void onForgetSaved()}
+            data-testid="admin-forget-btn"
+            className="piranha-btn text-[length:var(--fs-xs)]"
+          >
+            <Trash2 className="w-3 h-3" strokeWidth={1.5} />
+            <span>忘记已保存的服务器</span>
           </button>
         </div>
 

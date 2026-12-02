@@ -8,6 +8,7 @@ import type {
   RadarFrame,
   ReplayDaySummary,
   RunMode,
+  SavedCloudConfig,
   StaticDictSyncResult,
   StockInspectorDetail,
 } from '../types/piranha';
@@ -74,6 +75,21 @@ export async function disconnectCloud(): Promise<ConnectionStatusSnapshot> {
     return invoke<ConnectionStatusSnapshot>('disconnect_cloud');
   }
   return mockBackend.disconnectCloud();
+}
+
+export async function getSavedCloudConfig(): Promise<SavedCloudConfig | null> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return invoke<SavedCloudConfig | null>('get_saved_cloud_config');
+  }
+  return null;
+}
+
+export async function forgetSavedCloudConfig(): Promise<void> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke<void>('forget_saved_cloud_config');
+  }
 }
 
 export async function updateRadarSubscription(

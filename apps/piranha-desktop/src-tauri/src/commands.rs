@@ -10,7 +10,9 @@ use crate::cloud_client::CloudConnectionConfig;
 use crate::os_bridge::{
     dispatch_stock_linkage, ExternalTerminalTarget, LinkageDispatchResult,
 };
-use crate::router::{EngineSourceRouter, RouterConnectionState, StaticDictSyncResult};
+use crate::router::{
+    EngineSourceRouter, RouterConnectionState, SavedCloudConfig, StaticDictSyncResult,
+};
 
 /// Webview label for the primary workstation window (the ONLY window allowed to invoke
 /// privileged connection, admin, or mode-control commands, `N6`).
@@ -220,7 +222,8 @@ pub async fn connect_cloud(
         .map_err(|e| e.to_string())
 }
 
-/// Disconnects from the remote `piranha-server` and clears saved auto-reconnect credentials.
+/// Disconnects from the remote `piranha-server` and disables startup auto-reconnect while
+/// preserving non-secret form fields and keychain credentials.
 #[tauri::command]
 pub async fn disconnect_cloud(
     window: WebviewWindow,
@@ -230,6 +233,36 @@ pub async fn disconnect_cloud(
     state
         .router
         .disconnect_cloud()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Returns non-secret saved cloud connection fields plus whether a saved password exists
+/// in the OS credential store (never returns the password).
+#[tauri::command]
+pub async fn get_saved_cloud_config(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Option<SavedCloudConfig>, String> {
+    require_main_window(&window)?;
+    state
+        .router
+        .get_saved_cloud_config()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Deletes saved cloud connection fields (`cloud_saved_config`, `cloud_auto_connect`) and
+/// removes the stored password from the OS credential store.
+#[tauri::command]
+pub async fn forget_saved_cloud_config(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    require_main_window(&window)?;
+    state
+        .router
+        .forget_saved_cloud_config()
         .await
         .map_err(|e| e.to_string())
 }
@@ -349,8 +382,10 @@ pub fn dispatch_external_linkage(
 }
 
 /// Opens (or focuses if already open) the frameless Always-on-Top `MiniHud` secondary window.
+///
+/// Must be `async` so Tauri v2 does not deadlock WebView2 window creation on Windows.
 #[tauri::command]
-pub fn open_mini_hud(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
+pub async fn open_mini_hud(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
     require_main_window(&window)?;
     if let Some(existing) = app.get_webview_window(MINI_HUD_WINDOW_LABEL) {
         existing.show().map_err(|e| e.to_string())?;
@@ -369,6 +404,7 @@ pub fn open_mini_hud(window: WebviewWindow, app: AppHandle) -> Result<(), String
     .decorations(false)
     .always_on_top(true)
     .resizable(true)
+    .background_color(tauri::window::Color(0x0A, 0x0C, 0x0F, 0xFF))
     .build()
     .map_err(|e| e.to_string())?;
 
@@ -377,7 +413,7 @@ pub fn open_mini_hud(window: WebviewWindow, app: AppHandle) -> Result<(), String
 
 /// Closes the `MiniHud` secondary window if currently open.
 #[tauri::command]
-pub fn close_mini_hud(app: AppHandle) -> Result<(), String> {
+pub async fn close_mini_hud(app: AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window(MINI_HUD_WINDOW_LABEL) {
         win.close().map_err(|e| e.to_string())?;
     }
@@ -386,7 +422,7 @@ pub fn close_mini_hud(app: AppHandle) -> Result<(), String> {
 
 /// Toggles the Always-on-Top pinning state of the `MiniHud` window.
 #[tauri::command]
-pub fn set_mini_hud_always_on_top(app: AppHandle, always_on_top: bool) -> Result<(), String> {
+pub async fn set_mini_hud_always_on_top(app: AppHandle, always_on_top: bool) -> Result<(), String> {
     let win = app
         .get_webview_window(MINI_HUD_WINDOW_LABEL)
         .ok_or_else(|| "MiniHUD 悬浮窗尚未打开".to_string())?;

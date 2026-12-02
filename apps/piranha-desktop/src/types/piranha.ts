@@ -434,6 +434,14 @@ export interface CloudConnectionConfig {
   expected_server_fingerprint?: string | null;
 }
 
+export interface SavedCloudConfig {
+  addr: string;
+  username: string;
+  device_name: string;
+  has_saved_password: boolean;
+  auto_connect: boolean;
+}
+
 export interface ConnectionStatusSnapshot {
   run_mode: RunMode;
   source_badge: EngineSourceBadge;
@@ -444,6 +452,7 @@ export interface ConnectionStatusSnapshot {
   cloud_latency_ms: number | null;
   local_engine_active: boolean;
   last_error: string | null;
+  credential_warning?: string | null;
 }
 
 export interface StaticDictSyncResult {

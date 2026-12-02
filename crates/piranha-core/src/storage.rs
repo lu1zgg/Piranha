@@ -993,6 +993,24 @@ impl CoreStorage {
         tx.commit()?;
         Ok(())
     }
+
+    /// Deletes a generic metadata entry from `kv_meta` by `key`.
+    pub fn delete_kv(&self, key: &str) -> StorageResult<()> {
+        let conn = self.lock_conn()?;
+        conn.execute("DELETE FROM kv_meta WHERE key = ?1;", params![key])?;
+        Ok(())
+    }
+
+    /// Atomically deletes multiple keys from `kv_meta` inside a single SQLite transaction.
+    pub fn delete_kvs(&self, keys: &[&str]) -> StorageResult<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        for &key in keys {
+            tx.execute("DELETE FROM kv_meta WHERE key = ?1;", params![key])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 fn get_kv_conn(conn: &Connection, key: &str) -> StorageResult<Option<String>> {
@@ -1550,5 +1568,18 @@ mod tests {
         );
         let catl = merged_entries.iter().find(|e| e.code == "300750").unwrap();
         assert_eq!(catl.concepts, vec!["固态电池".to_string(), "储能".to_string()]);
+    }
+
+    #[test]
+    fn kv_set_get_delete_roundtrip() {
+        let store = CoreStorage::open_in_memory().unwrap();
+        store.set_kvs(&[("k1", "v1"), ("k2", "v2"), ("k3", "v3")]).unwrap();
+        assert_eq!(store.get_kv("k1").unwrap().as_deref(), Some("v1"));
+        store.delete_kv("k1").unwrap();
+        assert_eq!(store.get_kv("k1").unwrap(), None);
+        assert_eq!(store.get_kv("k2").unwrap().as_deref(), Some("v2"));
+        store.delete_kvs(&["k2", "k3"]).unwrap();
+        assert_eq!(store.get_kv("k2").unwrap(), None);
+        assert_eq!(store.get_kv("k3").unwrap(), None);
     }
 }

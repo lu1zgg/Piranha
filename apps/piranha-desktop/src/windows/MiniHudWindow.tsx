@@ -16,6 +16,7 @@ import {
 interface MiniPoolColumnProps {
   title: string;
   entries: MiniHudEntry[];
+  emptyLabel: string;
   tone: 'up' | 'warn' | 'down';
   testId: string;
   onSelect: (code: string) => void;
@@ -24,6 +25,7 @@ interface MiniPoolColumnProps {
 function MiniPoolColumn({
   title,
   entries,
+  emptyLabel,
   tone,
   testId,
   onSelect,
@@ -50,7 +52,7 @@ function MiniPoolColumn({
       <div className="flex-1 min-h-0 piranha-scroll divide-y divide-[var(--line)]">
         {entries.length === 0 ? (
           <div className="py-4 text-center text-[10px] text-[var(--text-3)]">
-            暂无标的
+            {emptyLabel}
           </div>
         ) : (
           entries.map((item) => (
@@ -92,29 +94,50 @@ export function MiniHudWindow() {
   const [frame, setFrame] = useState<RadarFrame | null>(null);
   const [pinned, setPinned] = useState(true);
   const [opacity, setOpacity] = useState(96);
+  const [ipcError, setIpcError] = useState<string | null>(null);
 
   useEffect(() => {
     let cleanup: (() => void) | undefined;
     let active = true;
 
-    void getLatestFrame().then((initial) => {
-      if (active && initial) {
-        setFrame(initial);
-      }
-    });
+    void getLatestFrame()
+      .then((initial) => {
+        if (active && initial) {
+          setFrame(initial);
+          setIpcError(null);
+        }
+      })
+      .catch((err) => {
+        if (active) {
+          setIpcError(
+            `行情拉取失败: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      });
 
     void subscribeWorkstationEvents({
       onFrame: (nextFrame) => {
-        if (active) setFrame(nextFrame);
+        if (active) {
+          setFrame(nextFrame);
+          setIpcError(null);
+        }
       },
       onStatus: () => {},
-    }).then((unlisten) => {
-      if (active) {
-        cleanup = unlisten;
-      } else {
-        unlisten();
-      }
-    });
+    })
+      .then((unlisten) => {
+        if (active) {
+          cleanup = unlisten;
+        } else {
+          unlisten();
+        }
+      })
+      .catch((err) => {
+        if (active) {
+          setIpcError(
+            `事件订阅失败: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      });
 
     return () => {
       active = false;
@@ -127,8 +150,20 @@ export function MiniHudWindow() {
     setPinned(next);
     try {
       await setMiniHudAlwaysOnTop(next);
-    } catch {
-      // ignore outside Tauri
+    } catch (err) {
+      setIpcError(
+        `置顶切换失败: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  };
+
+  const handleClose = async () => {
+    try {
+      await closeMiniHud();
+    } catch (err) {
+      setIpcError(
+        `关闭窗口失败: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   };
 
@@ -137,6 +172,7 @@ export function MiniHudWindow() {
   };
 
   const hud = frame?.mini_hud;
+  const emptyLabel = frame === null ? '等待行情数据…' : '暂无标的';
 
   return (
     <div
@@ -194,7 +230,7 @@ export function MiniHudWindow() {
 
           <button
             type="button"
-            onClick={() => void closeMiniHud()}
+            onClick={() => void handleClose()}
             aria-label="关闭 MiniHUD"
             data-testid="mini-hud-close-btn"
             className="w-[20px] h-[20px] rounded-[3px] border border-[var(--line)] bg-[var(--bg-canvas)] hover:border-[var(--up)] hover:text-[var(--up)] text-[var(--text-2)] flex items-center justify-center cursor-pointer"
@@ -204,11 +240,23 @@ export function MiniHudWindow() {
         </div>
       </header>
 
+      {ipcError && (
+        <div
+          role="alert"
+          data-testid="mini-hud-ipc-error"
+          className="shrink-0 px-2 py-1 bg-[var(--bg-header)] hairline-b text-[10px] text-[var(--warn)] truncate"
+          title={ipcError}
+        >
+          {ipcError}
+        </div>
+      )}
+
       {/* Ultra-compact 3-Pool Matrix */}
       <main className="flex-1 min-h-0 grid grid-cols-3 bg-[var(--bg-pane)] overflow-hidden">
         <MiniPoolColumn
           title="实时封板池"
           entries={hud?.sealed_pool ?? []}
+          emptyLabel={emptyLabel}
           tone="up"
           testId="mini-pool-sealed"
           onSelect={handleSelectStock}
@@ -216,6 +264,7 @@ export function MiniHudWindow() {
         <MiniPoolColumn
           title="今日炸板池"
           entries={hud?.broken_pool ?? []}
+          emptyLabel={emptyLabel}
           tone="warn"
           testId="mini-pool-broken"
           onSelect={handleSelectStock}
@@ -223,6 +272,7 @@ export function MiniHudWindow() {
         <MiniPoolColumn
           title="断板退潮池"
           entries={hud?.retreat_pool ?? []}
+          emptyLabel={emptyLabel}
           tone="down"
           testId="mini-pool-retreat"
           onSelect={handleSelectStock}

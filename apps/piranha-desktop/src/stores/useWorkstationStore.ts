@@ -3,6 +3,7 @@ import {
   connectCloud,
   disconnectCloud,
   executeAdminCommand,
+  forgetSavedCloudConfig,
   getConnectionState,
   getLatestFrame,
   inspectStock,
@@ -69,6 +70,7 @@ export interface WorkstationStoreState {
   runAdminCommand: (cmd: AdminCommand) => Promise<void>;
   handleConnectCloud: (cfg: CloudConnectionConfig) => Promise<void>;
   handleDisconnectCloud: () => Promise<void>;
+  handleForgetSavedCloudConfig: () => Promise<void>;
   handleRunModeChange: (mode: RunMode) => Promise<void>;
   handleSyncLocalDictToCloud: () => Promise<void>;
   setReplayDate: (date: string) => void;
@@ -340,10 +342,12 @@ export const useWorkstationStore = create<WorkstationStoreState>((set, get) => (
       const nextConn = await connectCloud(cfg);
       set({
         connectionState: nextConn,
-        statusBanner: {
-          tone: 'info',
-          text: `PRNH 加密长连接已建立: ${cfg.addr}`,
-        },
+        statusBanner: nextConn.credential_warning
+          ? { tone: 'warn', text: nextConn.credential_warning }
+          : {
+              tone: 'info',
+              text: `PRNH 加密长连接已建立: ${cfg.addr}`,
+            },
       });
       await get().refreshAdminOverview();
     } catch (err) {
@@ -365,6 +369,25 @@ export const useWorkstationStore = create<WorkstationStoreState>((set, get) => (
       set({
         connectionState: nextConn,
         statusBanner: { tone: 'warn', text: '已断开云端节点连接' },
+      });
+    } catch (err) {
+      set({
+        statusBanner: {
+          tone: 'error',
+          text: err instanceof Error ? err.message : String(err),
+        },
+      });
+    } finally {
+      set({ adminBusy: false });
+    }
+  },
+
+  handleForgetSavedCloudConfig: async () => {
+    set({ adminBusy: true });
+    try {
+      await forgetSavedCloudConfig();
+      set({
+        statusBanner: { tone: 'info', text: '已忘记已保存的云端服务器配置' },
       });
     } catch (err) {
       set({
