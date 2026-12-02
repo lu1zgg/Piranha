@@ -133,6 +133,7 @@ impl ProviderBackend for OfflineServerBackend {
                     last_seal_time: "09:31:06".to_string(),
                     open_count: 0,
                     reasons: vec!["兵装重组".to_string(), "汽车光电".to_string()],
+                    reason_detail: String::new(),
                     ever_touched_limit_up: true,
                 },
             )]))

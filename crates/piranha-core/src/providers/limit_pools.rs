@@ -17,6 +17,7 @@ use crate::providers::{
 
 const MAX_REASONS_PER_STOCK: usize = 64;
 const MAX_REASON_CHARS: usize = 128;
+const MAX_REASON_DETAIL_CHARS: usize = 512;
 const MAX_POOL_ROWS_PER_RESP: usize = 2_000;
 
 const BROWSER_UA: &str =
@@ -185,13 +186,32 @@ fn parse_ths_pool_internal(
             continue;
         }
 
-        let raw_reason = item
+        let raw_reason_type = item
             .get("reason_type")
-            .or_else(|| item.get("reason_info"))
-            .or_else(|| item.get("reason"))
             .and_then(Value::as_str)
+            .map(str::trim)
             .unwrap_or("");
-        let reasons = extract_reasons_vec(raw_reason);
+        let raw_reason_info = item
+            .get("reason_info")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let raw_reason_fallback = item
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let short_reason_src = if !raw_reason_type.is_empty() {
+            raw_reason_type
+        } else {
+            raw_reason_fallback
+        };
+        let reasons = extract_reasons_vec(short_reason_src);
+        let reason_detail = if !raw_reason_info.is_empty() && raw_reason_info != short_reason_src {
+            raw_reason_info.chars().take(MAX_REASON_DETAIL_CHARS).collect()
+        } else {
+            String::new()
+        };
 
         let high_days_str = item.get("high_days").and_then(Value::as_str);
         let cont_int = value_as_u64(
@@ -230,6 +250,7 @@ fn parse_ths_pool_internal(
             last_seal_time,
             open_count,
             reasons,
+            reason_detail,
             ever_touched_limit_up: true,
         });
     }
@@ -309,6 +330,7 @@ fn parse_eastmoney_pool_internal(
             last_seal_time,
             open_count,
             reasons,
+            reason_detail: String::new(),
             ever_touched_limit_up: true,
         });
     }
@@ -362,6 +384,17 @@ pub fn merge_single_pool_meta(
         }
     }
     preferred.reasons = normalized;
+    let pref_detail = preferred.reason_detail.trim();
+    if pref_detail.is_empty() {
+        let fb_detail = fallback.reason_detail.trim();
+        if !fb_detail.is_empty() {
+            preferred.reason_detail = fb_detail.chars().take(MAX_REASON_DETAIL_CHARS).collect();
+        } else {
+            preferred.reason_detail.clear();
+        }
+    } else {
+        preferred.reason_detail = pref_detail.chars().take(MAX_REASON_DETAIL_CHARS).collect();
+    }
     preferred
 }
 
@@ -553,24 +586,30 @@ mod tests {
     #[test]
     fn ths_limit_up_and_open_limit_pools_parse_plus_reasons_and_board_heights() {
         let ths_zt_json = r#"{"status_code":0,"status_msg":"success","data":{"info":[
-            {"code":"002189","name":"中光学","reason_type":"兵装重组+汽车光电+智能眼镜+央企","high_days":"2连板","first_limit_up_time":"09:30:08","last_limit_up_time":"09:35:15","open_num":1},
-            {"code":"601606","name":"长城军工","reason_type":"兵装重组+军工装备","high_days":"4天3板","first_limit_up_time":1732930205,"last_limit_up_time":1732930205,"open_num":0}
+            {"code":"002189","name":"中光学","reason_type":"兵装重组+汽车光电+智能眼镜+央企","reason_info":"控股股东兵装集团推进资产重组，公司汽车光电及智能眼镜配套供货","high_days":"2连板","first_limit_up_time":"09:30:08","last_limit_up_time":"09:35:15","open_num":1},
+            {"code":"601606","name":"长城军工","reason_type":"兵装重组+军工装备","reason_info":"兵装重组+军工装备","high_days":"4天3板","first_limit_up_time":1732930205,"last_limit_up_time":1732930205,"open_num":0}
         ]}}"#;
         let ths_zb_json = r#"{"status_code":0,"data":{"info":[
-            {"code":"002156","name":"通富微电","reason_type":"先进封装+算力芯片","first_limit_up_time":"10:12:00","open_num":3}
+            {"code":"002156","name":"通富微电","reason_type":"先进封装+算力芯片","reason_info":"Chiplet先进封装产线满载","first_limit_up_time":"10:12:00","open_num":3}
         ]}}"#;
 
         let zt = parse_ths_limit_up_json(ths_zt_json).unwrap();
         assert_eq!(zt.len(), 2);
         assert_eq!((zt[0].code.as_str(), zt[0].continuous_boards, zt[0].open_count), ("002189", 2, 1));
         assert_eq!(zt[0].reasons, vec!["兵装重组", "汽车光电", "智能眼镜", "央企"]);
+        assert_eq!(
+            zt[0].reason_detail,
+            "控股股东兵装集团推进资产重组，公司汽车光电及智能眼镜配套供货"
+        );
         assert_eq!((zt[0].first_seal_time.as_str(), zt[0].last_seal_time.as_str()), ("09:30:08", "09:35:15"));
         assert!(zt[0].ever_touched_limit_up);
         assert_eq!((zt[1].code.as_str(), zt[1].continuous_boards, zt[1].first_seal_time.as_str()), ("601606", 3, "09:30:05"));
+        assert_eq!(zt[1].reason_detail, "", "identical reason_info must not duplicate reason_type");
 
         let zb = parse_ths_open_limit_json(ths_zb_json).unwrap();
         assert_eq!(zb.len(), 1);
         assert_eq!((zb[0].code.as_str(), zb[0].continuous_boards, zb[0].open_count), ("002156", 0, 3));
+        assert_eq!(zb[0].reason_detail, "Chiplet先进封装产线满载");
         assert!(zb[0].ever_touched_limit_up);
     }
 
@@ -596,12 +635,14 @@ mod tests {
             last_seal_time: String::new(),
             open_count: 1,
             reasons: vec!["兵装重组".to_string(), "汽车光电".to_string()],
+            reason_detail: "兵装集团旗下光电平台".to_string(),
             ever_touched_limit_up: true,
         };
         let merged = merge_pool_metadata(std::iter::once(ths_primary).chain(em_zt).chain(em_zb));
         assert_eq!(merged.len(), 3);
         let m002189 = merged.get("002189").unwrap();
         assert_eq!(m002189.reasons, vec!["兵装重组", "汽车光电", "光学光电子"]);
+        assert_eq!(m002189.reason_detail, "兵装集团旗下光电平台");
         assert_eq!((m002189.first_seal_time.as_str(), m002189.last_seal_time.as_str()), ("09:30:08", "09:35:15"));
     }
 }

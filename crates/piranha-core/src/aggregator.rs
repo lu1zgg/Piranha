@@ -4,13 +4,14 @@
 //! 7x24 `TelegraphItem` keyword linker, and sub-millisecond `RadarFrame` builder.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use piranha_proto::{
-    BoardLadderTier, BoardType, CallAuctionRow, ClusterEntry, ColumnClusters, DragonRole,
-    ElasticArbitragePair, EngineSourceBadge, IntradayPoint, LimitUpGeneCard, MarketCyclePhase,
-    MarketSentimentSummary, MiniHudEntry, MiniHudSnapshot, RadarFrame, RegulatoryMonitorRow,
-    RegulatoryRiskLevel, SealStrengthRow, SealWithdrawAlert, SectorLifecycleState,
-    StockInspectorDetail, TelegraphItem, VelocityStockRow,
+    BoardLadderTier, BoardType, CallAuctionRow, ClusterEntry, ColumnClusters, ConceptTag,
+    DragonRole, ElasticArbitragePair, EngineSourceBadge, IntradayPoint, LimitUpGeneCard,
+    MarketCyclePhase, MarketSentimentSummary, MiniHudEntry, MiniHudSnapshot, RadarFrame,
+    RegulatoryMonitorRow, RegulatoryRiskLevel, SealStrengthRow, SealWithdrawAlert,
+    SectorLifecycleState, StockInspectorDetail, TelegraphItem, VelocityStockRow,
 };
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
@@ -45,6 +46,59 @@ pub const MAX_REGULATORY_WATCH: usize = 30;
 /// Defensive sectors monitored for Playbook §三 seesaw risk warning.
 pub const DEFENSIVE_SECTOR_NAMES: &[&str] = &["电力", "银行", "公用事业", "煤炭", "高速公路"];
 
+/// Built-in broad/style noise concepts excluded from ranked `lead_concepts` and `concept_tags` (§3.4).
+pub const BUILTIN_NOISE_CONCEPTS: &[&str] = &[
+    "融资融券",
+    "转融券标的",
+    "深股通",
+    "沪股通",
+    "标普道琼斯A股",
+    "MSCI概念",
+    "富时罗素概念",
+    "富时罗素概念股",
+    "证金持股",
+    "汇金持股",
+    "社保重仓",
+    "QFII重仓",
+    "基金重仓",
+    "预盈预增",
+    "预亏预减",
+    "高送转",
+    "破净股",
+    "低价股",
+    "次新股",
+    "注册制次新股",
+    "同花顺漂亮100",
+    "同花顺中特估100",
+    "同花顺出海50",
+    "央视50",
+    "中证500成份股",
+    "沪深300样本股",
+    "上证50样本股",
+    "上证180成份股",
+    "上证380成份股",
+    "创业板综",
+    "专精特新",
+];
+
+/// Maximum `lead_concepts` emitted per table row.
+pub const MAX_ROW_LEAD_CONCEPTS: usize = 3;
+
+/// Maximum `concept_tags` emitted in `StockInspectorDetail`.
+pub const MAX_INSPECTOR_CONCEPT_TAGS: usize = 24;
+
+/// Minimum non-ST valid-quote member stocks required for a concept's `change_pct` to count in ranking (§2.4).
+const MIN_CONCEPT_SAMPLE_STOCKS: u32 = 3;
+
+static BUILTIN_NOISE_CONCEPT_SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+
+#[inline]
+fn is_builtin_noise_concept(name: &str) -> bool {
+    BUILTIN_NOISE_CONCEPT_SET
+        .get_or_init(|| BUILTIN_NOISE_CONCEPTS.iter().copied().collect())
+        .contains(name)
+}
+
 /// Upstream limit-up / broken-board pool enrichment metadata (THS / Eastmoney).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct IntradayPoolMeta {
@@ -54,7 +108,17 @@ pub struct IntradayPoolMeta {
     pub last_seal_time: String,
     pub open_count: u8,
     pub reasons: Vec<String>,
+    #[serde(default)]
+    pub reason_detail: String,
     pub ever_touched_limit_up: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ConceptAgg {
+    gen: u64,
+    sum_change_pct: f64,
+    count: u32,
+    limit_up_count: u16,
 }
 
 /// Stateful sub-millisecond market aggregator producing `RadarFrame` snapshots.
@@ -63,6 +127,7 @@ pub struct MarketAggregator {
     seq: u64,
     est_turnover_diff_pct: f32,
     intraday_index_change_pct: f32,
+    concept_aggs: Vec<ConceptAgg>,
 }
 
 #[derive(Clone)]
@@ -242,6 +307,7 @@ impl MarketAggregator {
         now_ts_ms: i64,
     ) -> RadarFrame {
         self.seq = self.seq.saturating_add(1);
+        let concept_gen = self.seq.max(1);
 
         let holiday_set: HashSet<String> = strategy
             .holiday_dates
@@ -269,7 +335,12 @@ impl MarketAggregator {
             strategy,
         );
 
+        // 1b. Compute per-concept strength (equal-weighted change_pct & sealed count, skipping ST) once per frame
+        compute_concept_aggs_from_stocks(dict, &stocks, &mut self.concept_aggs, concept_gen);
+
         // 2. Rank Velocity Top 50 in O(N) via select_nth_unstable_by
+        let win_secs = effective_velocity_window_secs(strategy.velocity_window_secs);
+        let now_u64 = now_ts_ms.max(0) as u64;
         let mut vel_indices: Vec<usize> = (0..stocks.len()).collect();
         let cmp_vel = |&a: &usize, &b: &usize| {
             let sa = &stocks[a];
@@ -287,7 +358,7 @@ impl MarketAggregator {
         vel_indices.sort_unstable_by(cmp_vel);
 
         // Always compute `in_v60_top50` strictly from 1-min (`60s`) velocity per Playbook §四.2
-        if effective_velocity_window_secs(strategy.velocity_window_secs) == 60 {
+        if win_secs == 60 {
             for &idx in &vel_indices {
                 stocks[idx].in_v60_top50 = true;
             }
@@ -315,8 +386,18 @@ impl MarketAggregator {
         for &idx in &vel_indices {
             let st = &stocks[idx];
             let (v10, v30, _, v180) = st.buf.velocities_all();
+            let window_amount_yuan = st.buf.window_amount_yuan(now_u64, win_secs);
             let (industry_l3, concepts, province, city) = materialize_static_tags(dict, st.profile);
             let highlight_reasons = resolve_reasons_for_stock(dict, st.profile, st.meta, true);
+            let lead_concepts = rank_concepts_for_stock(
+                dict,
+                st.profile,
+                &highlight_reasons,
+                &self.concept_aggs,
+                concept_gen,
+                &strategy.stopwords,
+                MAX_ROW_LEAD_CONCEPTS,
+            );
             let gene = gene_memory.badges_with_intraday(
                 st.code,
                 Some(st.board),
@@ -334,8 +415,11 @@ impl MarketAggregator {
                 velocity_30s_pct: v30,
                 velocity_1m_pct: st.v60,
                 velocity_3m_pct: v180,
+                window_amount_yuan,
+                turnover_yuan: st.turnover_yuan,
                 industry_l3,
                 concepts,
+                lead_concepts,
                 province,
                 city,
                 highlight_reasons,
@@ -369,7 +453,17 @@ impl MarketAggregator {
         for &idx in &seal_sorted_indices {
             let st = &stocks[idx];
             let (industry_l3, concepts, province, city) = materialize_static_tags(dict, st.profile);
-            let reasons = resolve_reasons_for_stock(dict, st.profile, st.meta, true);
+            let mut reasons = resolve_reasons_for_stock(dict, st.profile, st.meta, true);
+            let lead_concepts = rank_concepts_for_stock(
+                dict,
+                st.profile,
+                &reasons,
+                &self.concept_aggs,
+                concept_gen,
+                &strategy.stopwords,
+                MAX_ROW_LEAD_CONCEPTS,
+            );
+            dedupe_industry_from_reasons(&mut reasons, &industry_l3);
             seal_stocks.push(SealStrengthRow {
                 code: st.code.to_string(),
                 name: st.name.to_string(),
@@ -382,6 +476,7 @@ impl MarketAggregator {
                 grade: st.seal.grade,
                 industry_l3,
                 concepts,
+                lead_concepts,
                 province,
                 city,
                 reasons,
@@ -430,7 +525,18 @@ impl MarketAggregator {
         for (rank_idx, &idx) in sealed_indices.iter().enumerate() {
             let st = &stocks[idx];
             let (industry_l3, concepts, province, city) = materialize_static_tags(dict, st.profile);
-            let reasons = resolve_reasons_for_stock(dict, st.profile, st.meta, true);
+            let mut reasons = resolve_reasons_for_stock(dict, st.profile, st.meta, true);
+            let lead_concepts = rank_concepts_for_stock(
+                dict,
+                st.profile,
+                &reasons,
+                &self.concept_aggs,
+                concept_gen,
+                &strategy.stopwords,
+                MAX_ROW_LEAD_CONCEPTS,
+            );
+            dedupe_industry_from_reasons(&mut reasons, &industry_l3);
+            let reason_detail = st.meta.map(|m| m.reason_detail.clone()).unwrap_or_default();
             let dragon_role = classify_dragon_role(
                 idx,
                 st,
@@ -482,9 +588,11 @@ impl MarketAggregator {
                 grade: st.seal.grade,
                 industry_l3,
                 concepts,
+                lead_concepts,
                 province,
                 city,
                 reasons,
+                reason_detail,
                 gene,
             });
         }
@@ -562,12 +670,13 @@ impl MarketAggregator {
             retreat_pool: hud_retreat_pool,
         };
 
-        // 8. Build CallAuctionRow list
-        let mut auction_rows: Vec<CallAuctionRow> = stocks
+        // 8. Build CallAuctionRow list (populate industry_l3 & lead_concepts only for the Top-50 winners)
+        let mut auction_candidates: Vec<(usize, &CallAuctionRow)> = stocks
             .iter()
-            .filter_map(|s| s.auction_signal.clone())
+            .enumerate()
+            .filter_map(|(i, s)| s.auction_signal.as_ref().map(|r| (i, r)))
             .collect();
-        auction_rows.sort_unstable_by(|a, b| {
+        auction_candidates.sort_unstable_by(|(_, a), (_, b)| {
             let a_sig = !a.signal_tag.is_empty();
             let b_sig = !b.signal_tag.is_empty();
             b_sig
@@ -580,7 +689,27 @@ impl MarketAggregator {
                 .then_with(|| b.open_change_pct.abs().total_cmp(&a.open_change_pct.abs()))
                 .then_with(|| a.code.cmp(&b.code))
         });
-        auction_rows.truncate(MAX_AUCTION_ROWS);
+        auction_candidates.truncate(MAX_AUCTION_ROWS);
+        let auction_rows: Vec<CallAuctionRow> = auction_candidates
+            .into_iter()
+            .map(|(idx, row)| {
+                let st = &stocks[idx];
+                let mut out = row.clone();
+                let (industry_l3, _, _, _) = materialize_static_tags(dict, st.profile);
+                let reasons = resolve_reasons_for_stock(dict, st.profile, st.meta, true);
+                out.industry_l3 = industry_l3;
+                out.lead_concepts = rank_concepts_for_stock(
+                    dict,
+                    st.profile,
+                    &reasons,
+                    &self.concept_aggs,
+                    concept_gen,
+                    &strategy.stopwords,
+                    MAX_ROW_LEAD_CONCEPTS,
+                );
+                out
+            })
+            .collect();
 
         // 9. Global MarketSentimentSummary (MarketCyclePhase & Defensive Seesaw Warning)
         let sentiment = compute_market_sentiment(
@@ -740,6 +869,21 @@ impl MarketAggregator {
             city
         };
         let reasons = resolve_reasons_for_stock(dict, profile, meta, true);
+        let concept_tags = if profile.map_or(false, |p| !p.concept_ids.is_empty()) {
+            let mut concept_aggs = Vec::new();
+            compute_concept_aggs_from_buffers(dict, buffers, &mut concept_aggs, 1);
+            rank_concepts_for_stock(
+                dict,
+                profile,
+                &reasons,
+                &concept_aggs,
+                1,
+                &[],
+                MAX_INSPECTOR_CONCEPT_TAGS,
+            )
+        } else {
+            Vec::new()
+        };
         let gene = gene_memory.badges_with_intraday(
             norm,
             Some(board),
@@ -821,6 +965,7 @@ impl MarketAggregator {
             province_city,
             reasons,
             concepts,
+            concept_tags,
             book: buf.latest_book().clone(),
             gene,
             points,
@@ -2516,6 +2661,198 @@ fn materialize_static_tags(
     (industry_l3, concepts, province, city)
 }
 
+#[inline]
+fn record_concept_agg(
+    aggs: &mut [ConceptAgg],
+    gen: u64,
+    cid: TagId,
+    change_pct: f64,
+    is_sealed: bool,
+) {
+    if let Some(slot) = aggs.get_mut(usize::from(cid)) {
+        if slot.gen != gen {
+            slot.gen = gen;
+            slot.sum_change_pct = change_pct;
+            slot.count = 1;
+            slot.limit_up_count = u16::from(is_sealed);
+        } else {
+            slot.sum_change_pct += change_pct;
+            slot.count += 1;
+            if is_sealed {
+                slot.limit_up_count = slot.limit_up_count.saturating_add(1);
+            }
+        }
+    }
+}
+
+fn compute_concept_aggs_from_stocks(
+    dict: &StockDictionary,
+    stocks: &[EvalStock<'_>],
+    aggs: &mut Vec<ConceptAgg>,
+    gen: u64,
+) {
+    let intern_len = dict.interner().len();
+    if aggs.len() < intern_len {
+        aggs.resize(intern_len, ConceptAgg::default());
+    }
+    for st in stocks {
+        if st.is_st {
+            continue;
+        }
+        let Some(p) = st.profile else {
+            continue;
+        };
+        let chg = f64::from(st.change_pct);
+        let is_sealed = st.seal.is_sealed;
+        for &cid in &p.concept_ids {
+            record_concept_agg(aggs, gen, cid, chg, is_sealed);
+        }
+    }
+}
+
+fn compute_concept_aggs_from_buffers(
+    dict: &StockDictionary,
+    buffers: &HashMap<String, TickRingBuffer>,
+    aggs: &mut Vec<ConceptAgg>,
+    gen: u64,
+) {
+    let intern_len = dict.interner().len();
+    if aggs.len() < intern_len {
+        aggs.resize(intern_len, ConceptAgg::default());
+    }
+    for (raw_key, buf) in buffers {
+        let Some(latest) = buf.latest_slot() else {
+            continue;
+        };
+        if latest.last_cents == 0 {
+            continue;
+        }
+        let norm_code = normalize_stock_code(if buf.code().is_empty() {
+            raw_key.as_str()
+        } else {
+            buf.code()
+        });
+        let Some(p) = dict.get(norm_code) else {
+            continue;
+        };
+        if p.is_st || buf.is_st() {
+            continue;
+        }
+        let chg = f64::from(buf.change_pct());
+        let is_sealed = buf.seal_metrics().is_sealed;
+        for &cid in &p.concept_ids {
+            record_concept_agg(aggs, gen, cid, chg, is_sealed);
+        }
+    }
+}
+
+#[inline]
+fn has_at_least_2_chars(s: &str) -> bool {
+    s.chars().nth(1).is_some()
+}
+
+fn matches_any_reason(concept_name: &str, reasons: &[String]) -> bool {
+    let concept_ge2 = has_at_least_2_chars(concept_name);
+    for raw_r in reasons {
+        let part = raw_r.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if concept_name == part {
+            return true;
+        }
+        if concept_ge2
+            && has_at_least_2_chars(part)
+            && (concept_name.contains(part) || part.contains(concept_name))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Ranks a stock's concepts by `is_reason` desc -> sample sufficiency (`count >= 3`) desc ->
+/// `change_pct` desc -> `limit_up_count` desc -> `name` asc, dropping stopwords and §3.4 noise concepts.
+fn rank_concepts_for_stock(
+    dict: &StockDictionary,
+    profile: Option<&StockStaticProfile>,
+    reasons: &[String],
+    concept_aggs: &[ConceptAgg],
+    concept_gen: u64,
+    extra_stopwords: &[String],
+    cap: usize,
+) -> Vec<ConceptTag> {
+    let Some(p) = profile else {
+        return Vec::new();
+    };
+    if p.concept_ids.is_empty() || cap == 0 {
+        return Vec::new();
+    }
+
+    struct RankedConcept {
+        has_enough_samples: bool,
+        tag: ConceptTag,
+    }
+
+    let mut ranked: Vec<RankedConcept> = Vec::with_capacity(p.concept_ids.len());
+    for &cid in &p.concept_ids {
+        let Some(raw_name) = dict.tag_str(cid) else {
+            continue;
+        };
+        let name = raw_name.trim();
+        if name.is_empty()
+            || dict.is_tag_noise(cid)
+            || is_builtin_noise_concept(name)
+            || extra_stopwords.iter().any(|s| s.trim() == name)
+        {
+            continue;
+        }
+
+        let agg = concept_aggs
+            .get(usize::from(cid))
+            .filter(|a| a.gen == concept_gen);
+        let count = agg.map_or(0, |a| a.count);
+        let has_enough_samples = count >= MIN_CONCEPT_SAMPLE_STOCKS;
+        let change_pct = if has_enough_samples {
+            (agg.unwrap().sum_change_pct / f64::from(count)) as f32
+        } else {
+            0.0
+        };
+        let limit_up_count = agg.map_or(0, |a| a.limit_up_count);
+        let is_reason = matches_any_reason(name, reasons);
+
+        ranked.push(RankedConcept {
+            has_enough_samples,
+            tag: ConceptTag {
+                name: name.to_string(),
+                change_pct,
+                limit_up_count,
+                is_reason,
+            },
+        });
+    }
+
+    ranked.sort_unstable_by(|a, b| {
+        b.tag
+            .is_reason
+            .cmp(&a.tag.is_reason)
+            .then_with(|| b.has_enough_samples.cmp(&a.has_enough_samples))
+            .then_with(|| b.tag.change_pct.total_cmp(&a.tag.change_pct))
+            .then_with(|| b.tag.limit_up_count.cmp(&a.tag.limit_up_count))
+            .then_with(|| a.tag.name.cmp(&b.tag.name))
+    });
+    ranked.truncate(cap);
+    ranked.into_iter().map(|r| r.tag).collect()
+}
+
+fn dedupe_industry_from_reasons(reasons: &mut Vec<String>, industry_l3: &str) {
+    let trimmed = industry_l3.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    reasons.retain(|r| r.trim() != trimmed);
+}
+
 fn resolve_reasons_for_stock(
     dict: &StockDictionary,
     profile: Option<&StockStaticProfile>,
@@ -2730,6 +3067,7 @@ mod tests {
                 last_seal_time: "09:31:00".to_string(),
                 open_count: 0,
                 reasons: vec!["兵装重组+地面兵装+央企".to_string()],
+                reason_detail: String::new(),
                 ever_touched_limit_up: true,
             },
         );
@@ -2769,6 +3107,7 @@ mod tests {
                 last_seal_time: "09:33:00".to_string(),
                 open_count: 0,
                 reasons: vec!["兵装重组+轻武器+机器人".to_string()],
+                reason_detail: String::new(),
                 ever_touched_limit_up: true,
             },
         );
@@ -2808,6 +3147,7 @@ mod tests {
                 last_seal_time: "09:35:00".to_string(),
                 open_count: 0,
                 reasons: vec!["兵装重组+汽车光电+智能眼镜+央企".to_string()],
+                reason_detail: String::new(),
                 ever_touched_limit_up: true,
             },
         );
@@ -2848,6 +3188,7 @@ mod tests {
                 last_seal_time: "09:32:10".to_string(),
                 open_count: 0,
                 reasons: vec!["间接投资长鑫科技+合肥国资".to_string()],
+                reason_detail: String::new(),
                 ever_touched_limit_up: true,
             },
         );
@@ -2887,6 +3228,7 @@ mod tests {
                 last_seal_time: "09:36:20".to_string(),
                 open_count: 0,
                 reasons: vec!["间接投资长鑫科技+半导体投资".to_string()],
+                reason_detail: String::new(),
                 ever_touched_limit_up: true,
             },
         );
@@ -2955,6 +3297,7 @@ mod tests {
                 last_seal_time: String::new(),
                 open_count: 2,
                 reasons: Vec::new(),
+                reason_detail: String::new(),
                 ever_touched_limit_up: true,
             },
         );
@@ -3289,6 +3632,7 @@ mod tests {
                 last_seal_time: "09:38:00".to_string(),
                 open_count: 0,
                 reasons: vec!["商业航天".to_string()],
+                reason_detail: String::new(),
                 ever_touched_limit_up: true,
             },
         );
@@ -3981,6 +4325,7 @@ mod tests {
                 last_seal_time: "09:30:05".into(),
                 open_count: 0,
                 reasons: vec!["兵装重组".into()],
+                reason_detail: String::new(),
                 ever_touched_limit_up: true,
             },
         );
@@ -4101,6 +4446,7 @@ mod tests {
                 last_seal_time: "09:35:00".into(),
                 open_count: 0,
                 reasons: vec!["兵装重组".into()],
+                reason_detail: String::new(),
                 ever_touched_limit_up: true,
             },
         );
@@ -4199,5 +4545,386 @@ mod tests {
             .expect("regulatory_headroom populated for 300414");
         assert_eq!(reg_cy.bottleneck_rule, "10日第3次异动(2/3)");
         assert_eq!(reg_cy.trigger_price_cents, 1724);
+    }
+
+    #[test]
+    fn concept_ranking_window_amount_reason_detail_industry_dedupe_and_auction_enrichment() {
+        let mut strategy = StrategyConfig::default();
+        strategy.filter_st_default = false; // ensure ST is STILL skipped in concept_aggs even when ST filter is off
+        strategy.stopwords.push("自定义停用概念".to_string());
+        let mut dict = StockDictionary::with_strategy(&strategy);
+        let mut buffers: HashMap<String, TickRingBuffer> = HashMap::new();
+        let mut pool_meta: HashMap<String, IntradayPoolMeta> = HashMap::new();
+
+        let now_ts = shanghai_ts_ms(2026, 12, 1, 10, 0, 0, 0).unwrap();
+
+        // Target stock 002500: IT服务Ⅱ industry, also appears in pool reasons (must be deduped!).
+        // Has:
+        // - "人形机器人" (3 non-ST members: +10%, +4%, +1% => avg +5.0%, 1 sealed, matches reason "机器人" via containment)
+        // - "算力" (3 non-ST members: +10%, +2%, +3% => avg +5.0% -> Wait: let's make 算力 avg +6.0%, NOT reason)
+        // - "低空经济" (3 non-ST members: +10%, -15%, -10% => avg -5.0%, NOT reason)
+        // - "小众概念" (only 2 non-ST members => count < 3 => change_pct 0.0, MUST rank AFTER "低空经济" (-5.0%)!)
+        // - "融资融券" (built-in noise §3.4 -> dropped)
+        // - "自定义停用概念" (StrategyConfig.stopwords -> dropped)
+        // Plus an ST stock carrying "算力" at -10% that MUST be excluded from concept average!
+        let make_tick_snap = |code: &str, name: &str, is_st: bool, ts: i64, last: u32, turnover: f64, sealed: bool| {
+            let book = if sealed {
+                FiveLevelBook {
+                    bid_prices_cents: [last, 0, 0, 0, 0],
+                    bid_vols_lots: [80_000, 0, 0, 0, 0],
+                    ask_prices_cents: [0, 0, 0, 0, 0],
+                    ask_vols_lots: [0, 0, 0, 0, 0],
+                }
+            } else {
+                FiveLevelBook {
+                    bid_prices_cents: [last.saturating_sub(1), 0, 0, 0, 0],
+                    bid_vols_lots: [1_000, 0, 0, 0, 0],
+                    ask_prices_cents: [last + 1, 0, 0, 0, 0],
+                    ask_vols_lots: [1_000, 0, 0, 0, 0],
+                }
+            };
+            StockTickSnapshot {
+                code: code.to_string(),
+                name: name.to_string(),
+                board: BoardType::Main10,
+                is_st,
+                ts_ms: ts,
+                prev_close_cents: 1000,
+                open_cents: 1000,
+                high_cents: last,
+                low_cents: last.min(1000),
+                last_cents: last,
+                volume_lots: 10_000,
+                turnover_yuan: turnover,
+                vwap_cents: last,
+                book,
+            }
+        };
+
+        // 002500 has auction tick at 09:22, plus 60s ago, 10s ago, and now ticks for window_amount_yuan test
+        let entry_002500 = StaticStockDictEntry {
+            code: "002500".into(),
+            name: "智元测试".into(),
+            board: BoardType::Main10,
+            is_st: false,
+            industry_l1: "计算机".into(),
+            industry_l2: "IT服务".into(),
+            industry_l3: "IT服务Ⅱ".into(),
+            concepts: vec![
+                "小众概念".into(),
+                "低空经济".into(),
+                "算力".into(),
+                "人形机器人".into(),
+                "融资融券".into(),
+                "自定义停用概念".into(),
+            ],
+            province: "上海".into(),
+            city: "上海".into(),
+            float_mkt_cap_yi: 40.0,
+        };
+        dict.upsert_static_entry(entry_002500);
+        dict.set_prev_close_cents("002500", 1000);
+        let mut buf0 = TickRingBuffer::from_profile(dict.get("002500").unwrap());
+        let auc_ts = shanghai_ts_ms(2026, 12, 1, 9, 22, 0, 0).unwrap();
+        buf0.push_tick(&StockTickSnapshot {
+            code: "002500".into(),
+            name: "智元测试".into(),
+            board: BoardType::Main10,
+            is_st: false,
+            ts_ms: auc_ts,
+            prev_close_cents: 1000,
+            open_cents: 1050,
+            high_cents: 1050,
+            low_cents: 1050,
+            last_cents: 1050,
+            volume_lots: 4_000,
+            turnover_yuan: 0.0,
+            vwap_cents: 1050,
+            book: FiveLevelBook {
+                bid_prices_cents: [1050, 0, 0, 0, 0],
+                bid_vols_lots: [4_000, 18_000, 0, 0, 0],
+                ask_prices_cents: [1050, 0, 0, 0, 0],
+                ask_vols_lots: [4_000, 0, 0, 0, 0],
+            },
+        });
+        buf0.push_tick(&make_tick_snap("002500", "智元测试", false, now_ts - 60_000, 1020, 40_000_000.0, false));
+        buf0.push_tick(&make_tick_snap("002500", "智元测试", false, now_ts - 10_000, 1060, 75_000_000.0, false));
+        buf0.push_tick(&make_tick_snap("002500", "智元测试", false, now_ts, 1100, 100_000_000.0, true));
+        buffers.insert("002500".into(), buf0);
+        pool_meta.insert(
+            "002500".into(),
+            IntradayPoolMeta {
+                code: "002500".into(),
+                continuous_boards: 2,
+                first_seal_time: "09:59:00".into(),
+                last_seal_time: "10:00:00".into(),
+                open_count: 0,
+                reasons: vec!["机器人".into(), "IT服务Ⅱ".into()],
+                reason_detail: "公司发布人形机器人关节模组新品".into(),
+                ever_touched_limit_up: true,
+            },
+        );
+
+        // Helper to insert concept peer stocks
+        let mut add_peer = |code: &str, is_st: bool, last: u32, concepts: Vec<&str>| {
+            dict.upsert_static_entry(StaticStockDictEntry {
+                code: code.into(),
+                name: format!("样本{code}"),
+                board: BoardType::Main10,
+                is_st,
+                industry_l1: "机械".into(),
+                industry_l2: "自动化".into(),
+                industry_l3: "自动化设备".into(),
+                concepts: concepts.into_iter().map(str::to_string).collect(),
+                province: "浙江".into(),
+                city: "杭州".into(),
+                float_mkt_cap_yi: 30.0,
+            });
+            dict.set_prev_close_cents(code, 1000);
+            let mut b = TickRingBuffer::from_profile(dict.get(code).unwrap());
+            b.push_tick(&make_tick_snap(code, &format!("样本{code}"), is_st, now_ts - 60_000, 1000, 10_000_000.0, false));
+            b.push_tick(&make_tick_snap(code, &format!("样本{code}"), is_st, now_ts, last, 20_000_000.0, false));
+            buffers.insert(code.into(), b);
+        };
+
+        // 人形机器人: 002500 (+10%, sealed), 002501 (+4%), 002502 (+1%) -> avg = +5.0%, limit_up = 1
+        // 算力: 002500 (+10%, sealed), 002501 (+6%), 002503 (+2%) -> avg = +6.0%, limit_up = 1
+        // 低空经济: 002500 (+10%), 002504 (-15% -> 850), 002505 (-10% -> 900) -> avg = -5.0%
+        // 小众概念: 002500 (+10%), 002501 (+4%) -> count = 2 (<3) -> change_pct = 0.0, ranks LAST
+        add_peer("002501", false, 1040, vec!["人形机器人", "小众概念"]);
+        add_peer("002502", false, 1010, vec!["人形机器人"]);
+        add_peer("002503", false, 1060, vec!["算力"]);
+        add_peer("002506", false, 1020, vec!["算力"]);
+        add_peer("002504", false, 850, vec!["低空经济"]);
+        add_peer("002505", false, 900, vec!["低空经济"]);
+        // ST stock carrying 算力 at -10% -> MUST be ignored in 算力 average!
+        add_peer("600999", true, 900, vec!["算力"]);
+
+        // Empty-concepts stock 002599: must return empty lead_concepts (never invent from industry_l3)
+        add_peer("002599", false, 1030, vec![]);
+
+        let gene_memory = GeneMemoryEngine::new();
+        let mut agg = MarketAggregator::new();
+
+        // Frame 1: 60s velocity window -> 002500 window_amount_yuan = 100M - 40M = 60M
+        let frame60 = agg.build_frame(
+            &dict,
+            &buffers,
+            &pool_meta,
+            &gene_memory,
+            &strategy,
+            &[],
+            &[],
+            EngineSourceBadge::LocalStandalone,
+            now_ts,
+        );
+        let vel0 = frame60
+            .velocity_stocks
+            .iter()
+            .find(|r| r.code == "002500")
+            .expect("002500 velocity row");
+        assert!((vel0.window_amount_yuan - 60_000_000.0).abs() < 1e-3);
+        assert!((vel0.turnover_yuan - 100_000_000.0).abs() < 1e-3);
+
+        // Verify lead_concepts top 3 order:
+        // 1. 人形机器人 (is_reason=true, +5.0%, limit_up=1)
+        // 2. 算力 (is_reason=false, +6.0%, limit_up=1 — ST stock excluded!)
+        // 3. 低空经济 (is_reason=false, -5.0%, count=3 -> beats 小众概念 with count=2!)
+        assert_eq!(vel0.lead_concepts.len(), 3);
+        assert_eq!(vel0.lead_concepts[0].name, "人形机器人");
+        assert!(vel0.lead_concepts[0].is_reason);
+        assert!((vel0.lead_concepts[0].change_pct - 5.0).abs() < 0.05);
+        assert_eq!(vel0.lead_concepts[0].limit_up_count, 1);
+
+        assert_eq!(vel0.lead_concepts[1].name, "算力");
+        assert!(!vel0.lead_concepts[1].is_reason);
+        assert!((vel0.lead_concepts[1].change_pct - 6.0).abs() < 0.05);
+
+        assert_eq!(vel0.lead_concepts[2].name, "低空经济");
+        assert!((vel0.lead_concepts[2].change_pct - (-5.0)).abs() < 0.05);
+
+        // Empty concepts stock never gets invented concepts
+        let vel_empty = frame60
+            .velocity_stocks
+            .iter()
+            .find(|r| r.code == "002599")
+            .expect("002599 velocity row");
+        assert!(vel_empty.lead_concepts.is_empty());
+
+        // SealStrengthRow & LimitUpGeneCard: IT服务Ⅱ deduped out of reasons, reason_detail carried
+        let seal0 = frame60
+            .seal_stocks
+            .iter()
+            .find(|r| r.code == "002500")
+            .expect("002500 seal row");
+        assert_eq!(seal0.industry_l3, "IT服务Ⅱ");
+        assert_eq!(seal0.reasons, vec!["机器人"]);
+        assert_eq!(seal0.lead_concepts, vel0.lead_concepts);
+
+        let card0 = frame60
+            .limit_up_cards
+            .iter()
+            .find(|c| c.code == "002500")
+            .expect("002500 limit up card");
+        assert_eq!(card0.reasons, vec!["机器人"]);
+        assert_eq!(card0.reason_detail, "公司发布人形机器人关节模组新品");
+        assert_eq!(card0.lead_concepts, vel0.lead_concepts);
+
+        // CallAuctionRow enriched with industry_l3 and lead_concepts
+        let auc0 = frame60
+            .auction_rows
+            .iter()
+            .find(|r| r.code == "002500")
+            .expect("002500 auction row");
+        assert_eq!(auc0.industry_l3, "IT服务Ⅱ");
+        assert_eq!(auc0.lead_concepts, vel0.lead_concepts);
+
+        // Inspector detail returns ALL non-noise concepts (4 of them, capped at 24), with 小众概念 last (0.0%)
+        let detail0 = MarketAggregator::build_stock_inspector_detail(
+            "002500",
+            &dict,
+            &buffers,
+            &pool_meta,
+            &gene_memory,
+        )
+        .expect("002500 inspector");
+        let tag_names: Vec<&str> = detail0.concept_tags.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(tag_names, vec!["人形机器人", "算力", "低空经济", "小众概念"]);
+        assert_eq!(detail0.concept_tags[3].change_pct, 0.0);
+
+        // Frame 2: Switch velocity_window_secs to 10s -> window_amount_yuan becomes 100M - 75M = 25M
+        strategy.velocity_window_secs = 10;
+        let frame10 = agg.build_frame(
+            &dict,
+            &buffers,
+            &pool_meta,
+            &gene_memory,
+            &strategy,
+            &[],
+            &[],
+            EngineSourceBadge::LocalStandalone,
+            now_ts,
+        );
+        let vel0_10s = frame10
+            .velocity_stocks
+            .iter()
+            .find(|r| r.code == "002500")
+            .unwrap();
+        assert!((vel0_10s.window_amount_yuan - 25_000_000.0).abs() < 1e-3);
+        assert!((vel0_10s.turnover_yuan - 100_000_000.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn inspector_concept_tags_capped_at_24_and_5300_x_24_concepts_perf() {
+        let strategy = StrategyConfig::default();
+        let mut dict = StockDictionary::with_strategy(&strategy);
+        let mut buffers: HashMap<String, TickRingBuffer> = HashMap::new();
+        let pool_meta: HashMap<String, IntradayPoolMeta> = HashMap::new();
+        let now_ts = shanghai_ts_ms(2026, 12, 1, 14, 15, 0, 0).unwrap();
+
+        let concept_pool: Vec<String> = (0..240).map(|i| format!("主题概念{i:03}")).collect();
+        for n in 0..5_300u32 {
+            let code = format!("{:06}", 600_000 + n);
+            let mut concepts = Vec::with_capacity(if n == 0 { 30 } else { 24 });
+            let count = if n == 0 { 30 } else { 24 };
+            for j in 0..count {
+                concepts.push(concept_pool[(n as usize * 7 + j) % concept_pool.len()].clone());
+            }
+            dict.upsert_static_entry(StaticStockDictEntry {
+                code: code.clone(),
+                name: format!("压测股{n}"),
+                board: BoardType::Main10,
+                is_st: false,
+                industry_l1: "工业".into(),
+                industry_l2: "制造".into(),
+                industry_l3: format!("行业{}", n % 60),
+                concepts,
+                province: "广东".into(),
+                city: "深圳".into(),
+                float_mkt_cap_yi: 40.0,
+            });
+            dict.set_prev_close_cents(&code, 1000);
+            let mut buf = TickRingBuffer::from_profile(dict.get(&code).unwrap());
+            buf.push_tick(&StockTickSnapshot {
+                code: code.clone(),
+                name: format!("压测股{n}"),
+                board: BoardType::Main10,
+                is_st: false,
+                ts_ms: now_ts - 60_000,
+                prev_close_cents: 1000,
+                open_cents: 1000,
+                high_cents: 1010,
+                low_cents: 995,
+                last_cents: 1005,
+                volume_lots: 10_000,
+                turnover_yuan: 10_000_000.0,
+                vwap_cents: 1002,
+                book: FiveLevelBook::default(),
+            });
+            buf.push_tick(&StockTickSnapshot {
+                code: code.clone(),
+                name: format!("压测股{n}"),
+                board: BoardType::Main10,
+                is_st: false,
+                ts_ms: now_ts,
+                prev_close_cents: 1000,
+                open_cents: 1000,
+                high_cents: 1030,
+                low_cents: 995,
+                last_cents: 1000 + (n % 30),
+                volume_lots: 20_000,
+                turnover_yuan: 22_000_000.0,
+                vwap_cents: 1010,
+                book: FiveLevelBook::default(),
+            });
+            buffers.insert(code, buf);
+        }
+
+        let gene_memory = GeneMemoryEngine::new();
+        let mut agg = MarketAggregator::new();
+        // Warm up scratch buffers once
+        let _ = agg.build_frame(
+            &dict,
+            &buffers,
+            &pool_meta,
+            &gene_memory,
+            &strategy,
+            &[],
+            &[],
+            EngineSourceBadge::LocalStandalone,
+            now_ts,
+        );
+
+        let t0 = std::time::Instant::now();
+        let frame = agg.build_frame(
+            &dict,
+            &buffers,
+            &pool_meta,
+            &gene_memory,
+            &strategy,
+            &[],
+            &[],
+            EngineSourceBadge::LocalStandalone,
+            now_ts,
+        );
+        let dt = t0.elapsed();
+        let budget_ms: u128 = if cfg!(debug_assertions) { 500 } else { 150 };
+        assert!(
+            dt.as_millis() < budget_ms,
+            "5,300-stock x 24-concept build_frame exceeded {budget_ms}ms budget (took {:?})",
+            dt
+        );
+        assert_eq!(frame.velocity_stocks.len(), VELOCITY_TOP_LIMIT);
+        assert!(frame.velocity_stocks.iter().all(|r| r.lead_concepts.len() <= 3));
+
+        let detail = MarketAggregator::build_stock_inspector_detail(
+            "600000",
+            &dict,
+            &buffers,
+            &pool_meta,
+            &gene_memory,
+        )
+        .expect("600000 inspector");
+        assert_eq!(detail.concept_tags.len(), 24);
     }
 }

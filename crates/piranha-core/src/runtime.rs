@@ -776,7 +776,7 @@ mod tests {
                 Ok(HashMap::from([("002189".into(), IntradayPoolMeta {
                     code: "002189".into(), continuous_boards: 2, first_seal_time: "09:30:08".into(),
                     last_seal_time: "09:30:08".into(), open_count: 0,
-                    reasons: vec!["兵装重组".into(), "汽车光电".into()], ever_touched_limit_up: true,
+                    reasons: vec!["兵装重组".into(), "汽车光电".into()], reason_detail: String::new(), ever_touched_limit_up: true,
                 })]))
             })
         }
@@ -933,6 +933,7 @@ mod tests {
                 last_seal_time: "09:30:08".into(),
                 open_count: 0,
                 reasons: vec!["兵装重组".into(), "汽车光电".into(), "智能眼镜".into(), "央企".into()],
+                reason_detail: String::new(),
                 ever_touched_limit_up: true,
             },
         )]);
@@ -947,6 +948,7 @@ mod tests {
                 last_seal_time: "10:02:15".into(),
                 open_count: 1,
                 reasons: vec!["光学光电子".into()],
+                reason_detail: String::new(),
                 ever_touched_limit_up: true,
             },
         )]);
