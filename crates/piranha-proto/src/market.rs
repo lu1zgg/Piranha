@@ -269,6 +269,19 @@ pub struct ColumnClusters {
     pub ngrams_1: Vec<ClusterEntry>,
 }
 
+/// One THS concept as it relates to a specific stock, with live concept-level strength.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ConceptTag {
+    /// THS concept name, e.g. "人形机器人".
+    pub name: String,
+    /// Equal-weighted average change % of all non-ST member stocks with a valid quote this frame.
+    pub change_pct: f32,
+    /// Number of member stocks currently sealed at limit-up.
+    pub limit_up_count: u16,
+    /// True when this concept also appears in the stock's limit-up reason parts (strongest relevance signal).
+    pub is_reason: bool,
+}
+
 /// Stock row in Column 1 (Sliding Velocity Ignition Leaderboard).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VelocityStockRow {
@@ -282,8 +295,14 @@ pub struct VelocityStockRow {
     pub velocity_30s_pct: f32,
     pub velocity_1m_pct: f32,
     pub velocity_3m_pct: f32,
+    #[serde(default)]
+    pub window_amount_yuan: f64,
+    #[serde(default)]
+    pub turnover_yuan: f64,
     pub industry_l3: String,
     pub concepts: Vec<String>,
+    #[serde(default)]
+    pub lead_concepts: Vec<ConceptTag>,
     pub province: String,
     pub city: String,
     pub highlight_reasons: Vec<String>,
@@ -304,6 +323,8 @@ pub struct SealStrengthRow {
     pub grade: SealQualityGrade,
     pub industry_l3: String,
     pub concepts: Vec<String>,
+    #[serde(default)]
+    pub lead_concepts: Vec<ConceptTag>,
     pub province: String,
     pub city: String,
     pub reasons: Vec<String>,
@@ -329,9 +350,13 @@ pub struct LimitUpGeneCard {
     pub grade: SealQualityGrade,
     pub industry_l3: String,
     pub concepts: Vec<String>,
+    #[serde(default)]
+    pub lead_concepts: Vec<ConceptTag>,
     pub province: String,
     pub city: String,
     pub reasons: Vec<String>,
+    #[serde(default)]
+    pub reason_detail: String,
     pub gene: StockGeneBadges,
 }
 
@@ -356,6 +381,10 @@ pub struct CallAuctionRow {
     pub name: String,
     pub board: BoardType,
     pub is_st: bool,
+    #[serde(default)]
+    pub industry_l3: String,
+    #[serde(default)]
+    pub lead_concepts: Vec<ConceptTag>,
     pub match_price_cents: u32,
     pub open_change_pct: f32,
     pub matched_yuan: f64,
@@ -461,6 +490,8 @@ pub struct StockInspectorDetail {
     pub province_city: String,
     pub reasons: Vec<String>,
     pub concepts: Vec<String>,
+    #[serde(default)]
+    pub concept_tags: Vec<ConceptTag>,
     pub book: FiveLevelBook,
     pub gene: StockGeneBadges,
     pub points: Vec<IntradayPoint>,
@@ -606,6 +637,12 @@ mod tests {
             province_city: "河南·南阳".to_string(),
             reasons: vec!["兵装重组".to_string(), "汽车光电".to_string()],
             concepts: vec!["智能眼镜".to_string(), "军工信息化".to_string()],
+            concept_tags: vec![ConceptTag {
+                name: "智能眼镜".to_string(),
+                change_pct: 3.45,
+                limit_up_count: 4,
+                is_reason: true,
+            }],
             book: tick.book,
             gene: StockGeneBadges {
                 dragon_lead_count_90d: 2,
@@ -687,8 +724,16 @@ mod tests {
             velocity_30s_pct: 4.8,
             velocity_1m_pct: 6.5,
             velocity_3m_pct: 9.3,
+            window_amount_yuan: 32_500_000.0,
+            turnover_yuan: 185_000_000.0,
             industry_l3: "军工电子".to_string(),
             concepts: vec!["兵装重组".to_string(), "电磁防护".to_string()],
+            lead_concepts: vec![ConceptTag {
+                name: "兵装重组".to_string(),
+                change_pct: 4.12,
+                limit_up_count: 5,
+                is_reason: true,
+            }],
             province: "四川".to_string(),
             city: "成都".to_string(),
             highlight_reasons: vec!["20cm弹性龙头".to_string()],
@@ -706,6 +751,12 @@ mod tests {
             grade: SealQualityGrade::GradeA,
             industry_l3: "光学元件".to_string(),
             concepts: vec!["兵装重组".to_string(), "智能眼镜".to_string()],
+            lead_concepts: vec![ConceptTag {
+                name: "智能眼镜".to_string(),
+                change_pct: 3.2,
+                limit_up_count: 3,
+                is_reason: true,
+            }],
             province: "河南".to_string(),
             city: "南阳".to_string(),
             reasons: vec!["兵装重组".to_string(), "汽车光电".to_string()],
@@ -715,6 +766,8 @@ mod tests {
             name: "ST康美".to_string(),
             board: BoardType::Main10,
             is_st: true,
+            industry_l3: "中药Ⅲ".to_string(),
+            lead_concepts: vec![],
             match_price_cents: 231,
             open_change_pct: 10.0,
             matched_yuan: 15_000_000.0,
@@ -749,5 +802,83 @@ mod tests {
             hud_st,
             rmp_serde::from_slice(&rmp_serde::to_vec_named(&hud_st).unwrap()).unwrap()
         );
+    }
+
+    #[test]
+    fn legacy_payloads_without_v2_fields_decode_with_defaults() {
+        #[derive(Serialize)]
+        struct LegacyVelocity {
+            code: String,
+            name: String,
+            board: BoardType,
+            is_st: bool,
+            last_cents: u32,
+            change_pct: f32,
+            velocity_10s_pct: f32,
+            velocity_30s_pct: f32,
+            velocity_1m_pct: f32,
+            velocity_3m_pct: f32,
+            industry_l3: String,
+            concepts: Vec<String>,
+            province: String,
+            city: String,
+            highlight_reasons: Vec<String>,
+            gene: StockGeneBadges,
+        }
+        #[derive(Serialize)]
+        struct LegacyAuction {
+            code: String,
+            name: String,
+            board: BoardType,
+            is_st: bool,
+            match_price_cents: u32,
+            open_change_pct: f32,
+            matched_yuan: f64,
+            unmatched_bid_yuan: f64,
+            unmatched_ask_yuan: f64,
+            retention_after_0920_pct: f32,
+            signal_tag: String,
+        }
+        let legacy_vel = LegacyVelocity {
+            code: "300414".into(),
+            name: "中光防雷".into(),
+            board: BoardType::ChiNext20,
+            is_st: false,
+            last_cents: 1245,
+            change_pct: 14.22,
+            velocity_10s_pct: 1.0,
+            velocity_30s_pct: 2.0,
+            velocity_1m_pct: 3.0,
+            velocity_3m_pct: 4.0,
+            industry_l3: "军工电子".into(),
+            concepts: vec!["电磁防护".into()],
+            province: "四川".into(),
+            city: "成都".into(),
+            highlight_reasons: vec![],
+            gene: StockGeneBadges::default(),
+        };
+        let decoded_vel: VelocityStockRow =
+            rmp_serde::from_slice(&rmp_serde::to_vec_named(&legacy_vel).unwrap()).unwrap();
+        assert_eq!(decoded_vel.window_amount_yuan, 0.0);
+        assert_eq!(decoded_vel.turnover_yuan, 0.0);
+        assert!(decoded_vel.lead_concepts.is_empty());
+
+        let legacy_auc = LegacyAuction {
+            code: "601606".into(),
+            name: "长城军工".into(),
+            board: BoardType::Main10,
+            is_st: false,
+            match_price_cents: 1580,
+            open_change_pct: 6.76,
+            matched_yuan: 100.0,
+            unmatched_bid_yuan: 200.0,
+            unmatched_ask_yuan: 0.0,
+            retention_after_0920_pct: 95.0,
+            signal_tag: "竞价抢筹".into(),
+        };
+        let decoded_auc: CallAuctionRow =
+            rmp_serde::from_slice(&rmp_serde::to_vec_named(&legacy_auc).unwrap()).unwrap();
+        assert_eq!(decoded_auc.industry_l3, "");
+        assert!(decoded_auc.lead_concepts.is_empty());
     }
 }
