@@ -2,7 +2,7 @@
 
 [package]
 name = "piranha-desktop"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 description = "Piranha A-share short-term trading workstation Tauri v2 desktop Rust host"
