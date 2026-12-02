@@ -277,7 +277,7 @@ Tokens only (colors, fonts, hairlines). No layout change in `ServerAdminConsole.
 
 ## 7. Workstreams, branches and order
 
-Each workstream runs as a **separate agent in its own git worktree** off `main` at the plan commit. Branch names are fixed.
+Each workstream runs as a **separate agent in its own git worktree** off `ui-v2/integration`. Branch names are fixed.
 
 | WS | Branch | Scope (files it may edit) | Depends on |
 |---|---|---|---|

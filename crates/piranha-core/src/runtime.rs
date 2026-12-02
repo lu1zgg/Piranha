@@ -2,6 +2,7 @@
 //! (Linux cloud daemon) and `piranha-desktop` (embedded local / failover engine).
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
@@ -17,7 +18,10 @@ use crate::aggregator::{IntradayPoolMeta, MarketAggregator};
 use crate::calendar::{format_shanghai_date, format_shanghai_time, TradingCalendar};
 use crate::dictionary::{normalize_stock_code, StockDictionary};
 use crate::gene_memory::{DailyStockHistoryRecord, GeneMemoryEngine, MAX_GENE_MEMORY_DAYS};
-use crate::providers::{builtin_seed_dictionary, merge_single_pool_meta, ProviderCoordinator};
+use crate::providers::{
+    builtin_seed_dictionary, merge_single_pool_meta, sync_and_persist_ths_concepts, ProviderCoordinator,
+    ThsConceptSyncOutcome,
+};
 use crate::ring_buffer::{SealAlertConfig, TickRingBuffer};
 use crate::storage::{CoreStorage, StorageError, MAX_STATIC_DICT_IMPORT_STOCKS};
 
@@ -65,6 +69,8 @@ pub struct CoreEngineRuntime {
     latest_rx: watch::Receiver<Option<RadarFrame>>,
     shutdown_tx: Arc<watch::Sender<bool>>,
     started_at: Instant,
+    /// Single-flight guard: a full THS concept sync walks every listed stock (minutes), so at most one runs.
+    ths_sync_inflight: Arc<AtomicBool>,
 }
 
 #[inline]
@@ -164,6 +170,7 @@ impl CoreEngineRuntime {
             latest_rx,
             shutdown_tx: Arc::new(shutdown_tx),
             started_at: Instant::now(),
+            ths_sync_inflight: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -476,6 +483,10 @@ impl CoreEngineRuntime {
         if need_pre {
             let _ = self.sync_static_dictionary_now(now_ms).await;
         }
+        if need_pre || tick_counter == 1 {
+            // Non-forced: the storage daily guard makes this a no-op once today's THS sync exists.
+            self.spawn_ths_concept_sync(false);
+        }
         if need_post {
             self.archive_postmarket_daily_history(now_ms);
         }
@@ -532,6 +543,49 @@ impl CoreEngineRuntime {
                 }
             }
         });
+    }
+
+    /// Spawns a background THS concept sync (single-flight). Used by the embedded desktop engine and the
+    /// cloud server alike, so both modes refresh 同花顺 concepts without blocking the 500 ms tick loop.
+    pub fn spawn_ths_concept_sync(&self, force: bool) {
+        let rt = self.clone();
+        tokio::spawn(async move { rt.sync_ths_concepts_now(force).await });
+    }
+
+    /// Runs one THS concept sync if none is in flight, then hot-applies the merged dictionary.
+    pub async fn sync_ths_concepts_now(&self, force: bool) {
+        if self.ths_sync_inflight.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        struct Release(Arc<AtomicBool>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _release = Release(Arc::clone(&self.ths_sync_inflight));
+
+        let cookie = self.storage.load_ths_cookie().ok().flatten();
+        let now_ms = now_epoch_ms();
+        match sync_and_persist_ths_concepts(&self.coordinator, &self.storage, cookie.as_deref(), now_ms, force).await {
+            Ok(ThsConceptSyncOutcome::Synced { updated_stocks, sync_date, entries }) => {
+                let rt_apply = self.clone();
+                match tokio::task::spawn_blocking(move || rt_apply.import_static_dict_entries(&sync_date, &entries)).await {
+                    Ok(Ok(_)) => self.log_audit("INFO", format!("同花顺概念基因库同步完成：覆盖 {updated_stocks} 只标的")),
+                    Ok(Err(err)) => self.log_audit("WARN", format!("同花顺概念基因库热更新失败: {err}")),
+                    Err(_) => self.log_audit("WARN", "同花顺概念基因库导入工作线程异常"),
+                }
+            }
+            Ok(ThsConceptSyncOutcome::AbortedKeepExisting { reason }) => {
+                self.log_audit("WARN", format!("同花顺概念同步已中止（保留现有缓存）: {reason}"));
+            }
+            Ok(
+                ThsConceptSyncOutcome::SkippedAlreadySyncedToday
+                | ThsConceptSyncOutcome::NoStocks
+                | ThsConceptSyncOutcome::EmptyNoChange,
+            ) => {}
+            Err(err) => self.log_audit("WARN", format!("同花顺概念同步异常: {err}")),
+        }
     }
 
     async fn sync_static_dictionary_now(&self, now_ms: i64) -> Result<usize, String> {
@@ -625,7 +679,10 @@ impl CoreEngineRuntime {
                 AdminResponse::Ok { message: format!("7×24 电报流已{label}") }
             }
             AdminCommand::TriggerStaticSync => match self.sync_static_dictionary_now(now_ms).await {
-                Ok(count) => AdminResponse::Ok { message: format!("静态基因库同步成功，共更新 {count} 只标的") },
+                Ok(count) => {
+                    self.spawn_ths_concept_sync(true);
+                    AdminResponse::Ok { message: format!("静态基因库同步成功，共更新 {count} 只标的") }
+                }
                 Err(err) => {
                     self.log_audit("WARN", format!("手动触发静态同步失败: {err}"));
                     AdminResponse::Err { message: format!("静态基因库同步失败: {err}") }

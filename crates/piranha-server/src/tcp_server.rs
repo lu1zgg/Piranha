@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use piranha_core::{
-    shanghai_ts_ms, sync_and_persist_ths_concepts, CoreEngineRuntime, ThsConceptSyncOutcome,
+    shanghai_ts_ms, CoreEngineRuntime,
     MAX_REPLAY_EXPORT_BYTES,
 };
 use piranha_proto::{
@@ -1937,57 +1937,8 @@ fn now_epoch_ms() -> i64 {
 
 /// Runs THS concept synchronization for `runtime` and applies updated entries into SQLite + live memory.
 pub async fn run_ths_concept_sync_for_runtime(runtime: &CoreEngineRuntime, force: bool) {
-    let cookie = runtime.storage().load_ths_cookie().ok().flatten();
-    let now_ms = now_epoch_ms();
-    match sync_and_persist_ths_concepts(
-        runtime.coordinator(),
-        runtime.storage(),
-        cookie.as_deref(),
-        now_ms,
-        force,
-    )
-    .await
-    {
-        Ok(ThsConceptSyncOutcome::Synced {
-            updated_stocks,
-            sync_date,
-            entries,
-        }) => {
-            let rt_apply = runtime.clone();
-            match tokio::task::spawn_blocking(move || {
-                rt_apply.import_static_dict_entries(&sync_date, &entries)
-            })
-            .await
-            {
-                Ok(Ok(_)) => {
-                    runtime.log_audit(
-                        "INFO",
-                        format!("同花顺概念基因库同步完成：覆盖 {updated_stocks} 只标的"),
-                    );
-                }
-                Ok(Err(err)) => {
-                    runtime.log_audit("WARN", format!("同花顺概念基因库热更新失败: {err}"));
-                }
-                Err(_) => {
-                    runtime.log_audit("WARN", "同花顺概念基因库导入工作线程异常");
-                }
-            }
-        }
-        Ok(ThsConceptSyncOutcome::AbortedKeepExisting { reason }) => {
-            runtime.log_audit(
-                "WARN",
-                format!("同花顺概念同步已中止（保留现有缓存）: {reason}"),
-            );
-        }
-        Ok(
-            ThsConceptSyncOutcome::SkippedAlreadySyncedToday
-            | ThsConceptSyncOutcome::NoStocks
-            | ThsConceptSyncOutcome::EmptyNoChange,
-        ) => {}
-        Err(err) => {
-            runtime.log_audit("WARN", format!("同花顺概念同步异常: {err}"));
-        }
-    }
+    // Shared single-flight implementation lives in the core runtime (also used by the desktop's local engine).
+    runtime.sync_ths_concepts_now(force).await;
 }
 
 #[cfg(test)]
