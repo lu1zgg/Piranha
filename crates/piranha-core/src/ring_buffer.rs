@@ -553,6 +553,49 @@ impl TickRingBuffer {
         )
     }
 
+    /// Computes RMB turnover traded inside the sliding velocity window (`window_secs`) ending at `now_ms`.
+    ///
+    /// Defined as `latest.turnover_yuan - base.turnover_yuan`, where `base` is the earliest buffered tick
+    /// with `ts_ms >= now_ms - window_secs * 1000`. Returns `0.0` for empty/1-tick buffers, when no
+    /// tick falls in the window, or if cumulative turnover counter resets (clamped `>= 0.0`).
+    pub fn window_amount_yuan(&self, now_ms: u64, window_secs: u16) -> f64 {
+        if self.len < 2 || window_secs == 0 {
+            return 0.0;
+        }
+        let Some(latest) = self.latest_slot() else {
+            return 0.0;
+        };
+        let now_i64 = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        let window_ms = i64::from(window_secs) * 1_000;
+        let cutoff_ms = now_i64.saturating_sub(window_ms);
+        if latest.ts_ms < cutoff_ms {
+            return 0.0;
+        }
+
+        // Binary search over monotonically decreasing `ts_ms` in `0..self.len` for the first slot
+        // strictly older than `cutoff_ms`; `lo - 1` is the oldest slot with `ts_ms >= cutoff_ms`.
+        let mut lo = 0usize;
+        let mut hi = self.len;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let ts = self.slot_from_latest(mid).map_or(i64::MIN, |s| s.ts_ms);
+            if ts >= cutoff_ms {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let Some(base_slot) = lo.checked_sub(1).and_then(|idx| self.slot_from_latest(idx)) else {
+            return 0.0;
+        };
+        let diff = latest.turnover_yuan - base_slot.turnover_yuan;
+        if diff.is_finite() && diff > 0.0 {
+            diff
+        } else {
+            0.0
+        }
+    }
+
     /// Exports the current `09:15`–`09:25` `CallAuctionRow` if auction quotes were observed.
     pub fn call_auction_row(&self) -> Option<CallAuctionRow> {
         if !self.auction_tracker.has_observation || self.auction_tracker.match_price_cents == 0 {
@@ -615,6 +658,8 @@ impl TickRingBuffer {
             name: self.name.clone(),
             board: self.board,
             is_st: self.is_st,
+            industry_l3: String::new(),
+            lead_concepts: Vec::new(),
             match_price_cents: tr.match_price_cents,
             open_change_pct,
             matched_yuan: tr.matched_yuan,
@@ -2013,5 +2058,78 @@ mod tests {
             sealed_book(9_000), // 18M (< 20M, -25% in 5s) -> fires via re-armed floor!
         ));
         assert!(rearmed_floor_alert.is_some());
+    }
+
+    #[test]
+    fn window_amount_yuan_handles_boundaries_empty_single_tick_and_counter_resets() {
+        let t = |h, m, s, ms| shanghai_ts_ms(2026, 12, 1, h, m, s, ms).unwrap();
+        let mut buf = TickRingBuffer::new("002189", "中光学", BoardType::Main10, false, 1000, 50.0);
+
+        // 1. Empty buffer returns 0.0
+        assert_eq!(buf.window_amount_yuan(t(9, 31, 0, 0) as u64, 60), 0.0);
+
+        // 2. Single-tick buffer returns 0.0
+        buf.push_tick(&make_tick(
+            "002189",
+            "中光学",
+            BoardType::Main10,
+            t(9, 30, 0, 0),
+            1000,
+            1000,
+            1010,
+            10_000_000.0,
+            FiveLevelBook::default(),
+        ));
+        assert_eq!(buf.window_amount_yuan(t(9, 30, 0, 0) as u64, 60), 0.0);
+        assert_eq!(buf.window_amount_yuan(t(9, 30, 30, 0) as u64, 60), 0.0);
+
+        // 3. Monotonic cumulative turnover + exact window boundary
+        for (sec, turnover) in [
+            (10, 12_500_000.0),
+            (20, 18_000_000.0),
+            (30, 26_000_000.0),
+            (40, 35_000_000.0),
+        ] {
+            buf.push_tick(&make_tick(
+                "002189",
+                "中光学",
+                BoardType::Main10,
+                t(9, 30, sec, 0),
+                1000,
+                1000,
+                1020,
+                turnover,
+                FiveLevelBook::default(),
+            ));
+        }
+
+        // At 09:30:40 with 30s window -> cutoff = 09:30:10 exact match -> 35M - 12.5M = 22.5M
+        assert!((buf.window_amount_yuan(t(9, 30, 40, 0) as u64, 30) - 22_500_000.0).abs() < 1e-6);
+
+        // At 09:30:40 + 1ms with 30s window -> cutoff = 09:30:10.001 -> first tick >= cutoff is 09:30:20 (18M) -> 35M - 18M = 17M
+        assert!((buf.window_amount_yuan(t(9, 30, 40, 1) as u64, 30) - 17_000_000.0).abs() < 1e-6);
+
+        // At 09:30:40 with 60s window -> cutoff = 09:29:40 -> first tick >= cutoff is 09:30:00 (10M) -> 35M - 10M = 25M
+        assert!((buf.window_amount_yuan(t(9, 30, 40, 0) as u64, 60) - 25_000_000.0).abs() < 1e-6);
+
+        // Window of 0s returns 0.0
+        assert_eq!(buf.window_amount_yuan(t(9, 30, 40, 0) as u64, 0), 0.0);
+
+        // Now completely past all ticks (09:32:00, 30s window -> cutoff 09:31:30 > latest 09:30:40) -> 0.0
+        assert_eq!(buf.window_amount_yuan(t(9, 32, 0, 0) as u64, 30), 0.0);
+
+        // 4. Counter reset (turnover decreases) returns 0.0, never negative
+        buf.push_tick(&make_tick(
+            "002189",
+            "中光学",
+            BoardType::Main10,
+            t(9, 30, 50, 0),
+            1000,
+            1000,
+            1020,
+            5_000_000.0, // decreased from 35M!
+            FiveLevelBook::default(),
+        ));
+        assert_eq!(buf.window_amount_yuan(t(9, 30, 50, 0) as u64, 30), 0.0);
     }
 }
