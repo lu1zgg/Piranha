@@ -114,6 +114,13 @@ export interface ColumnClusters {
   ngrams_1: ClusterEntry[];
 }
 
+export interface ConceptTag {
+  name: string;
+  change_pct: number;
+  limit_up_count: number;
+  is_reason: boolean;
+}
+
 export interface VelocityStockRow {
   code: string;
   name: string;
@@ -125,8 +132,11 @@ export interface VelocityStockRow {
   velocity_30s_pct: number;
   velocity_1m_pct: number;
   velocity_3m_pct: number;
+  window_amount_yuan: number;
+  turnover_yuan: number;
   industry_l3: string;
   concepts: string[];
+  lead_concepts: ConceptTag[];
   province: string;
   city: string;
   highlight_reasons: string[];
@@ -145,6 +155,7 @@ export interface SealStrengthRow {
   grade: SealQualityGrade;
   industry_l3: string;
   concepts: string[];
+  lead_concepts: ConceptTag[];
   province: string;
   city: string;
   reasons: string[];
@@ -168,9 +179,11 @@ export interface LimitUpGeneCard {
   grade: SealQualityGrade;
   industry_l3: string;
   concepts: string[];
+  lead_concepts: ConceptTag[];
   province: string;
   city: string;
   reasons: string[];
+  reason_detail: string;
   gene: StockGeneBadges;
 }
 
@@ -191,6 +204,8 @@ export interface CallAuctionRow {
   name: string;
   board: BoardType;
   is_st: boolean;
+  industry_l3: string;
+  lead_concepts: ConceptTag[];
   match_price_cents: number;
   open_change_pct: number;
   matched_yuan: number;
@@ -280,6 +295,7 @@ export interface StockInspectorDetail {
   province_city: string;
   reasons: string[];
   concepts: string[];
+  concept_tags: ConceptTag[];
   book: FiveLevelBook;
   gene: StockGeneBadges;
   points: IntradayPoint[];
@@ -338,6 +354,8 @@ export interface StaticDictStatus {
   concept_count: number;
   ths_cookie_configured: boolean;
   ths_cookie_valid: boolean;
+  ths_concept_stock_count: number;
+  ths_concept_last_sync: string;
 }
 
 export interface ReplayDaySummary {

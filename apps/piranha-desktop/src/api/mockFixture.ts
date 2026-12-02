@@ -3,6 +3,7 @@ import type {
   AdminOverview,
   AdminResponse,
   CloudConnectionConfig,
+  ConceptTag,
   ConnectionStatusSnapshot,
   IntradayPoint,
   LinkageDispatchResult,
@@ -14,6 +15,65 @@ import type {
   StockInspectorDetail,
   ExternalTerminalTarget,
 } from '../types/piranha';
+
+const MOCK_CONCEPT_STATS: Record<string, { change_pct: number; limit_up_count: number }> = {
+  兵装重组: { change_pct: 6.48, limit_up_count: 8 },
+  间接投资长鑫科技: { change_pct: 5.82, limit_up_count: 5 },
+  雷电防护: { change_pct: 5.4, limit_up_count: 2 },
+  军工信息化: { change_pct: 4.92, limit_up_count: 7 },
+  存储芯片: { change_pct: 4.35, limit_up_count: 6 },
+  冷喷涂增材: { change_pct: 3.9, limit_up_count: 1 },
+  先进封装: { change_pct: 3.68, limit_up_count: 3 },
+  汽车光电: { change_pct: 3.55, limit_up_count: 2 },
+  合肥国资: { change_pct: 3.24, limit_up_count: 4 },
+  智能眼镜: { change_pct: 3.15, limit_up_count: 3 },
+  算力液冷: { change_pct: 2.84, limit_up_count: 2 },
+  大飞机: { change_pct: 2.45, limit_up_count: 2 },
+  央企改革: { change_pct: 2.32, limit_up_count: 5 },
+  机器视觉: { change_pct: 2.18, limit_up_count: 2 },
+  ST摘帽预期: { change_pct: 2.1, limit_up_count: 2 },
+  汽车零部件: { change_pct: 1.92, limit_up_count: 3 },
+  商业航天: { change_pct: 1.76, limit_up_count: 2 },
+  ARVR: { change_pct: 1.64, limit_up_count: 1 },
+  华为概念: { change_pct: 1.52, limit_up_count: 3 },
+  电子元器件分销: { change_pct: 1.45, limit_up_count: 1 },
+  低空经济: { change_pct: 1.38, limit_up_count: 2 },
+  国企改革: { change_pct: 1.18, limit_up_count: 4 },
+  无人驾驶: { change_pct: 1.05, limit_up_count: 1 },
+  中医药: { change_pct: 0.85, limit_up_count: 1 },
+  京津冀: { change_pct: 0.76, limit_up_count: 2 },
+  虚拟电厂: { change_pct: -0.92, limit_up_count: 1 },
+  东北振兴: { change_pct: -1.45, limit_up_count: 0 },
+  绿色电力: { change_pct: -1.84, limit_up_count: 0 },
+};
+
+function makeConceptTags(
+  names: string[],
+  reasons: string[],
+  cap = 3,
+): ConceptTag[] {
+  const tags: ConceptTag[] = names.map((name) => {
+    const stat = MOCK_CONCEPT_STATS[name] ?? { change_pct: 1.25, limit_up_count: 1 };
+    const is_reason = reasons.some(
+      (r) =>
+        r === name ||
+        (r.length >= 2 && name.length >= 2 && (r.includes(name) || name.includes(r))),
+    );
+    return {
+      name,
+      change_pct: stat.change_pct,
+      limit_up_count: stat.limit_up_count,
+      is_reason,
+    };
+  });
+  tags.sort((a, b) => {
+    if (a.is_reason !== b.is_reason) return a.is_reason ? -1 : 1;
+    if (b.change_pct !== a.change_pct) return b.change_pct - a.change_pct;
+    if (b.limit_up_count !== a.limit_up_count) return b.limit_up_count - a.limit_up_count;
+    return a.name.localeCompare(b.name, 'zh-Hans-CN');
+  });
+  return tags.slice(0, cap);
+}
 
 export const MOCK_REGULATORY_WATCH: RegulatoryMonitorRow[] = [
   {
@@ -405,8 +465,14 @@ export function createMockRadarFrame(
         velocity_30s_pct: 5.18,
         velocity_1m_pct: 7.42,
         velocity_3m_pct: 11.86,
+        window_amount_yuan: 142_000_000,
+        turnover_yuan: 864_000_000,
         industry_l3: '军工电子',
         concepts: ['兵装重组', '军工信息化', '雷电防护'],
+        lead_concepts: makeConceptTags(
+          ['兵装重组', '军工信息化', '雷电防护'],
+          ['兵装重组', '20cm弹性龙头'],
+        ),
         province: '四川',
         city: '成都',
         highlight_reasons: ['兵装重组', '20cm弹性龙头'],
@@ -430,8 +496,14 @@ export function createMockRadarFrame(
         velocity_30s_pct: 4.12,
         velocity_1m_pct: 6.28,
         velocity_3m_pct: 8.95,
+        window_amount_yuan: 98_500_000,
+        turnover_yuan: 612_000_000,
         industry_l3: '航空装备',
         concepts: ['军工信息化', '冷喷涂增材', '大飞机'],
+        lead_concepts: makeConceptTags(
+          ['军工信息化', '冷喷涂增材', '大飞机'],
+          ['兵装重组', '20cm弹性龙头'],
+        ),
         province: '湖北',
         city: '襄阳',
         highlight_reasons: ['兵装重组', '20cm弹性龙头'],
@@ -455,8 +527,14 @@ export function createMockRadarFrame(
         velocity_30s_pct: 2.94,
         velocity_1m_pct: 4.85,
         velocity_3m_pct: 6.42,
+        window_amount_yuan: 215_000_000,
+        turnover_yuan: 3_280_000_000,
         industry_l3: '集成电路封测',
         concepts: ['存储芯片', '间接投资长鑫科技', '先进封装'],
+        lead_concepts: makeConceptTags(
+          ['存储芯片', '间接投资长鑫科技', '先进封装'],
+          ['间接投资长鑫科技', '容量中军'],
+        ),
         province: '江苏',
         city: '南通',
         highlight_reasons: ['间接投资长鑫科技', '容量中军'],
@@ -480,8 +558,14 @@ export function createMockRadarFrame(
         velocity_30s_pct: 2.65,
         velocity_1m_pct: 4.32,
         velocity_3m_pct: 5.9,
+        window_amount_yuan: 46_800_000,
+        turnover_yuan: 495_000_000,
         industry_l3: '家电零部件',
         concepts: ['间接投资长鑫科技', '存储芯片', '算力液冷'],
+        lead_concepts: makeConceptTags(
+          ['间接投资长鑫科技', '存储芯片', '算力液冷'],
+          ['间接投资长鑫科技', '首板放量'],
+        ),
         province: '浙江',
         city: '宁波',
         highlight_reasons: ['间接投资长鑫科技', '首板放量'],
@@ -505,8 +589,14 @@ export function createMockRadarFrame(
         velocity_30s_pct: 2.15,
         velocity_1m_pct: 3.84,
         velocity_3m_pct: 5.1,
+        window_amount_yuan: 38_200_000,
+        turnover_yuan: 720_000_000,
         industry_l3: '集成电路封测',
         concepts: ['存储芯片', '电子元器件分销'],
+        lead_concepts: makeConceptTags(
+          ['存储芯片', '电子元器件分销'],
+          ['存储芯片', '回封分歧'],
+        ),
         province: '湖北',
         city: '荆州',
         highlight_reasons: ['存储芯片', '回封分歧'],
@@ -530,8 +620,14 @@ export function createMockRadarFrame(
         velocity_30s_pct: 1.98,
         velocity_1m_pct: 3.45,
         velocity_3m_pct: 6.2,
+        window_amount_yuan: 64_500_000,
+        turnover_yuan: 1_180_000_000,
         industry_l3: '光学元件',
         concepts: ['兵装重组', '智能眼镜', '军工信息化'],
+        lead_concepts: makeConceptTags(
+          ['兵装重组', '智能眼镜', '军工信息化'],
+          ['兵装重组', '汽车光电'],
+        ),
         province: '河南',
         city: '南阳',
         highlight_reasons: ['兵装重组', '汽车光电'],
@@ -555,8 +651,14 @@ export function createMockRadarFrame(
         velocity_30s_pct: 1.68,
         velocity_1m_pct: 2.95,
         velocity_3m_pct: 4.12,
+        window_amount_yuan: 12_400_000,
+        turnover_yuan: 185_000_000,
         industry_l3: '中药',
         concepts: ['中医药', 'ST摘帽预期'],
+        lead_concepts: makeConceptTags(
+          ['中医药', 'ST摘帽预期'],
+          ['ST风险警示'],
+        ),
         province: '广东',
         city: '揭阳',
         highlight_reasons: ['ST风险警示'],
@@ -697,6 +799,10 @@ export function createMockRadarFrame(
         grade: 'GradeS',
         industry_l3: '光学元件',
         concepts: ['兵装重组', '智能眼镜', '军工信息化'],
+        lead_concepts: makeConceptTags(
+          ['兵装重组', '智能眼镜', '军工信息化'],
+          ['兵装重组', '汽车光电'],
+        ),
         province: '河南',
         city: '南阳',
         reasons: ['兵装重组', '汽车光电'],
@@ -713,6 +819,10 @@ export function createMockRadarFrame(
         grade: 'GradeS',
         industry_l3: '地面兵装',
         concepts: ['兵装重组', '军工信息化'],
+        lead_concepts: makeConceptTags(
+          ['兵装重组', '军工信息化'],
+          ['兵装重组', '弹药总装'],
+        ),
         province: '安徽',
         city: '合肥',
         reasons: ['兵装重组', '弹药总装'],
@@ -729,6 +839,10 @@ export function createMockRadarFrame(
         grade: 'GradeA',
         industry_l3: '地面兵装',
         concepts: ['兵装重组', '汽车零部件'],
+        lead_concepts: makeConceptTags(
+          ['兵装重组', '汽车零部件'],
+          ['兵装重组', '兵器集团核心平台'],
+        ),
         province: '重庆',
         city: '重庆',
         reasons: ['兵装重组', '兵器集团核心平台'],
@@ -745,6 +859,10 @@ export function createMockRadarFrame(
         grade: 'GradeA',
         industry_l3: '住宅开发',
         concepts: ['间接投资长鑫科技', '存储芯片', '合肥国资'],
+        lead_concepts: makeConceptTags(
+          ['间接投资长鑫科技', '存储芯片', '合肥国资'],
+          ['间接投资长鑫科技', '合肥国资'],
+        ),
         province: '安徽',
         city: '合肥',
         reasons: ['间接投资长鑫科技', '合肥国资'],
@@ -761,6 +879,10 @@ export function createMockRadarFrame(
         grade: 'GradeA',
         industry_l3: '军工电子',
         concepts: ['兵装重组', '军工信息化'],
+        lead_concepts: makeConceptTags(
+          ['兵装重组', '军工信息化'],
+          ['兵装重组', '20cm弹性龙头'],
+        ),
         province: '四川',
         city: '成都',
         reasons: ['兵装重组', '20cm弹性龙头'],
@@ -777,6 +899,10 @@ export function createMockRadarFrame(
         grade: 'GradeC',
         industry_l3: '住宅开发',
         concepts: ['国企改革', '京津冀'],
+        lead_concepts: makeConceptTags(
+          ['国企改革', '京津冀'],
+          ['2连板分歧', '重组预期'],
+        ),
         province: '上海',
         city: '上海',
         reasons: ['2连板分歧', '重组预期'],
@@ -985,9 +1111,14 @@ export function createMockRadarFrame(
         grade: 'GradeS',
         industry_l3: '光学元件',
         concepts: ['兵装重组', '智能眼镜', '军工信息化'],
+        lead_concepts: makeConceptTags(
+          ['兵装重组', '智能眼镜', '军工信息化'],
+          ['兵装重组', '汽车光电', '智能眼镜'],
+        ),
         province: '河南',
         city: '南阳',
         reasons: ['兵装重组', '汽车光电', '智能眼镜'],
+        reason_detail: '中国兵器装备集团旗下光学资产整合预期；AR/AI智能眼镜棱镜与车载HUD光学元件放量',
         gene: {
           dragon_lead_count_90d: 6,
           seal_win_rate_pct: 91.2,
@@ -1015,9 +1146,14 @@ export function createMockRadarFrame(
         grade: 'GradeS',
         industry_l3: '地面兵装',
         concepts: ['兵装重组', '军工信息化'],
+        lead_concepts: makeConceptTags(
+          ['兵装重组', '军工信息化'],
+          ['兵装重组', '弹药总装'],
+        ),
         province: '安徽',
         city: '合肥',
         reasons: ['兵装重组', '弹药总装'],
+        reason_detail: '兵装集团地面军工与智能弹药核心上市平台，央企专业化整合提速',
         gene: {
           dragon_lead_count_90d: 4,
           seal_win_rate_pct: 86.0,
@@ -1045,9 +1181,14 @@ export function createMockRadarFrame(
         grade: 'GradeA',
         industry_l3: '地面兵装',
         concepts: ['兵装重组', '汽车零部件'],
+        lead_concepts: makeConceptTags(
+          ['兵装重组', '汽车零部件'],
+          ['兵装重组', '兵器集团核心平台'],
+        ),
         province: '重庆',
         city: '重庆',
         reasons: ['兵装重组', '兵器集团核心平台'],
+        reason_detail: '兵器装备集团重点军工特品与汽车底盘零部件整合平台',
         gene: {
           dragon_lead_count_90d: 3,
           seal_win_rate_pct: 80.5,
@@ -1075,9 +1216,14 @@ export function createMockRadarFrame(
         grade: 'GradeA',
         industry_l3: '军工电子',
         concepts: ['兵装重组', '军工信息化', '雷电防护'],
+        lead_concepts: makeConceptTags(
+          ['兵装重组', '军工信息化', '雷电防护'],
+          ['兵装重组', '20cm弹性龙头'],
+        ),
         province: '四川',
         city: '成都',
         reasons: ['兵装重组', '20cm弹性龙头'],
+        reason_detail: '军工电磁防护及低空防雷配套，板块20cm弹性套利标杆',
         gene: {
           dragon_lead_count_90d: 4,
           seal_win_rate_pct: 84.0,
@@ -1105,9 +1251,14 @@ export function createMockRadarFrame(
         grade: 'GradeA',
         industry_l3: '住宅开发',
         concepts: ['间接投资长鑫科技', '存储芯片', '合肥国资'],
+        lead_concepts: makeConceptTags(
+          ['间接投资长鑫科技', '存储芯片', '合肥国资'],
+          ['间接投资长鑫科技', '合肥国资'],
+        ),
         province: '安徽',
         city: '合肥',
         reasons: ['间接投资长鑫科技', '合肥国资'],
+        reason_detail: '参股长鑫科技关联基金；合肥国资委旗下半导体产业链投资映射标的',
         gene: {
           dragon_lead_count_90d: 3,
           seal_win_rate_pct: 79.0,
@@ -1135,9 +1286,14 @@ export function createMockRadarFrame(
         grade: 'GradeC',
         industry_l3: '住宅开发',
         concepts: ['国企改革', '京津冀'],
+        lead_concepts: makeConceptTags(
+          ['国企改革', '京津冀'],
+          ['国企改革', '2连板换手'],
+        ),
         province: '上海',
         city: '上海',
         reasons: ['国企改革', '2连板换手'],
+        reason_detail: '',
         gene: {
           dragon_lead_count_90d: 1,
           seal_win_rate_pct: 55.0,
@@ -1165,9 +1321,14 @@ export function createMockRadarFrame(
         grade: 'GradeB',
         industry_l3: '家电零部件',
         concepts: ['间接投资长鑫科技', '存储芯片'],
+        lead_concepts: makeConceptTags(
+          ['间接投资长鑫科技', '存储芯片'],
+          ['间接投资长鑫科技', '存储芯片'],
+        ),
         province: '浙江',
         city: '宁波',
         reasons: ['间接投资长鑫科技', '存储芯片'],
+        reason_detail: '通过产业基金间接参股长鑫存储，叠加数据中心液冷风机配套',
         gene: {
           dragon_lead_count_90d: 1,
           seal_win_rate_pct: 66.7,
@@ -1219,6 +1380,11 @@ export function createMockRadarFrame(
         name: '中光学',
         board: 'Main10',
         is_st: false,
+        industry_l3: '光学元件',
+        lead_concepts: makeConceptTags(
+          ['兵装重组', '智能眼镜', '军工信息化'],
+          ['兵装重组', '汽车光电', '智能眼镜'],
+        ),
         match_price_cents: 2486,
         open_change_pct: 10.0,
         matched_yuan: 98_500_000,
@@ -1232,6 +1398,11 @@ export function createMockRadarFrame(
         name: '长城军工',
         board: 'Main10',
         is_st: false,
+        industry_l3: '地面兵装',
+        lead_concepts: makeConceptTags(
+          ['兵装重组', '军工信息化'],
+          ['兵装重组', '弹药总装'],
+        ),
         match_price_cents: 2075,
         open_change_pct: 6.41,
         matched_yuan: 145_000_000,
@@ -1245,6 +1416,11 @@ export function createMockRadarFrame(
         name: '合肥城建',
         board: 'Main10',
         is_st: false,
+        industry_l3: '住宅开发',
+        lead_concepts: makeConceptTags(
+          ['间接投资长鑫科技', '存储芯片', '合肥国资'],
+          ['间接投资长鑫科技', '合肥国资'],
+        ),
         match_price_cents: 942,
         open_change_pct: 7.05,
         matched_yuan: 88_200_000,
@@ -1258,6 +1434,11 @@ export function createMockRadarFrame(
         name: '粤电力A',
         board: 'Main10',
         is_st: false,
+        industry_l3: '火力发电',
+        lead_concepts: makeConceptTags(
+          ['虚拟电厂', '绿色电力', '国企改革'],
+          [],
+        ),
         match_price_cents: 472,
         open_change_pct: -8.17,
         matched_yuan: 76_400_000,
@@ -1271,6 +1452,11 @@ export function createMockRadarFrame(
         name: '华电辽能',
         board: 'Main10',
         is_st: false,
+        industry_l3: '火力发电',
+        lead_concepts: makeConceptTags(
+          ['东北振兴', '绿色电力', '国企改革'],
+          [],
+        ),
         match_price_cents: 321,
         open_change_pct: -7.49,
         matched_yuan: 42_000_000,
@@ -1485,22 +1671,51 @@ export function buildMockInspectorDetail(
 ): StockInspectorDetail {
   const card = frame.limit_up_cards.find((c) => c.code === code);
   const vel = frame.velocity_stocks.find((v) => v.code === code);
+  const seal = frame.seal_stocks.find((s) => s.code === code);
+  const auc = frame.auction_rows.find((a) => a.code === code);
   const reg = frame.regulatory_watch.find((r) => r.code === code) ?? null;
 
-  const name = card?.name ?? vel?.name ?? reg?.name ?? '中光学';
-  const board = card?.board ?? vel?.board ?? reg?.board ?? 'Main10';
-  const is_st = card?.is_st ?? vel?.is_st ?? reg?.is_st ?? false;
-  const last_cents = card?.price_cents ?? vel?.last_cents ?? reg?.last_cents ?? 2486;
-  const change_pct = vel?.change_pct ?? reg?.change_pct ?? 10.0;
+  const name = card?.name ?? vel?.name ?? seal?.name ?? auc?.name ?? reg?.name ?? '中光学';
+  const board = card?.board ?? vel?.board ?? seal?.board ?? auc?.board ?? reg?.board ?? 'Main10';
+  const is_st = card?.is_st ?? vel?.is_st ?? seal?.is_st ?? auc?.is_st ?? reg?.is_st ?? false;
+  const last_cents =
+    card?.price_cents ?? vel?.last_cents ?? auc?.match_price_cents ?? reg?.last_cents ?? 2486;
+  const change_pct = vel?.change_pct ?? auc?.open_change_pct ?? reg?.change_pct ?? 10.0;
   const float_mkt_cap_yi = card?.float_mkt_cap_yi ?? 58.4;
-  const industry_l3 = card?.industry_l3 ?? vel?.industry_l3 ?? reg?.industry_l3 ?? '光学元件';
+  const industry_l3 =
+    card?.industry_l3 ?? vel?.industry_l3 ?? seal?.industry_l3 ?? auc?.industry_l3 ?? reg?.industry_l3 ?? '光学元件';
   const province_city = card
     ? `${card.province}·${card.city}`
     : vel
       ? `${vel.province}·${vel.city}`
-      : '河南·南阳';
-  const reasons = card?.reasons ?? vel?.highlight_reasons ?? reg?.reasons ?? ['兵装重组'];
-  const concepts = card?.concepts ?? vel?.concepts ?? ['军工信息化', '兵装重组'];
+      : seal
+        ? `${seal.province}·${seal.city}`
+        : '河南·南阳';
+  const reasons =
+    card?.reasons ?? vel?.highlight_reasons ?? seal?.reasons ?? reg?.reasons ?? ['兵装重组'];
+  const baseConcepts =
+    card?.concepts ?? vel?.concepts ?? seal?.concepts ?? ['军工信息化', '兵装重组'];
+  const expandedConcepts =
+    code === '002189'
+      ? Array.from(
+          new Set([
+            ...baseConcepts,
+            '汽车光电',
+            '央企改革',
+            '机器视觉',
+            '商业航天',
+            'ARVR',
+            '华为概念',
+            '低空经济',
+            '国企改革',
+            '无人驾驶',
+            '汽车零部件',
+            '先进封装',
+          ]),
+        )
+      : baseConcepts;
+  const concepts = expandedConcepts;
+  const concept_tags = makeConceptTags(expandedConcepts, reasons, 24);
   const gene = card?.gene ??
     vel?.gene ?? {
       dragon_lead_count_90d: 4,
@@ -1571,6 +1786,7 @@ export function buildMockInspectorDetail(
     province_city,
     reasons,
     concepts,
+    concept_tags,
     book: {
       bid_prices_cents: bidPrices,
       bid_vols_lots: isSealed
@@ -1667,6 +1883,8 @@ export function createInitialMockAdminOverview(): AdminOverview {
       concept_count: 428,
       ths_cookie_configured: true,
       ths_cookie_valid: true,
+      ths_concept_stock_count: 5128,
+      ths_concept_last_sync: '2026-12-01 08:52:04',
     },
     replay_days: [
       {
@@ -1878,6 +2096,8 @@ export class MockBackendState {
           ...this.adminOverview.dict_status,
           stock_count: 5388,
           last_sync_time: '10:19:02',
+          ths_concept_stock_count: 5134,
+          ths_concept_last_sync: '2026-12-01 10:19:05',
         },
       };
       this.pushLog('INFO', '云端静态基因字典重同步完成 (5388只个股)');
@@ -1992,6 +2212,8 @@ export class MockBackendState {
         ...this.adminOverview.dict_status,
         stock_count: 5392,
         last_sync_time: '10:19:18',
+        ths_concept_stock_count: 5140,
+        ths_concept_last_sync: '2026-12-01 10:19:18',
       },
     };
     this.pushLog('INFO', '本机住宅IP静态字典补采并加密上传云端成功 (5392条)');
