@@ -2,7 +2,7 @@
 //! bulk import/export, 90-day `DailyStockHistoryRecord` store, and Zstd Time-Machine
 //! `RadarFrame` archive (`<= ts_ms` sub-millisecond playback & retention pruning).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Mutex;
@@ -192,6 +192,12 @@ impl CoreStorage {
                 payload_blob BLOB NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS ths_concepts (
+                code TEXT PRIMARY KEY,
+                concepts_json TEXT NOT NULL,
+                synced_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS daily_stock_history (
                 trading_date TEXT NOT NULL,
                 code TEXT NOT NULL,
@@ -325,6 +331,7 @@ impl CoreStorage {
         set_kv_in_tx(&tx, KV_LAST_SYNC_DATE, date.trim())?;
         set_kv_in_tx(&tx, KV_LAST_SYNC_TIME, time.trim())?;
         let cookie_opt = get_kv_conn(&tx, KV_THS_COOKIE)?;
+        let (ths_concept_stock_count, ths_concept_last_sync) = query_ths_concepts_status(&tx)?;
         tx.commit()?;
 
         let cookie_configured = cookie_opt
@@ -340,10 +347,13 @@ impl CoreStorage {
             concept_count: concepts.len() as u32,
             ths_cookie_configured: cookie_configured,
             ths_cookie_valid: cookie_configured,
+            ths_concept_stock_count,
+            ths_concept_last_sync,
         })
     }
 
-    /// Loads all `StaticStockDictEntry` rows and returns `(entries, StaticDictStatus)`.
+    /// Loads all `StaticStockDictEntry` rows (merging cached THS concepts when present)
+    /// and returns `(entries, StaticDictStatus)`.
     pub fn load_static_dict(&self) -> StorageResult<(Vec<StaticStockDictEntry>, StaticDictStatus)> {
         let conn = self.lock_conn()?;
         let mut stmt =
@@ -355,6 +365,7 @@ impl CoreStorage {
         let last_sync_date = get_kv_conn(&conn, KV_LAST_SYNC_DATE)?.unwrap_or_default();
         let last_sync_time = get_kv_conn(&conn, KV_LAST_SYNC_TIME)?.unwrap_or_default();
         let cookie_opt = get_kv_conn(&conn, KV_THS_COOKIE)?;
+        let (ths_map, ths_concept_last_sync) = load_ths_concepts_conn(&conn)?;
         drop(stmt);
         drop(conn);
 
@@ -363,8 +374,11 @@ impl CoreStorage {
         let mut concepts = HashSet::new();
 
         for blob in &blobs {
-            let entry: StaticStockDictEntry =
+            let mut entry: StaticStockDictEntry =
                 decode_zstd(blob, MAX_SINGLE_DECOMPRESSED_BYTES)?;
+            if let Some(ths_list) = ths_map.get(&entry.code).filter(|list| !list.is_empty()) {
+                entry.concepts = ths_list.clone();
+            }
             if !entry.industry_l3.trim().is_empty() {
                 industries.insert(entry.industry_l3.trim().to_string());
             }
@@ -389,9 +403,95 @@ impl CoreStorage {
             concept_count: concepts.len() as u32,
             ths_cookie_configured: cookie_configured,
             ths_cookie_valid: cookie_configured,
+            ths_concept_stock_count: ths_map.len() as u32,
+            ths_concept_last_sync,
         };
 
         Ok((entries, status))
+    }
+
+    /// Persists per-stock THS concepts in `ths_concepts` inside an atomic transaction.
+    ///
+    /// Codes with empty concept lists are skipped so Eastmoney fallback concepts remain intact.
+    pub fn save_ths_concepts(
+        &self,
+        concepts_by_code: &HashMap<String, Vec<String>>,
+        synced_at: &str,
+    ) -> StorageResult<usize> {
+        let clean_synced_at: String = synced_at
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(32)
+            .collect();
+        let mut rows: Vec<(String, String)> = Vec::with_capacity(concepts_by_code.len());
+
+        for (raw_code, raw_concepts) in concepts_by_code {
+            let norm_code = normalize_stock_code(raw_code).to_string();
+            if norm_code.len() != 6 || !norm_code.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let mut clean_concepts = Vec::new();
+            let mut seen = HashSet::new();
+            for raw_c in raw_concepts {
+                if clean_concepts.len() >= 40 {
+                    break;
+                }
+                let c: String = raw_c
+                    .trim()
+                    .chars()
+                    .filter(|ch| !ch.is_control())
+                    .take(MAX_STATIC_FIELD_CHARS)
+                    .collect();
+                if !c.is_empty() && seen.insert(c.clone()) {
+                    clean_concepts.push(c);
+                }
+            }
+            if clean_concepts.is_empty() {
+                continue;
+            }
+            let json = serde_json::to_string(&clean_concepts)?;
+            rows.push((norm_code, json));
+        }
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO ths_concepts (code, concepts_json, synced_at) VALUES (?1, ?2, ?3);",
+            )?;
+            for (code, json) in &rows {
+                stmt.execute(params![code, json, clean_synced_at])?;
+            }
+        }
+        tx.commit()?;
+        Ok(rows.len())
+    }
+
+    /// Loads all cached THS concepts and the latest `synced_at` timestamp (`YYYY-MM-DD HH:MM:SS` or `""`).
+    pub fn load_ths_concepts(&self) -> StorageResult<(HashMap<String, Vec<String>>, String)> {
+        let conn = self.lock_conn()?;
+        load_ths_concepts_conn(&conn)
+    }
+
+    /// Returns `(ths_concept_stock_count, ths_concept_last_sync)`.
+    pub fn ths_concepts_status(&self) -> StorageResult<(u32, String)> {
+        let conn = self.lock_conn()?;
+        query_ths_concepts_status(&conn)
+    }
+
+    /// Returns `true` if `ths_concepts` has not yet been synced on `today_yyyy_mm_dd` (`YYYY-MM-DD`).
+    pub fn should_resync_ths_concepts_today(&self, today_yyyy_mm_dd: &str) -> StorageResult<bool> {
+        let today = today_yyyy_mm_dd.trim();
+        if today.is_empty() {
+            return Ok(false);
+        }
+        let (count, last_sync) = self.ths_concepts_status()?;
+        if count == 0 || last_sync.is_empty() {
+            return Ok(true);
+        }
+        let synced_date = last_sync.get(..10).unwrap_or(last_sync.as_str());
+        Ok(synced_date < today)
     }
 
     /// Exports the entire static stock dictionary as a single Zstd-compressed MsgPack blob
@@ -914,6 +1014,38 @@ fn set_kv_in_tx(tx: &rusqlite::Transaction<'_>, key: &str, val: &str) -> Storage
     Ok(())
 }
 
+fn query_ths_concepts_status(conn: &Connection) -> StorageResult<(u32, String)> {
+    let (count, last_sync): (i64, String) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(MAX(synced_at), '') FROM ths_concepts;",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok((count.max(0) as u32, last_sync))
+}
+
+fn load_ths_concepts_conn(conn: &Connection) -> StorageResult<(HashMap<String, Vec<String>>, String)> {
+    let mut stmt = conn.prepare(
+        "SELECT code, concepts_json, synced_at FROM ths_concepts ORDER BY code ASC;",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut max_sync = String::new();
+
+    while let Some(row) = rows.next()? {
+        let code: String = row.get(0)?;
+        let json: String = row.get(1)?;
+        let synced_at: String = row.get(2)?;
+        if synced_at > max_sync {
+            max_sync = synced_at;
+        }
+        let concepts: Vec<String> = serde_json::from_str(&json)?;
+        if !concepts.is_empty() {
+            map.insert(code, concepts);
+        }
+    }
+    Ok((map, max_sync))
+}
+
 const EXPORT_LIMIT_MARKER: &str = "piranha_export_size_exceeded";
 
 struct BoundedVecWriter {
@@ -1337,5 +1469,86 @@ mod tests {
             .import_static_dict_zstd(&oversized_blob, "2026-12-02", "08:50:00")
             .unwrap_err();
         assert!(matches!(err_dict, StorageError::InvalidArchiveFormat { .. }));
+    }
+
+    #[test]
+    fn ths_concepts_table_roundtrip_merges_over_eastmoney_and_tracks_daily_resync() {
+        let store = CoreStorage::open_in_memory().unwrap();
+        assert!(store.should_resync_ths_concepts_today("2026-12-02").unwrap());
+
+        let base_entries = vec![
+            StaticStockDictEntry {
+                code: "000158".to_string(),
+                name: "常山北明".to_string(),
+                board: BoardType::Main10,
+                is_st: false,
+                industry_l1: "计算机".to_string(),
+                industry_l2: "IT服务".to_string(),
+                industry_l3: "IT服务Ⅱ".to_string(),
+                concepts: vec!["东财旧概念".to_string()],
+                province: "河北".to_string(),
+                city: "石家庄".to_string(),
+                float_mkt_cap_yi: 310.0,
+            },
+            StaticStockDictEntry {
+                code: "300750".to_string(),
+                name: "宁德时代".to_string(),
+                board: BoardType::ChiNext20,
+                is_st: false,
+                industry_l1: "电力设备".to_string(),
+                industry_l2: "电池".to_string(),
+                industry_l3: "锂电池".to_string(),
+                concepts: vec!["固态电池".to_string(), "储能".to_string()],
+                province: "福建".to_string(),
+                city: "宁德".to_string(),
+                float_mkt_cap_yi: 9600.0,
+            },
+        ];
+
+        let initial_status = store
+            .save_static_dict(&base_entries, "2026-12-02", "08:50:00")
+            .unwrap();
+        assert_eq!(initial_status.ths_concept_stock_count, 0);
+        assert_eq!(initial_status.ths_concept_last_sync, "");
+
+        let ths_map = HashMap::from([
+            (
+                "000158".to_string(),
+                vec!["华为昇腾".to_string(), "开源鸿蒙".to_string(), "融资融券".to_string()],
+            ),
+            ("600519".to_string(), vec![]), // empty list should not overwrite/insert
+        ]);
+        let saved = store
+            .save_ths_concepts(&ths_map, "2026-12-02 08:51:30")
+            .unwrap();
+        assert_eq!(saved, 1);
+
+        let (loaded_ths, last_sync) = store.load_ths_concepts().unwrap();
+        assert_eq!(last_sync, "2026-12-02 08:51:30");
+        assert_eq!(
+            loaded_ths.get("000158").unwrap(),
+            &vec![
+                "华为昇腾".to_string(),
+                "开源鸿蒙".to_string(),
+                "融资融券".to_string(),
+            ]
+        );
+        assert!(!loaded_ths.contains_key("600519"));
+
+        assert!(!store.should_resync_ths_concepts_today("2026-12-02").unwrap());
+        assert!(store.should_resync_ths_concepts_today("2026-12-03").unwrap());
+
+        let (merged_entries, status) = store.load_static_dict().unwrap();
+        assert_eq!(status.ths_concept_stock_count, 1);
+        assert_eq!(status.ths_concept_last_sync, "2026-12-02 08:51:30");
+        assert_eq!(status.concept_count, 5); // 3 from THS on 000158 + 2 from EM on 300750
+
+        let csbm = merged_entries.iter().find(|e| e.code == "000158").unwrap();
+        assert_eq!(
+            csbm.concepts,
+            vec!["华为昇腾".to_string(), "开源鸿蒙".to_string(), "融资融券".to_string()]
+        );
+        let catl = merged_entries.iter().find(|e| e.code == "300750").unwrap();
+        assert_eq!(catl.concepts, vec!["固态电池".to_string(), "储能".to_string()]);
     }
 }

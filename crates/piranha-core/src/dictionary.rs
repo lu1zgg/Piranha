@@ -19,6 +19,47 @@ pub const DEFAULT_STOPWORDS_2GRAM: &[&str] = &[
 /// Default single-character stopwords derived from pure corporate suffixes.
 pub const DEFAULT_STOPWORDS_1GRAM: &[char] = &['股', '份', '科', '技', '集', '团', '控'];
 
+/// Built-in noise concepts (still stored & interned in the dictionary, excluded from §2.3 concept ranking).
+pub const BUILTIN_NOISE_CONCEPTS: &[&str] = &[
+    "融资融券",
+    "转融券标的",
+    "深股通",
+    "沪股通",
+    "标普道琼斯A股",
+    "MSCI概念",
+    "富时罗素概念",
+    "富时罗素概念股",
+    "证金持股",
+    "汇金持股",
+    "社保重仓",
+    "QFII重仓",
+    "基金重仓",
+    "预盈预增",
+    "预亏预减",
+    "高送转",
+    "破净股",
+    "低价股",
+    "次新股",
+    "注册制次新股",
+    "同花顺漂亮100",
+    "同花顺中特估100",
+    "同花顺出海50",
+    "央视50",
+    "中证500成份股",
+    "沪深300样本股",
+    "上证50样本股",
+    "上证180成份股",
+    "上证380成份股",
+    "创业板综",
+    "专精特新",
+];
+
+/// Returns `true` if `tag` is one of the built-in non-thematic index/style noise concepts (`§3.4`).
+#[inline]
+pub fn is_builtin_noise_concept(tag: &str) -> bool {
+    BUILTIN_NOISE_CONCEPTS.contains(&tag.trim())
+}
+
 /// Errors returned by dictionary/interner operations when capacity boundaries are reached.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum DictionaryError {
@@ -457,6 +498,54 @@ impl StockDictionary {
     #[inline]
     pub fn is_tag_noise(&self, id: TagId) -> bool {
         self.interner.is_noise(id)
+    }
+
+    /// Returns `true` if `id` is a noise concept under either runtime `StrategyConfig.stopwords`
+    /// or the built-in THS noise concept list (`§3.4`).
+    #[inline]
+    pub fn is_concept_noise(&self, id: TagId) -> bool {
+        self.interner.is_noise(id)
+            || self
+                .interner
+                .resolve(id)
+                .is_some_and(is_builtin_noise_concept)
+    }
+
+    /// Replaces `concept_ids` for each stock covered by `ths_concepts` (with non-empty THS lists),
+    /// interning concepts via `TagInterner` so limit-up reasons and concepts share `TagId`s.
+    /// Stocks not covered by `ths_concepts` keep their existing (e.g. Eastmoney) concepts.
+    pub fn apply_ths_concepts(&mut self, ths_concepts: &HashMap<String, Vec<String>>) -> usize {
+        let mut updated = 0usize;
+        let mut sorted_codes: Vec<&String> = ths_concepts.keys().collect();
+        sorted_codes.sort_unstable();
+
+        for raw_code in sorted_codes {
+            let Some(concepts) = ths_concepts.get(raw_code) else {
+                continue;
+            };
+            if concepts.is_empty() {
+                continue;
+            }
+            let norm = normalize_stock_code(raw_code).to_string();
+            if !self.profiles.contains_key(&norm) {
+                continue;
+            }
+            let mut new_ids: SmallVec<[TagId; 24]> = SmallVec::new();
+            for c in concepts {
+                if let Some(id) = self.intern_tag(c) {
+                    if !new_ids.contains(&id) {
+                        new_ids.push(id);
+                    }
+                }
+            }
+            if !new_ids.is_empty() {
+                if let Some(profile) = self.profiles.get_mut(&norm) {
+                    profile.concept_ids = new_ids;
+                    updated += 1;
+                }
+            }
+        }
+        updated
     }
 }
 
@@ -905,5 +994,84 @@ mod tests {
         let (cage_buy_max, cage_sell_max) = calc_price_cage_cents(u32::MAX);
         assert_eq!(cage_buy_max, u32::MAX);
         assert!(cage_sell_max < u32::MAX && cage_sell_max > 0);
+    }
+
+    #[test]
+    fn ths_concepts_replace_em_for_covered_keep_em_for_uncovered_and_preserve_noise_in_dict() {
+        let mut dict = StockDictionary::with_strategy(&StrategyConfig::default());
+        dict.upsert_static_entry(StaticStockDictEntry {
+            code: "000158".to_string(),
+            name: "常山北明".to_string(),
+            board: BoardType::Main10,
+            is_st: false,
+            industry_l1: "计算机".to_string(),
+            industry_l2: "IT服务".to_string(),
+            industry_l3: "IT服务Ⅱ".to_string(),
+            concepts: vec!["东财旧概念".to_string()],
+            province: "河北".to_string(),
+            city: "石家庄".to_string(),
+            float_mkt_cap_yi: 310.0,
+        });
+        dict.upsert_static_entry(StaticStockDictEntry {
+            code: "300750".to_string(),
+            name: "宁德时代".to_string(),
+            board: BoardType::ChiNext20,
+            is_st: false,
+            industry_l1: "电力设备".to_string(),
+            industry_l2: "电池".to_string(),
+            industry_l3: "锂电池".to_string(),
+            concepts: vec!["东财保留概念".to_string()],
+            province: "福建".to_string(),
+            city: "宁德".to_string(),
+            float_mkt_cap_yi: 9600.0,
+        });
+
+        let ths_map = HashMap::from([(
+            "000158".to_string(),
+            vec![
+                "华为昇腾".to_string(),
+                "融资融券".to_string(),
+                "专精特新".to_string(),
+                "科技".to_string(),
+            ],
+        )]);
+        assert_eq!(dict.apply_ths_concepts(&ths_map), 1);
+
+        // Covered code replaced EM concepts with THS concepts (noise concepts still stored in dict)
+        let csbm = dict.get("000158").unwrap();
+        let csbm_names: Vec<&str> = csbm
+            .concept_ids
+            .iter()
+            .filter_map(|&id| dict.tag_str(id))
+            .collect();
+        assert_eq!(
+            csbm_names,
+            vec!["华为昇腾", "融资融券", "专精特新", "科技"]
+        );
+        assert!(!csbm_names.contains(&"东财旧概念"));
+
+        // Non-noise concepts pass §2.3 noise check; built-in noise & StrategyConfig stopwords are excluded
+        let ranked_names: Vec<&str> = csbm
+            .concept_ids
+            .iter()
+            .copied()
+            .filter(|&id| !dict.is_concept_noise(id))
+            .filter_map(|id| dict.tag_str(id))
+            .collect();
+        assert_eq!(ranked_names, vec!["华为昇腾"]);
+
+        // Intraday limit-up reason shares exact TagId with THS concept
+        let reason_ids = dict.bind_intraday_reasons_plus("000158", "华为昇腾+鸿蒙");
+        assert!(dict.get("000158").unwrap().concept_ids.contains(&reason_ids[0]));
+
+        // Uncovered code keeps Eastmoney concepts
+        let catl_names: Vec<&str> = dict
+            .get("300750")
+            .unwrap()
+            .concept_ids
+            .iter()
+            .filter_map(|&id| dict.tag_str(id))
+            .collect();
+        assert_eq!(catl_names, vec!["东财保留概念"]);
     }
 }

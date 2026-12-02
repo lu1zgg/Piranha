@@ -1,0 +1,10 @@
+{
+  "status_code": 0,
+  "status_msg": "ok",
+  "data": [
+    { "concept_name": "固态电池", "board_code": "308801" },
+    { "concept_name": "储能", "board_code": "308610" },
+    { "concept_name": "宁德时代概念", "board_code": "308900" },
+    { "concept_name": "创业板综", "board_code": "300900" }
+  ]
+}

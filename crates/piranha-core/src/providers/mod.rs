@@ -6,12 +6,14 @@ pub mod limit_pools;
 pub mod static_sync;
 pub mod tdx_quote;
 pub mod telegraph;
+pub mod ths_concepts;
 
 pub use http_quote::*;
 pub use limit_pools::*;
 pub use static_sync::*;
 pub use tdx_quote::*;
 pub use telegraph::*;
+pub use ths_concepts::*;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -118,10 +120,17 @@ pub trait ProviderBackend: Send + Sync {
     fn fetch_pools<'a>(&'a self, provider_id: &'a str, date_yyyymmdd: &'a str, ths_cookie: Option<&'a str>) -> BoxFuture<'a, Result<HashMap<String, IntradayPoolMeta>, ProviderError>>;
     fn fetch_telegraphs<'a>(&'a self, provider_id: &'a str) -> BoxFuture<'a, Result<Vec<TelegraphItem>, ProviderError>>;
     fn fetch_static_dict<'a>(&'a self, ths_cookie: Option<&'a str>) -> BoxFuture<'a, Result<Vec<StaticStockDictEntry>, ProviderError>>;
+    fn sync_ths_concepts<'a>(
+        &'a self,
+        _codes: &'a [String],
+        _ths_cookie: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<ThsConceptSyncReport, ProviderError>> {
+        Box::pin(async { Ok(ThsConceptSyncReport::default()) })
+    }
 }
 
 /// Production `ProviderBackend` backed by `TdxQuoteClient`, `HttpQuoteClient`,
-/// `LimitPoolClient`, `StaticSyncClient`, and `TelegraphClient`.
+/// `LimitPoolClient`, `StaticSyncClient`, `TelegraphClient`, and `ThsConceptProvider`.
 #[derive(Debug, Clone, Default)]
 pub struct LiveProviderBackend {
     tdx: TdxQuoteClient,
@@ -129,6 +138,7 @@ pub struct LiveProviderBackend {
     pools: LimitPoolClient,
     static_sync: StaticSyncClient,
     telegraph: TelegraphClient,
+    ths_concepts: ThsConceptProvider,
 }
 
 impl LiveProviderBackend {
@@ -140,6 +150,7 @@ impl LiveProviderBackend {
             pools: LimitPoolClient::new(PROVIDER_FAILOVER_TIMEOUT),
             static_sync: StaticSyncClient::new(Duration::from_millis(6_000)),
             telegraph: TelegraphClient::new(PROVIDER_FAILOVER_TIMEOUT),
+            ths_concepts: ThsConceptProvider::new(Duration::from_millis(6_000)),
         }
     }
 }
@@ -215,6 +226,14 @@ impl ProviderBackend for LiveProviderBackend {
 
     fn fetch_static_dict<'a>(&'a self, ths_cookie: Option<&'a str>) -> BoxFuture<'a, Result<Vec<StaticStockDictEntry>, ProviderError>> {
         Box::pin(async move { self.static_sync.sync_full_market_static_dict(ths_cookie).await })
+    }
+
+    fn sync_ths_concepts<'a>(
+        &'a self,
+        codes: &'a [String],
+        ths_cookie: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<ThsConceptSyncReport, ProviderError>> {
+        Box::pin(async move { Ok(self.ths_concepts.sync_all(codes, ths_cookie, |_, _| {}).await) })
     }
 }
 
@@ -429,6 +448,37 @@ impl ProviderCoordinator {
             }
             Err(e) => {
                 self.record_failure("eastmoney_static");
+                Err(e)
+            }
+        }
+    }
+
+    /// Synchronizes per-stock THS concepts via the configured backend and updates `"ths_static"` telemetry.
+    pub async fn sync_ths_concepts(
+        &self,
+        codes: &[String],
+        ths_cookie: Option<&str>,
+        ts_ms: i64,
+    ) -> Result<ThsConceptSyncReport, ProviderError> {
+        let started = Instant::now();
+        match self.backend.sync_ths_concepts(codes, ths_cookie).await {
+            Ok(report) => {
+                let ms = started.elapsed().as_millis().max(1).min(u128::from(u32::MAX)) as u32;
+                if report.aborted {
+                    self.record_failure("ths_static");
+                } else if !report.concepts_by_code.is_empty() {
+                    let time_str = format_shanghai_time(ts_ms);
+                    let mut guard = self.write_inner();
+                    if let Some(p) = guard.providers.iter_mut().find(|p| p.provider_id == "ths_static") {
+                        p.healthy = true;
+                        p.latency_ms = ms;
+                        p.last_ok_time = time_str;
+                    }
+                }
+                Ok(report)
+            }
+            Err(e) => {
+                self.record_failure("ths_static");
                 Err(e)
             }
         }
