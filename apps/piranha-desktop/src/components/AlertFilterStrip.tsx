@@ -1,11 +1,6 @@
-import {
-  AlertTriangle,
-  Filter,
-  PictureInPicture2,
-  X,
-} from 'lucide-react';
+import { X } from 'lucide-react';
 import { useWorkstationStore } from '../stores/useWorkstationStore';
-import type { VelocityWindowSecs } from '../types/piranha';
+import { formatYuan, type VelocityWindowSecs } from '../types/piranha';
 
 const VELOCITY_WINDOWS: { value: VelocityWindowSecs; label: string }[] = [
   { value: 10, label: '10s' },
@@ -26,81 +21,74 @@ export function AlertFilterStrip() {
   const setActiveTagFilter = useWorkstationStore((s) => s.setActiveTagFilter);
   const selectStock = useWorkstationStore((s) => s.selectStock);
   const openMiniHudWindow = useWorkstationStore((s) => s.openMiniHudWindow);
-  const statusBanner = useWorkstationStore((s) => s.statusBanner);
-  const clearBanner = useWorkstationStore((s) => s.clearBanner);
 
-  const latestAlert = frame?.alerts[0] ?? null;
+  const alerts = frame?.alerts ?? [];
 
   return (
     <div
-      className="h-[30px] shrink-0 bg-[#101318] hairline-b px-2.5 flex items-center justify-between gap-2 text-[11px]"
+      className="h-[28px] shrink-0 bg-[var(--bg-pane)] hairline-b px-2.5 flex items-center justify-between gap-2 text-[length:var(--fs-xs)]"
       data-testid="alert-filter-strip"
     >
-      {/* Left: Real-time SealWithdrawAlert ticker or status notification */}
-      <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
-        {statusBanner ? (
-          <div
-            className={`flex items-center gap-1.5 px-2 py-0.5 rounded-[4px] border text-[11px] truncate ${
-              statusBanner.tone === 'error'
-                ? 'bg-[#EE3F4D]/12 border-[#EE3F4D]/40 text-[#EE3F4D]'
-                : statusBanner.tone === 'warn'
-                  ? 'bg-[#F59E0B]/12 border-[#F59E0B]/40 text-[#F59E0B]'
-                  : 'bg-[#38BDF8]/12 border-[#38BDF8]/40 text-[#38BDF8]'
-            }`}
-            data-testid="status-banner"
-          >
-            <span className="truncate">{statusBanner.text}</span>
-            <button
-              type="button"
-              onClick={clearBanner}
-              aria-label="关闭提示"
-              className="hover:text-[#E6EBF2] cursor-pointer shrink-0"
-            >
-              <X className="w-3 h-3" strokeWidth={1.5} />
-            </button>
-          </div>
-        ) : latestAlert ? (
-          <button
-            type="button"
-            onClick={() => void selectStock(latestAlert.code)}
-            className="flex items-center gap-1.5 text-left min-w-0 truncate hover:bg-[#1B212B] px-1.5 py-0.5 rounded-[4px] cursor-pointer"
-            data-testid="seal-withdraw-alert-ticker"
-          >
-            <AlertTriangle className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" strokeWidth={1.5} />
-            <span className="mono-num text-[#8C97A8] shrink-0">{latestAlert.time_str}</span>
-            <span className="text-[#EE3F4D] font-semibold shrink-0">{latestAlert.name}</span>
-            <span className="mono-num text-[#8C97A8] shrink-0">{latestAlert.code}</span>
-            <span className="text-[#F59E0B] truncate">{latestAlert.message}</span>
-          </button>
-        ) : (
-          <span className="text-[#5C6677]">盘中封单撤单监控就绪（3秒衰减预警开启）</span>
-        )}
-
+      {/* Left: Active tag filter token + single-line seal-withdraw alert ticker */}
+      <div className="flex items-center gap-2.5 min-w-0 flex-1 overflow-hidden">
         {activeTagFilter && (
           <div
-            className="flex items-center gap-1 px-2 py-0.5 rounded-[4px] bg-[#38BDF8]/15 border border-[#38BDF8]/45 text-[#38BDF8] shrink-0"
+            className="flex items-center gap-1 px-1.5 h-[20px] rounded-[3px] bg-[var(--focus-soft)] border border-[var(--focus)] text-[var(--text-1)] shrink-0"
             data-testid="active-tag-filter-chip"
           >
-            <Filter className="w-3 h-3" strokeWidth={1.5} />
             <span>共振聚焦: {activeTagFilter}</span>
             <button
               type="button"
               onClick={() => setActiveTagFilter(null)}
               title="按 Esc 清空筛选"
               aria-label="清空标签筛选"
-              className="ml-0.5 hover:text-[#E6EBF2] cursor-pointer flex items-center gap-0.5"
+              className="text-[var(--text-2)] hover:text-[var(--text-1)] cursor-pointer flex items-center gap-1"
             >
-              <span className="mono-num text-[10px] text-[#8C97A8]">Esc</span>
               <X className="w-3 h-3" strokeWidth={1.5} />
+              <span className="mono-num text-[10px] px-1 leading-[13px] rounded-[2px] border border-[var(--line-strong)] text-[var(--text-3)]">
+                Esc
+              </span>
             </button>
           </div>
         )}
+
+        {alerts.length > 0 ? (
+          <div
+            className="flex items-center gap-3 min-w-0 flex-1 overflow-hidden whitespace-nowrap"
+            data-testid="seal-withdraw-alert-ticker"
+          >
+            {alerts.map((alert) => (
+              <button
+                key={alert.id}
+                type="button"
+                onClick={() => void selectStock(alert.code)}
+                data-testid={`seal-withdraw-alert-${alert.id}`}
+                title={alert.message}
+                className="inline-flex items-center gap-1.5 text-left shrink-0 bg-transparent border-0 p-0 cursor-pointer hover:underline"
+              >
+                <span className="mono-num text-[var(--text-3)]">{alert.time_str}</span>
+                <span className="text-[var(--text-1)] font-medium">{alert.name}</span>
+                <span className="text-[var(--text-2)]">封单</span>
+                <span className="mono-num text-[var(--down)]">
+                  -{Math.round(alert.drop_pct)}%
+                </span>
+                <span className="mono-num text-[var(--text-2)]">
+                  {formatYuan(alert.prev_seal_yuan)}→{formatYuan(alert.curr_seal_yuan)}
+                </span>
+              </button>
+            ))}
+          </div>
+        ) : (
+          <span className="text-[var(--text-3)] truncate">
+            盘中封单撤单监控就绪
+          </span>
+        )}
       </div>
 
-      {/* Right: Velocity window switcher + Noise/ST checkboxes + MiniHUD */}
+      {/* Right: Velocity window segmented control + Noise/ST checkboxes + MiniHUD */}
       <div className="flex items-center gap-2.5 shrink-0">
         <div
-          className="flex items-center rounded-[4px] border border-[#212731] bg-[#0B0D10] p-0.5"
+          className="flex items-center rounded-[3px] border border-[var(--line-strong)] bg-[var(--bg-canvas)] p-0.5"
           role="group"
           aria-label="涨速窗口切换"
         >
@@ -113,10 +101,10 @@ export function AlertFilterStrip() {
                 onClick={() => setVelocityWindow(item.value)}
                 data-testid={`velocity-win-${item.value}`}
                 aria-pressed={active}
-                className={`px-1.5 py-0.5 rounded-[3px] mono-num text-[11px] cursor-pointer transition-colors ${
+                className={`px-1.5 h-[18px] rounded-[2px] mono-num text-[length:var(--fs-xs)] cursor-pointer transition-colors ${
                   active
-                    ? 'bg-[#1F2735] text-[#38BDF8] font-semibold'
-                    : 'text-[#8C97A8] hover:text-[#E6EBF2]'
+                    ? 'bg-[var(--bg-selected)] text-[var(--focus)] font-semibold'
+                    : 'text-[var(--text-2)] hover:text-[var(--text-1)]'
                 }`}
               >
                 {item.label}
@@ -125,24 +113,24 @@ export function AlertFilterStrip() {
           })}
         </div>
 
-        <label className="flex items-center gap-1.5 text-[#E6EBF2] cursor-pointer select-none">
+        <label className="flex items-center gap-1 text-[var(--text-2)] hover:text-[var(--text-1)] cursor-pointer select-none">
           <input
             type="checkbox"
             checked={filterNoise}
             onChange={toggleFilterNoise}
             data-testid="toggle-filter-noise"
-            className="accent-[#38BDF8] w-3 h-3 rounded-[2px] cursor-pointer"
+            className="accent-[var(--focus)] w-3 h-3 rounded-[2px] cursor-pointer"
           />
           <span>滤除噪音词</span>
         </label>
 
-        <label className="flex items-center gap-1.5 text-[#E6EBF2] cursor-pointer select-none">
+        <label className="flex items-center gap-1 text-[var(--text-2)] hover:text-[var(--text-1)] cursor-pointer select-none">
           <input
             type="checkbox"
             checked={filterSt}
             onChange={toggleFilterSt}
             data-testid="toggle-filter-st"
-            className="accent-[#38BDF8] w-3 h-3 rounded-[2px] cursor-pointer"
+            className="accent-[var(--focus)] w-3 h-3 rounded-[2px] cursor-pointer"
           />
           <span>过滤ST</span>
         </label>
@@ -151,10 +139,9 @@ export function AlertFilterStrip() {
           type="button"
           onClick={() => void openMiniHudWindow()}
           data-testid="open-mini-hud-btn"
-          className="h-[22px] px-2 rounded-[4px] border border-[#2D3644] bg-[#151920] hover:bg-[#1B212B] text-[#E6EBF2] flex items-center gap-1 cursor-pointer"
+          className="h-[20px] px-2 rounded-[3px] border border-[var(--line-strong)] bg-[var(--bg-header)] hover:bg-[var(--bg-hover)] text-[var(--text-1)] text-[length:var(--fs-xs)] cursor-pointer whitespace-nowrap"
         >
-          <PictureInPicture2 className="w-3 h-3 text-[#38BDF8]" strokeWidth={1.5} />
-          <span>独立 MiniHud</span>
+          独立 MiniHUD
         </button>
       </div>
     </div>

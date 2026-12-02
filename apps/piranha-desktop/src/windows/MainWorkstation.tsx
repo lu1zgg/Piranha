@@ -53,7 +53,7 @@ export function MainWorkstation() {
 
   return (
     <div
-      className="h-screen w-screen flex flex-col bg-[#0B0D10] text-[#E6EBF2] overflow-hidden"
+      className="h-screen w-screen flex flex-col bg-[var(--bg-canvas)] text-[var(--text-1)] overflow-hidden"
       data-testid="main-workstation"
     >
       <TopCommandBar />
