@@ -1840,6 +1840,7 @@ mod tests {
                         concept_count: 428,
                         ths_cookie_configured: true,
                         ths_cookie_valid: true,
+                        ..Default::default()
                     },
                     replay_days: vec![ReplayDaySummary {
                         trading_date: "2026-11-30".to_string(),

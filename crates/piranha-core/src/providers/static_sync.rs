@@ -6,14 +6,16 @@ use std::future::Future;
 use std::time::{Duration, Instant};
 
 use piranha_proto::{BoardType, StaticStockDictEntry};
-use reqwest::header::{HeaderMap, HeaderValue, COOKIE, REFERER, USER_AGENT};
+use reqwest::header::{HeaderMap, HeaderValue, REFERER, USER_AGENT};
 use serde_json::Value;
 
+use crate::calendar::{format_shanghai_date, format_shanghai_time};
 use crate::dictionary::{classify_board, normalize_stock_code};
 use crate::providers::{
-    read_bounded_bytes, read_bounded_utf8, HTTP_CONNECT_TIMEOUT, MAX_HTTP_RESPONSE_BYTES,
-    ProviderError,
+    read_bounded_utf8, ProviderCoordinator, ThsConceptProvider, HTTP_CONNECT_TIMEOUT,
+    MAX_HTTP_RESPONSE_BYTES, MAX_THS_CONCEPTS_PER_STOCK, ProviderError,
 };
+use crate::storage::CoreStorage;
 
 /// Eastmoney `clist/get` caps `data.diff` at 100 rows per page regardless of larger `pz`.
 pub const EASTMONEY_CLIST_PAGE_SIZE: usize = 100;
@@ -386,6 +388,132 @@ pub fn merge_with_seed_dictionary(
     merged
 }
 
+/// Replaces `entry.concepts` with THS concepts for each covered stock (`non-empty` THS list),
+/// leaving Eastmoney concepts untouched for uncovered codes. Noise concepts are kept stored here
+/// and excluded later during §2.3 concept ranking.
+pub fn merge_ths_concepts_into_entries(
+    entries: &mut [StaticStockDictEntry],
+    ths_concepts: &HashMap<String, Vec<String>>,
+) -> usize {
+    let mut updated = 0usize;
+    for entry in entries.iter_mut() {
+        let norm = normalize_stock_code(&entry.code);
+        let Some(raw_ths) = ths_concepts.get(norm).filter(|c| !c.is_empty()) else {
+            continue;
+        };
+        let mut clean = Vec::with_capacity(raw_ths.len().min(MAX_THS_CONCEPTS_PER_STOCK));
+        let mut seen = HashSet::new();
+        for c in raw_ths {
+            if clean.len() >= MAX_THS_CONCEPTS_PER_STOCK {
+                break;
+            }
+            let t: String = c
+                .trim()
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .take(MAX_STATIC_STRING_CHARS)
+                .collect();
+            if !t.is_empty() && seen.insert(t.clone()) {
+                clean.push(t);
+            }
+        }
+        if !clean.is_empty() {
+            entry.concepts = clean;
+            updated += 1;
+        }
+    }
+    updated
+}
+
+/// Outcome of a coordinated THS concept sync + SQLite cache update.
+#[derive(Debug, Clone)]
+pub enum ThsConceptSyncOutcome {
+    SkippedAlreadySyncedToday,
+    NoStocks,
+    EmptyNoChange,
+    AbortedKeepExisting { reason: String },
+    Synced {
+        updated_stocks: usize,
+        sync_date: String,
+        entries: Vec<StaticStockDictEntry>,
+    },
+}
+
+/// Runs THS concept synchronization via `coordinator` and persists non-aborted results to
+/// `storage`'s `ths_concepts` table, enforcing at most one sync per trading day unless `force` is set.
+pub async fn sync_and_persist_ths_concepts(
+    coordinator: &ProviderCoordinator,
+    storage: &CoreStorage,
+    ths_cookie: Option<&str>,
+    now_ms: i64,
+    force: bool,
+) -> Result<ThsConceptSyncOutcome, ProviderError> {
+    let today = format_shanghai_date(now_ms);
+    if !force {
+        let should = storage
+            .should_resync_ths_concepts_today(&today)
+            .map_err(|e| ProviderError::Protocol {
+                provider: "ths_static",
+                reason: e.to_string(),
+            })?;
+        if !should {
+            return Ok(ThsConceptSyncOutcome::SkippedAlreadySyncedToday);
+        }
+    }
+
+    let (entries, status) = storage
+        .load_static_dict()
+        .map_err(|e| ProviderError::Protocol {
+            provider: "ths_static",
+            reason: e.to_string(),
+        })?;
+    if entries.is_empty() {
+        return Ok(ThsConceptSyncOutcome::NoStocks);
+    }
+
+    let codes: Vec<String> = entries.iter().map(|e| e.code.clone()).collect();
+    let report = coordinator
+        .sync_ths_concepts(&codes, ths_cookie, now_ms)
+        .await?;
+    if report.aborted {
+        return Ok(ThsConceptSyncOutcome::AbortedKeepExisting {
+            reason: report
+                .abort_reason
+                .unwrap_or_else(|| "THS concept sync aborted".to_string()),
+        });
+    }
+    if report.concepts_by_code.is_empty() {
+        return Ok(ThsConceptSyncOutcome::EmptyNoChange);
+    }
+
+    let synced_at = format!("{today} {}", format_shanghai_time(now_ms));
+    let updated_stocks = storage
+        .save_ths_concepts(&report.concepts_by_code, &synced_at)
+        .map_err(|e| ProviderError::Protocol {
+            provider: "ths_static",
+            reason: e.to_string(),
+        })?;
+    let (merged_entries, _) = storage
+        .load_static_dict()
+        .map_err(|e| ProviderError::Protocol {
+            provider: "ths_static",
+            reason: e.to_string(),
+        })?;
+    let sync_date = if status.last_sync_date.trim().is_empty()
+        || status.last_sync_date == "seed-builtin"
+    {
+        today
+    } else {
+        status.last_sync_date
+    };
+
+    Ok(ThsConceptSyncOutcome::Synced {
+        updated_stocks,
+        sync_date,
+        entries: merged_entries,
+    })
+}
+
 /// Pre-market `08:50` static stock dictionary HTTP synchronizer.
 #[derive(Debug, Clone)]
 pub struct StaticSyncClient {
@@ -439,26 +567,12 @@ impl StaticSyncClient {
         Ok(started.elapsed().as_millis().max(1).min(u128::from(u32::MAX)) as u32)
     }
 
-    /// Probes optional Tonghuashun concept board endpoint (`q.10jqka.com.cn/gn/`).
+    /// Probes Tonghuashun concept endpoint (`basic.10jqka.com.cn/{code}/concept.html`, falling
+    /// back to `q.10jqka.com.cn/gn/` when `ths_cookie` is configured).
     pub async fn measure_ths_static_latency(&self, ths_cookie: Option<&str>) -> Result<u32, ProviderError> {
-        let started = Instant::now();
-        let mut req = self
-            .client
-            .get("https://q.10jqka.com.cn/gn/")
-            .header(REFERER, "https://q.10jqka.com.cn/")
-            .timeout(self.request_timeout);
-        if let Some(cookie) = ths_cookie.filter(|c| !c.trim().is_empty()) {
-            req = req.header(COOKIE, cookie.trim());
-        }
-        let resp = req.send().await?.error_for_status()?;
-        let bytes = read_bounded_bytes(resp, MAX_HTTP_RESPONSE_BYTES).await?;
-        if bytes.len() < 64 {
-            return Err(ProviderError::UpstreamRejected {
-                provider: "ths_static",
-                reason: "THS concept page blocked or empty".to_string(),
-            });
-        }
-        Ok(started.elapsed().as_millis().max(1).min(u128::from(u32::MAX)) as u32)
+        ThsConceptProvider::new(self.request_timeout)
+            .probe_latency(ths_cookie)
+            .await
     }
 
     /// Synchronizes full-market A-share static dictionary across paginated Eastmoney `clist/get` (`pz=100`, up to 80 pages).
@@ -598,5 +712,129 @@ mod tests {
         assert_eq!(all.len(), 235);
         assert_eq!(all.first().unwrap().code, "000001");
         assert_eq!(all.last().unwrap().code, "000235");
+    }
+
+    #[tokio::test]
+    async fn sync_and_persist_ths_concepts_respects_daily_guard_force_and_abort_preservation() {
+        use crate::aggregator::IntradayPoolMeta;
+        use crate::calendar::shanghai_ts_ms;
+        use crate::providers::{BoxFuture, ProviderBackend, QuoteBatchResult, ThsConceptSyncReport};
+        use piranha_proto::{StockTickSnapshot, TelegraphItem};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct MockThsBackend {
+            calls: AtomicUsize,
+            should_abort: AtomicBool,
+        }
+
+        impl ProviderBackend for MockThsBackend {
+            fn probe_tdx_node<'a>(&'a self, _a: &'a str, _t: Duration) -> BoxFuture<'a, Result<u32, ProviderError>> {
+                Box::pin(async { Ok(10) })
+            }
+            fn probe_provider<'a>(&'a self, _p: &'a str, _d: &'a str, _c: Option<&'a str>) -> BoxFuture<'a, Result<u32, ProviderError>> {
+                Box::pin(async { Ok(10) })
+            }
+            fn fetch_quotes<'a>(&'a self, pid: &'a str, _a: &'a str, _c: &'a [String], _n: Option<&'a HashMap<String, String>>, _ts: i64) -> BoxFuture<'a, Result<QuoteBatchResult, ProviderError>> {
+                Box::pin(async move {
+                    Ok(QuoteBatchResult {
+                        provider_id: pid.to_string(),
+                        ticks: Vec::<StockTickSnapshot>::new(),
+                        float_caps_yi: HashMap::new(),
+                    })
+                })
+            }
+            fn fetch_pools<'a>(&'a self, _p: &'a str, _d: &'a str, _c: Option<&'a str>) -> BoxFuture<'a, Result<HashMap<String, IntradayPoolMeta>, ProviderError>> {
+                Box::pin(async { Ok(HashMap::new()) })
+            }
+            fn fetch_telegraphs<'a>(&'a self, _p: &'a str) -> BoxFuture<'a, Result<Vec<TelegraphItem>, ProviderError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn fetch_static_dict<'a>(&'a self, _c: Option<&'a str>) -> BoxFuture<'a, Result<Vec<StaticStockDictEntry>, ProviderError>> {
+                Box::pin(async { Ok(builtin_seed_dictionary()) })
+            }
+            fn sync_ths_concepts<'a>(
+                &'a self,
+                codes: &'a [String],
+                _ths_cookie: Option<&'a str>,
+            ) -> BoxFuture<'a, Result<ThsConceptSyncReport, ProviderError>> {
+                Box::pin(async move {
+                    let call_no = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    if self.should_abort.load(Ordering::SeqCst) {
+                        return Ok(ThsConceptSyncReport {
+                            total_codes: codes.len(),
+                            aborted: true,
+                            abort_reason: Some("50 consecutive failures".to_string()),
+                            ..Default::default()
+                        });
+                    }
+                    let mut map = HashMap::new();
+                    if codes.iter().any(|c| c == "000158") {
+                        map.insert(
+                            "000158".to_string(),
+                            vec![format!("华为昇腾{call_no}"), "融资融券".to_string()],
+                        );
+                    }
+                    Ok(ThsConceptSyncReport {
+                        concepts_by_code: map,
+                        total_codes: codes.len(),
+                        attempted: codes.len(),
+                        succeeded: 1,
+                        ..Default::default()
+                    })
+                })
+            }
+        }
+
+        let backend = Arc::new(MockThsBackend {
+            calls: AtomicUsize::new(0),
+            should_abort: AtomicBool::new(false),
+        });
+        let coord = ProviderCoordinator::with_backend(backend.clone(), Duration::from_secs(1));
+        let storage = CoreStorage::open_in_memory().unwrap();
+        let seed_subset = vec![
+            seed_entry("000158", "常山北明", "计算机", "IT服务", "IT服务Ⅱ", &["东财概念"], "河北", "石家庄", 310.0),
+            seed_entry("300750", "宁德时代", "电力设备", "电池", "锂电池", &["东财锂电"], "福建", "宁德", 9600.0),
+        ];
+        storage.save_static_dict(&seed_subset, "2026-12-02", "08:50:00").unwrap();
+
+        let ts_day1 = shanghai_ts_ms(2026, 12, 2, 8, 52, 0, 0).unwrap();
+        let out1 = sync_and_persist_ths_concepts(&coord, &storage, None, ts_day1, false)
+            .await
+            .unwrap();
+        let ThsConceptSyncOutcome::Synced { updated_stocks, entries, .. } = out1 else {
+            panic!("expected Synced outcome");
+        };
+        assert_eq!(updated_stocks, 1);
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            entries.iter().find(|e| e.code == "000158").unwrap().concepts,
+            vec!["华为昇腾1", "融资融券"]
+        );
+        assert_eq!(
+            entries.iter().find(|e| e.code == "300750").unwrap().concepts,
+            vec!["东财锂电"]
+        );
+
+        // Second call same day with force=false skips without hitting backend
+        let out2 = sync_and_persist_ths_concepts(&coord, &storage, None, ts_day1 + 60_000, false)
+            .await
+            .unwrap();
+        assert!(matches!(out2, ThsConceptSyncOutcome::SkippedAlreadySyncedToday));
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+
+        // force=true runs again, and if aborted keeps old data untouched
+        backend.should_abort.store(true, Ordering::SeqCst);
+        let out3 = sync_and_persist_ths_concepts(&coord, &storage, None, ts_day1 + 120_000, true)
+            .await
+            .unwrap();
+        assert!(matches!(out3, ThsConceptSyncOutcome::AbortedKeepExisting { .. }));
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 2);
+        let (reloaded, status) = storage.load_static_dict().unwrap();
+        assert_eq!(status.ths_concept_stock_count, 1);
+        assert_eq!(
+            reloaded.iter().find(|e| e.code == "000158").unwrap().concepts,
+            vec!["华为昇腾1", "融资融券"]
+        );
     }
 }
