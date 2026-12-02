@@ -1,10 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
-  Activity,
-  Database,
   Download,
-  Gauge,
-  HardDrive,
   KeyRound,
   LogOut,
   Plus,
@@ -12,9 +8,7 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
-  Server,
   Shield,
-  Sliders,
   Trash2,
   Upload,
   Wifi,
@@ -150,19 +144,18 @@ export function ServerAdminConsole() {
 
   return (
     <div
-      className="flex-1 min-w-0 flex flex-col bg-[#0B0D10] h-full overflow-hidden"
+      className="flex-1 min-w-0 flex flex-col bg-[var(--bg-canvas)] h-full overflow-hidden"
       data-testid="server-admin-console"
     >
       {/* Inline Top Connection & Binary TCP PRNH Auth Bar */}
       <form
         onSubmit={onLoginSubmit}
-        className="shrink-0 bg-[#151920] hairline-b px-3 py-2 flex flex-wrap items-center justify-between gap-2"
+        className="shrink-0 bg-[var(--bg-header)] hairline-b px-3 py-2 flex flex-wrap items-center justify-between gap-2"
         data-testid="admin-connection-bar"
       >
         <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[#E6EBF2] pr-2 hairline-r">
-            <Server className="w-3.5 h-3.5 text-[#38BDF8]" strokeWidth={1.5} />
-            <span>PRNH 二进制 TCP 加密直连</span>
+          <div className="text-[length:var(--fs-sm)] font-semibold text-[var(--text-1)] pr-2 hairline-r">
+            PRNH 二进制 TCP 加密直连
           </div>
 
           <input
@@ -261,7 +254,7 @@ export function ServerAdminConsole() {
 
       {probeNotice && (
         <div
-          className="shrink-0 px-3 py-1 bg-[#101318] hairline-b text-[11px] text-[#38BDF8] mono-num"
+          className="shrink-0 px-3 py-1 bg-[var(--bg-pane)] hairline-b text-[length:var(--fs-xs)] text-[var(--focus)] mono-num"
           data-testid="admin-probe-notice"
         >
           {probeNotice}
@@ -271,49 +264,48 @@ export function ServerAdminConsole() {
       {/* 6 Structured 1px-Hairline Operational Panels */}
       <div className="flex-1 min-h-0 piranha-scroll p-3">
         {!adminOverview ? (
-          <div className="py-12 text-center text-[#8C97A8]">
+          <div className="py-12 text-center text-[var(--text-2)]">
             正在通过加密通道读取服务端 6 维管理遥测...
           </div>
         ) : (
           <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
             {/* Panel 1: Host Telemetry & Online Sessions */}
             <section
-              className="rounded-[4px] border border-[#212731] bg-[#101318] flex flex-col"
+              className="border border-[var(--line)] bg-[var(--bg-pane)] flex flex-col"
               data-testid="admin-panel-telemetry"
             >
-              <div className="h-[32px] px-3 bg-[#151920] hairline-b flex items-center justify-between">
-                <div className="flex items-center gap-1.5 font-semibold text-[#E6EBF2]">
-                  <Activity className="w-3.5 h-3.5 text-[#38BDF8]" strokeWidth={1.5} />
-                  <span>1. 主机遥测与在线会话</span>
-                </div>
-                <span className="mono-num text-[11px] text-[#8C97A8]">
+              <div className="h-[30px] px-3 bg-[var(--bg-header)] hairline-b flex items-center justify-between">
+                <span className="font-semibold text-[var(--text-1)]">
+                  1. 主机遥测与在线会话
+                </span>
+                <span className="mono-num text-[length:var(--fs-xs)] text-[var(--text-2)]">
                   {adminOverview.session_phase} · 运行 {formatUptime(adminOverview.uptime_secs)}
                 </span>
               </div>
 
               <div className="p-3 space-y-3">
                 <div className="grid grid-cols-4 gap-2">
-                  <div className="p-2 rounded-[4px] bg-[#0B0D10] border border-[#212731]">
-                    <div className="text-[10px] text-[#5C6677]">CPU 占用</div>
-                    <div className="mono-num text-[15px] font-semibold text-[#E6EBF2]">
+                  <div className="p-2 bg-[var(--bg-canvas)] border border-[var(--line)]">
+                    <div className="text-[10px] text-[var(--text-3)]">CPU 占用</div>
+                    <div className="mono-num text-[15px] font-semibold text-[var(--text-1)]">
                       {adminOverview.cpu_usage_pct.toFixed(1)}%
                     </div>
                   </div>
-                  <div className="p-2 rounded-[4px] bg-[#0B0D10] border border-[#212731]">
-                    <div className="text-[10px] text-[#5C6677]">内存</div>
-                    <div className="mono-num text-[14px] font-semibold text-[#E6EBF2]">
+                  <div className="p-2 bg-[var(--bg-canvas)] border border-[var(--line)]">
+                    <div className="text-[10px] text-[var(--text-3)]">内存</div>
+                    <div className="mono-num text-[14px] font-semibold text-[var(--text-1)]">
                       {adminOverview.mem_used_mb}/{adminOverview.mem_total_mb}M
                     </div>
                   </div>
-                  <div className="p-2 rounded-[4px] bg-[#0B0D10] border border-[#212731]">
-                    <div className="text-[10px] text-[#5C6677]">磁盘剩余</div>
-                    <div className="mono-num text-[15px] font-semibold text-[#18A058]">
+                  <div className="p-2 bg-[var(--bg-canvas)] border border-[var(--line)]">
+                    <div className="text-[10px] text-[var(--text-3)]">磁盘剩余</div>
+                    <div className="mono-num text-[15px] font-semibold text-[var(--down)]">
                       {adminOverview.disk_free_gb.toFixed(1)}G
                     </div>
                   </div>
-                  <div className="p-2 rounded-[4px] bg-[#0B0D10] border border-[#212731]">
-                    <div className="text-[10px] text-[#5C6677]">在线端数</div>
-                    <div className="mono-num text-[15px] font-semibold text-[#38BDF8]">
+                  <div className="p-2 bg-[var(--bg-canvas)] border border-[var(--line)]">
+                    <div className="text-[10px] text-[var(--text-3)]">在线端数</div>
+                    <div className="mono-num text-[15px] font-semibold text-[var(--focus)]">
                       {adminOverview.sessions.length}
                     </div>
                   </div>
@@ -321,11 +313,11 @@ export function ServerAdminConsole() {
 
                 {/* Verified Ed25519 Server Fingerprint (TOFU / Pin) */}
                 <div
-                  className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-[4px] bg-[#0B0D10] border border-[#212731] text-[11px]"
+                  className="flex items-center justify-between gap-2 px-2 py-1.5 bg-[var(--bg-canvas)] border border-[var(--line)] text-[length:var(--fs-xs)]"
                   data-testid="verified-server-fingerprint"
                 >
-                  <span className="text-[#8C97A8] shrink-0">已验证服务端 Ed25519 指纹</span>
-                  <span className="mono-num text-[#18A058] truncate">
+                  <span className="text-[var(--text-2)] shrink-0">已验证服务端 Ed25519 指纹</span>
+                  <span className="mono-num text-[var(--down)] truncate">
                     {connectionState?.cloud_server_fingerprint
                       ? `sha256:${connectionState.cloud_server_fingerprint}`
                       : '未连接云端节点 (本地独立模式)'}
@@ -334,7 +326,7 @@ export function ServerAdminConsole() {
 
                 {/* Engine Work Mode Switcher */}
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] text-[#8C97A8]">云端引擎调度模式</span>
+                  <span className="text-[length:var(--fs-xs)] text-[var(--text-2)]">云端引擎调度模式</span>
                   <div className="flex items-center gap-1">
                     {(
                       [
@@ -353,10 +345,10 @@ export function ServerAdminConsole() {
                           })
                         }
                         data-testid={`workmode-btn-${item.mode}`}
-                        className={`px-2 py-1 rounded-[4px] border text-[11px] cursor-pointer ${
+                        className={`px-2 py-1 rounded-[3px] border text-[length:var(--fs-xs)] cursor-pointer ${
                           adminOverview.engine_work_mode === item.mode
-                            ? 'bg-[#1F2735] border-[#38BDF8] text-[#38BDF8] font-medium'
-                            : 'bg-[#0B0D10] border-[#212731] text-[#8C97A8] hover:text-[#E6EBF2]'
+                            ? 'bg-[var(--bg-selected)] border-[var(--focus)] text-[var(--focus)] font-medium'
+                            : 'bg-[var(--bg-canvas)] border-[var(--line)] text-[var(--text-2)] hover:text-[var(--text-1)]'
                         }`}
                       >
                         {item.label}
@@ -366,9 +358,9 @@ export function ServerAdminConsole() {
                 </div>
 
                 {/* Online Sessions Table */}
-                <div className="rounded-[4px] border border-[#212731] overflow-hidden">
-                  <table className="w-full text-[11px] border-collapse">
-                    <thead className="bg-[#0B0D10] text-[#5C6677]">
+                <div className="border border-[var(--line)] overflow-hidden">
+                  <table className="w-full text-[length:var(--fs-xs)] border-collapse">
+                    <thead className="bg-[var(--bg-canvas)] text-[var(--text-3)]">
                       <tr className="hairline-b">
                         <th className="py-1 px-2 text-left font-medium">设备 / 账号</th>
                         <th className="py-1 px-2 text-left font-medium">远端 IP</th>
@@ -376,21 +368,21 @@ export function ServerAdminConsole() {
                         <th className="py-1 px-2 text-right font-medium">操作</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-[#212731]">
+                    <tbody className="divide-y divide-[var(--line)]">
                       {adminOverview.sessions.map((sess) => (
-                        <tr key={sess.session_id} className="hover:bg-[#1B212B]">
+                        <tr key={sess.session_id} className="hover:bg-[var(--bg-hover)]">
                           <td className="py-1.5 px-2">
-                            <span className="text-[#E6EBF2] font-medium">
+                            <span className="text-[var(--text-1)] font-medium">
                               {sess.device_name}
                             </span>
-                            <span className="text-[#5C6677] ml-1.5 mono-num">
+                            <span className="text-[var(--text-3)] ml-1.5 mono-num">
                               {sess.username}
                             </span>
                           </td>
-                          <td className="py-1.5 px-2 mono-num text-[#8C97A8]">
+                          <td className="py-1.5 px-2 mono-num text-[var(--text-2)]">
                             {sess.remote_ip}
                           </td>
-                          <td className="py-1.5 px-2 text-right mono-num text-[#18A058]">
+                          <td className="py-1.5 px-2 text-right mono-num text-[var(--down)]">
                             {sess.latency_ms}ms
                           </td>
                           <td className="py-1.5 px-2 text-right">
@@ -403,7 +395,7 @@ export function ServerAdminConsole() {
                                 })
                               }
                               data-testid={`kick-session-${sess.session_id}`}
-                              className="px-1.5 py-0.5 rounded-[3px] border border-[#EE3F4D]/40 bg-[#EE3F4D]/10 text-[#EE3F4D] hover:bg-[#EE3F4D]/20 cursor-pointer"
+                              className="px-1.5 py-0.5 rounded-[3px] border border-[var(--up)] bg-[var(--flash-up)] text-[var(--up)] cursor-pointer"
                             >
                               强制下线
                             </button>
@@ -418,14 +410,13 @@ export function ServerAdminConsole() {
 
             {/* Panel 2: Free Data Provider Speedtest & Primary Control */}
             <section
-              className="rounded-[4px] border border-[#212731] bg-[#101318] flex flex-col"
+              className="border border-[var(--line)] bg-[var(--bg-pane)] flex flex-col"
               data-testid="admin-panel-providers"
             >
-              <div className="h-[32px] px-3 bg-[#151920] hairline-b flex items-center justify-between">
-                <div className="flex items-center gap-1.5 font-semibold text-[#E6EBF2]">
-                  <Gauge className="w-3.5 h-3.5 text-[#F59E0B]" strokeWidth={1.5} />
-                  <span>2. 免费数据源测速与主备控制</span>
-                </div>
+              <div className="h-[30px] px-3 bg-[var(--bg-header)] hairline-b flex items-center justify-between">
+                <span className="font-semibold text-[var(--text-1)]">
+                  2. 免费数据源测速与主备控制
+                </span>
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
@@ -438,7 +429,7 @@ export function ServerAdminConsole() {
                       })
                     }
                     data-testid="toggle-telegraph-btn"
-                    className={`piranha-btn h-[22px] text-[11px] ${
+                    className={`piranha-btn h-[22px] text-[length:var(--fs-xs)] ${
                       adminOverview.telegraph_enabled
                         ? 'piranha-btn-primary'
                         : 'piranha-btn-warn'
@@ -454,7 +445,7 @@ export function ServerAdminConsole() {
                     disabled={adminBusy}
                     onClick={() => void runAdminCommand('RunProviderSpeedtest')}
                     data-testid="run-speedtest-btn"
-                    className="piranha-btn h-[22px] text-[11px]"
+                    className="piranha-btn h-[22px] text-[length:var(--fs-xs)]"
                   >
                     一键全节点测速择优
                   </button>
@@ -462,9 +453,9 @@ export function ServerAdminConsole() {
               </div>
 
               <div className="p-3">
-                <div className="rounded-[4px] border border-[#212731] overflow-hidden">
-                  <table className="w-full text-[11px] border-collapse">
-                    <thead className="bg-[#0B0D10] text-[#5C6677]">
+                <div className="border border-[var(--line)] overflow-hidden">
+                  <table className="w-full text-[length:var(--fs-xs)] border-collapse">
+                    <thead className="bg-[var(--bg-canvas)] text-[var(--text-3)]">
                       <tr className="hairline-b">
                         <th className="py-1.5 px-2 text-left font-medium">行情节点</th>
                         <th className="py-1.5 px-2 text-right font-medium">延迟</th>
@@ -472,24 +463,24 @@ export function ServerAdminConsole() {
                         <th className="py-1.5 px-2 text-right font-medium">状态 / 切换</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-[#212731]">
+                    <tbody className="divide-y divide-[var(--line)]">
                       {adminOverview.providers.map((prov) => (
-                        <tr key={prov.provider_id} className="hover:bg-[#1B212B]">
+                        <tr key={prov.provider_id} className="hover:bg-[var(--bg-hover)]">
                           <td className="py-1.5 px-2">
-                            <div className="text-[#E6EBF2] font-medium">{prov.name}</div>
-                            <div className="mono-num text-[10px] text-[#5C6677]">
+                            <div className="text-[var(--text-1)] font-medium">{prov.name}</div>
+                            <div className="mono-num text-[10px] text-[var(--text-3)]">
                               {prov.provider_id} · {prov.last_ok_time}
                             </div>
                           </td>
-                          <td className="py-1.5 px-2 text-right mono-num text-[#18A058] font-medium">
+                          <td className="py-1.5 px-2 text-right mono-num text-[var(--down)] font-medium">
                             {prov.latency_ms}ms
                           </td>
-                          <td className="py-1.5 px-2 text-right mono-num text-[#8C97A8]">
+                          <td className="py-1.5 px-2 text-right mono-num text-[var(--text-2)]">
                             {prov.error_count}
                           </td>
                           <td className="py-1.5 px-2 text-right">
                             {prov.is_active_primary ? (
-                              <span className="px-1.5 py-0.5 rounded-[3px] border border-[#18A058]/45 bg-[#18A058]/15 text-[#18A058] font-medium">
+                              <span className="text-[var(--down)] font-medium">
                                 当前主源
                               </span>
                             ) : (
@@ -505,7 +496,7 @@ export function ServerAdminConsole() {
                                   })
                                 }
                                 data-testid={`switch-provider-${prov.provider_id}`}
-                                className="px-1.5 py-0.5 rounded-[3px] border border-[#2D3644] bg-[#0B0D10] text-[#E6EBF2] hover:border-[#38BDF8] cursor-pointer"
+                                className="px-1.5 py-0.5 rounded-[3px] border border-[var(--line-strong)] bg-[var(--bg-canvas)] text-[var(--text-1)] hover:border-[var(--focus)] cursor-pointer"
                               >
                                 设为主源
                               </button>
@@ -521,38 +512,53 @@ export function ServerAdminConsole() {
 
             {/* Panel 3: Static Gene Dictionary & Residential IP Sync */}
             <section
-              className="rounded-[4px] border border-[#212731] bg-[#101318] flex flex-col"
+              className="border border-[var(--line)] bg-[var(--bg-pane)] flex flex-col"
               data-testid="admin-panel-dict"
             >
-              <div className="h-[32px] px-3 bg-[#151920] hairline-b flex items-center justify-between">
-                <div className="flex items-center gap-1.5 font-semibold text-[#E6EBF2]">
-                  <Database className="w-3.5 h-3.5 text-[#38BDF8]" strokeWidth={1.5} />
-                  <span>3. 静态基因字典与住宅IP补采</span>
-                </div>
-                <span className="mono-num text-[11px] text-[#8C97A8]">
+              <div className="h-[30px] px-3 bg-[var(--bg-header)] hairline-b flex items-center justify-between">
+                <span className="font-semibold text-[var(--text-1)]">
+                  3. 静态基因字典与住宅IP补采
+                </span>
+                <span className="mono-num text-[length:var(--fs-xs)] text-[var(--text-2)]">
                   最近同步 {adminOverview.dict_status.last_sync_date}{' '}
                   {adminOverview.dict_status.last_sync_time}
                 </span>
               </div>
 
               <div className="p-3 space-y-3">
-                <div className="grid grid-cols-3 gap-2">
-                  <div className="p-2 rounded-[4px] bg-[#0B0D10] border border-[#212731]">
-                    <div className="text-[10px] text-[#5C6677]">全A股字典</div>
-                    <div className="mono-num text-[15px] font-semibold text-[#E6EBF2]">
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+                  <div className="p-2 bg-[var(--bg-canvas)] border border-[var(--line)]">
+                    <div className="text-[10px] text-[var(--text-3)]">全A股字典</div>
+                    <div className="mono-num text-[15px] font-semibold text-[var(--text-1)]">
                       {adminOverview.dict_status.stock_count}
                     </div>
                   </div>
-                  <div className="p-2 rounded-[4px] bg-[#0B0D10] border border-[#212731]">
-                    <div className="text-[10px] text-[#5C6677]">申万三级行业</div>
-                    <div className="mono-num text-[15px] font-semibold text-[#E6EBF2]">
+                  <div className="p-2 bg-[var(--bg-canvas)] border border-[var(--line)]">
+                    <div className="text-[10px] text-[var(--text-3)]">申万三级行业</div>
+                    <div className="mono-num text-[15px] font-semibold text-[var(--text-1)]">
                       {adminOverview.dict_status.industry_l3_count}
                     </div>
                   </div>
-                  <div className="p-2 rounded-[4px] bg-[#0B0D10] border border-[#212731]">
-                    <div className="text-[10px] text-[#5C6677]">概念题材库</div>
-                    <div className="mono-num text-[15px] font-semibold text-[#E6EBF2]">
+                  <div className="p-2 bg-[var(--bg-canvas)] border border-[var(--line)]">
+                    <div className="text-[10px] text-[var(--text-3)]">概念题材库</div>
+                    <div className="mono-num text-[15px] font-semibold text-[var(--text-1)]">
                       {adminOverview.dict_status.concept_count}
+                    </div>
+                  </div>
+                  <div className="p-2 bg-[var(--bg-canvas)] border border-[var(--line)]">
+                    <div className="text-[10px] text-[var(--text-3)]">同花顺概念覆盖</div>
+                    <div
+                      className="mono-num text-[15px] font-semibold text-[var(--text-1)]"
+                      data-testid="dict-ths-concept-count"
+                    >
+                      {adminOverview.dict_status.ths_concept_stock_count}
+                    </div>
+                    <div
+                      className="mono-num text-[10px] text-[var(--text-3)] truncate"
+                      data-testid="dict-ths-concept-sync"
+                      title={adminOverview.dict_status.ths_concept_last_sync || '未同步'}
+                    >
+                      {adminOverview.dict_status.ths_concept_last_sync || '未同步'}
                     </div>
                   </div>
                 </div>
@@ -614,23 +620,22 @@ export function ServerAdminConsole() {
 
             {/* Panel 4: Time-Machine Replay Storage Management */}
             <section
-              className="rounded-[4px] border border-[#212731] bg-[#101318] flex flex-col"
+              className="border border-[var(--line)] bg-[var(--bg-pane)] flex flex-col"
               data-testid="admin-panel-replay"
             >
-              <div className="h-[32px] px-3 bg-[#151920] hairline-b flex items-center justify-between">
-                <div className="flex items-center gap-1.5 font-semibold text-[#E6EBF2]">
-                  <HardDrive className="w-3.5 h-3.5 text-[#18A058]" strokeWidth={1.5} />
-                  <span>4. 时间机器录像存储管理</span>
-                </div>
-                <span className="mono-num text-[11px] text-[#8C97A8]">
+              <div className="h-[30px] px-3 bg-[var(--bg-header)] hairline-b flex items-center justify-between">
+                <span className="font-semibold text-[var(--text-1)]">
+                  4. 时间机器录像存储管理
+                </span>
+                <span className="mono-num text-[length:var(--fs-xs)] text-[var(--text-2)]">
                   {adminOverview.replay_days.length} 个交易日归档
                 </span>
               </div>
 
               <div className="p-3">
-                <div className="rounded-[4px] border border-[#212731] overflow-hidden">
-                  <table className="w-full text-[11px] border-collapse">
-                    <thead className="bg-[#0B0D10] text-[#5C6677]">
+                <div className="border border-[var(--line)] overflow-hidden">
+                  <table className="w-full text-[length:var(--fs-xs)] border-collapse">
+                    <thead className="bg-[var(--bg-canvas)] text-[var(--text-3)]">
                       <tr className="hairline-b">
                         <th className="py-1.5 px-2 text-left font-medium">交易日期</th>
                         <th className="py-1.5 px-2 text-right font-medium">快照帧数</th>
@@ -638,16 +643,16 @@ export function ServerAdminConsole() {
                         <th className="py-1.5 px-2 text-right font-medium">操作</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-[#212731]">
+                    <tbody className="divide-y divide-[var(--line)]">
                       {adminOverview.replay_days.map((day) => (
-                        <tr key={day.trading_date} className="hover:bg-[#1B212B]">
-                          <td className="py-1.5 px-2 mono-num text-[#E6EBF2] font-medium">
+                        <tr key={day.trading_date} className="hover:bg-[var(--bg-hover)]">
+                          <td className="py-1.5 px-2 mono-num text-[var(--text-1)] font-medium">
                             {day.trading_date}
                           </td>
-                          <td className="py-1.5 px-2 text-right mono-num text-[#8C97A8]">
+                          <td className="py-1.5 px-2 text-right mono-num text-[var(--text-2)]">
                             {day.frame_count}
                           </td>
-                          <td className="py-1.5 px-2 text-right mono-num text-[#E6EBF2]">
+                          <td className="py-1.5 px-2 text-right mono-num text-[var(--text-1)]">
                             {(day.compressed_bytes / (1024 * 1024)).toFixed(1)} MB
                           </td>
                           <td className="py-1.5 px-2 text-right">
@@ -661,7 +666,7 @@ export function ServerAdminConsole() {
                                   })
                                 }
                                 data-testid={`export-replay-${day.trading_date}`}
-                                className="px-1.5 py-0.5 rounded-[3px] border border-[#2D3644] bg-[#0B0D10] text-[#E6EBF2] hover:border-[#38BDF8] cursor-pointer inline-flex items-center gap-1"
+                                className="px-1.5 py-0.5 rounded-[3px] border border-[var(--line-strong)] bg-[var(--bg-canvas)] text-[var(--text-1)] hover:border-[var(--focus)] cursor-pointer inline-flex items-center gap-1"
                               >
                                 <Download className="w-3 h-3" strokeWidth={1.5} />
                                 导出到本地
@@ -675,7 +680,7 @@ export function ServerAdminConsole() {
                                   })
                                 }
                                 data-testid={`delete-replay-${day.trading_date}`}
-                                className="px-1.5 py-0.5 rounded-[3px] border border-[#EE3F4D]/40 bg-[#EE3F4D]/10 text-[#EE3F4D] hover:bg-[#EE3F4D]/20 cursor-pointer inline-flex items-center gap-1"
+                                className="px-1.5 py-0.5 rounded-[3px] border border-[var(--up)] bg-[var(--flash-up)] text-[var(--up)] cursor-pointer inline-flex items-center gap-1"
                               >
                                 <Trash2 className="w-3 h-3" strokeWidth={1.5} />
                                 删除
@@ -692,14 +697,13 @@ export function ServerAdminConsole() {
 
             {/* Panel 5: Global Strategy Thresholds & Stopwords Hot-Sync */}
             <section
-              className="rounded-[4px] border border-[#212731] bg-[#101318] flex flex-col"
+              className="border border-[var(--line)] bg-[var(--bg-pane)] flex flex-col"
               data-testid="admin-panel-strategy"
             >
-              <div className="h-[32px] px-3 bg-[#151920] hairline-b flex items-center justify-between">
-                <div className="flex items-center gap-1.5 font-semibold text-[#E6EBF2]">
-                  <Sliders className="w-3.5 h-3.5 text-[#F59E0B]" strokeWidth={1.5} />
-                  <span>5. 全局策略阈值与停用词同步</span>
-                </div>
+              <div className="h-[30px] px-3 bg-[var(--bg-header)] hairline-b flex items-center justify-between">
+                <span className="font-semibold text-[var(--text-1)]">
+                  5. 全局策略阈值与停用词同步
+                </span>
                 <button
                   type="button"
                   disabled={adminBusy || !strategyDraft}
@@ -709,7 +713,7 @@ export function ServerAdminConsole() {
                     }
                   }}
                   data-testid="save-strategy-btn"
-                  className="piranha-btn piranha-btn-primary h-[22px] text-[11px]"
+                  className="piranha-btn piranha-btn-primary h-[22px] text-[length:var(--fs-xs)]"
                 >
                   <Save className="w-3 h-3" strokeWidth={1.5} />
                   <span>保存并全端热更新</span>
@@ -717,10 +721,10 @@ export function ServerAdminConsole() {
               </div>
 
               {strategyDraft && (
-                <div className="p-3 space-y-3 text-[11px]">
+                <div className="p-3 space-y-3 text-[length:var(--fs-xs)]">
                   <div className="grid grid-cols-3 gap-2">
                     <label className="space-y-1">
-                      <span className="text-[#8C97A8] block">3秒撤单预警阈值 (%)</span>
+                      <span className="text-[var(--text-2)] block">3秒撤单预警阈值 (%)</span>
                       <input
                         type="number"
                         step="1"
@@ -737,7 +741,7 @@ export function ServerAdminConsole() {
                       />
                     </label>
                     <label className="space-y-1">
-                      <span className="text-[#8C97A8] block">最小安全封单 (万元)</span>
+                      <span className="text-[var(--text-2)] block">最小安全封单 (万元)</span>
                       <input
                         type="number"
                         step="100"
@@ -753,7 +757,7 @@ export function ServerAdminConsole() {
                       />
                     </label>
                     <label className="space-y-1">
-                      <span className="text-[#8C97A8] block">录像保留天数</span>
+                      <span className="text-[var(--text-2)] block">录像保留天数</span>
                       <input
                         type="number"
                         step="1"
@@ -773,19 +777,19 @@ export function ServerAdminConsole() {
 
                   {/* Inline Stopwords tag editor */}
                   <div className="space-y-1.5">
-                    <div className="text-[#8C97A8]">噪音停用词字典（热更新至全端）</div>
-                    <div className="flex flex-wrap gap-1">
+                    <div className="text-[var(--text-2)]">噪音停用词字典（热更新至全端）</div>
+                    <div className="flex flex-wrap gap-1.5">
                       {strategyDraft.stopwords.map((word) => (
                         <span
                           key={word}
-                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[3px] bg-[#0B0D10] border border-[#2D3644] text-[#E6EBF2]"
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[3px] bg-[var(--bg-canvas)] border border-[var(--line-strong)] text-[var(--text-1)]"
                         >
                           <span>{word}</span>
                           <button
                             type="button"
                             onClick={() => removeStopword(word)}
                             aria-label={`移除停用词 ${word}`}
-                            className="text-[#8C97A8] hover:text-[#EE3F4D] cursor-pointer"
+                            className="text-[var(--text-2)] hover:text-[var(--up)] cursor-pointer bg-transparent border-0 p-0"
                           >
                             <X className="w-2.5 h-2.5" strokeWidth={1.5} />
                           </button>
@@ -813,19 +817,19 @@ export function ServerAdminConsole() {
 
                   {/* Holiday calendar dates */}
                   <div className="space-y-1.5">
-                    <div className="text-[#8C97A8]">法定休市日历</div>
-                    <div className="flex flex-wrap gap-1">
+                    <div className="text-[var(--text-2)]">法定休市日历</div>
+                    <div className="flex flex-wrap gap-1.5">
                       {strategyDraft.holiday_dates.map((d) => (
                         <span
                           key={d}
-                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[3px] bg-[#0B0D10] border border-[#212731] mono-num text-[#8C97A8]"
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[3px] bg-[var(--bg-canvas)] border border-[var(--line)] mono-num text-[var(--text-2)]"
                         >
                           <span>{d}</span>
                           <button
                             type="button"
                             onClick={() => removeHoliday(d)}
                             aria-label={`移除休市日 ${d}`}
-                            className="hover:text-[#EE3F4D] cursor-pointer"
+                            className="hover:text-[var(--up)] cursor-pointer bg-transparent border-0 p-0"
                           >
                             <X className="w-2.5 h-2.5" strokeWidth={1.5} />
                           </button>
@@ -852,21 +856,20 @@ export function ServerAdminConsole() {
 
             {/* Panel 6: Security Audit Logs, Password Change & Engine Control */}
             <section
-              className="rounded-[4px] border border-[#212731] bg-[#101318] flex flex-col"
+              className="border border-[var(--line)] bg-[var(--bg-pane)] flex flex-col"
               data-testid="admin-panel-security"
             >
-              <div className="h-[32px] px-3 bg-[#151920] hairline-b flex items-center justify-between">
-                <div className="flex items-center gap-1.5 font-semibold text-[#E6EBF2]">
-                  <Shield className="w-3.5 h-3.5 text-[#EE3F4D]" strokeWidth={1.5} />
-                  <span>6. 安全审计日志、改密与引擎控制</span>
-                </div>
+              <div className="h-[30px] px-3 bg-[var(--bg-header)] hairline-b flex items-center justify-between">
+                <span className="font-semibold text-[var(--text-1)]">
+                  6. 安全审计日志、改密与引擎控制
+                </span>
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
                     disabled={adminBusy}
                     onClick={() => void runAdminCommand('ClearBannedIps')}
                     data-testid="clear-banned-ips-btn"
-                    className="piranha-btn h-[22px] text-[11px]"
+                    className="piranha-btn h-[22px] text-[length:var(--fs-xs)]"
                   >
                     清空封禁IP
                   </button>
@@ -875,7 +878,7 @@ export function ServerAdminConsole() {
                     disabled={adminBusy}
                     onClick={() => void runAdminCommand('SoftRestartEngine')}
                     data-testid="soft-restart-engine-btn"
-                    className="piranha-btn piranha-btn-danger h-[22px] text-[11px]"
+                    className="piranha-btn piranha-btn-danger h-[22px] text-[length:var(--fs-xs)]"
                   >
                     <RotateCcw className="w-3 h-3" strokeWidth={1.5} />
                     软重启云端采集引擎
@@ -930,25 +933,25 @@ export function ServerAdminConsole() {
                 </div>
 
                 {/* Live Redacted Audit Logs */}
-                <div className="rounded-[4px] border border-[#212731] bg-[#0B0D10] max-h-[152px] piranha-scroll divide-y divide-[#212731] text-[11px]">
+                <div className="border border-[var(--line)] bg-[var(--bg-canvas)] max-h-[152px] piranha-scroll divide-y divide-[var(--line)] text-[length:var(--fs-xs)]">
                   {adminOverview.recent_logs.map((log, idx) => (
                     <div
                       key={`${log.ts_ms}-${idx}`}
                       className="px-2 py-1 flex items-start gap-2"
                     >
-                      <span className="mono-num text-[#5C6677] shrink-0">
+                      <span className="mono-num text-[var(--text-3)] shrink-0">
                         {log.time_str}
                       </span>
                       <span
                         className={`mono-num font-semibold shrink-0 w-[38px] ${
                           log.level === 'WARN' || log.level === 'ERROR'
-                            ? 'text-[#F59E0B]'
-                            : 'text-[#38BDF8]'
+                            ? 'text-[var(--warn)]'
+                            : 'text-[var(--focus)]'
                         }`}
                       >
                         {log.level}
                       </span>
-                      <span className="text-[#E6EBF2] break-all">{log.message}</span>
+                      <span className="text-[var(--text-1)] break-all">{log.message}</span>
                     </div>
                   ))}
                 </div>
